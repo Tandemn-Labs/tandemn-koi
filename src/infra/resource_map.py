@@ -172,7 +172,7 @@ class ResourceMapManager:
 
     # ------------------------------------------------------------------
     # Live-state reconciliation (Layer 2): reserve LIVE replicas, not the
-    # committed n_replicas. The store tracks status per rank_id, not per
+    # committed max_chains. The store tracks status per rank_id, not per
     # replica, so a rank whose second replica never materialized stays
     # RUNNING and koi reserved a whole box that sits physically empty
     # (real100gpubenchmark run-17: one H100 and one A100-80 held by dead
@@ -393,7 +393,7 @@ class ResourceMapManager:
     def _rank_to_chains(cls, rank) -> list[dict[str, Any]]:
         raw = cls._model_dump(rank)
         rank_id = str(raw["rank_id"])
-        n_replicas = raw["n_replicas"]
+        max_chains = raw["n_replicas"]
         shape = dict(raw.get("shape_json") or {})
         shape["rank_id"] = rank_id
         return [
@@ -407,7 +407,7 @@ class ResourceMapManager:
                 "shape_json": dict(shape),
                 "target_node": shape.get("target_node"),
             }
-            for chain_index in range(n_replicas)
+            for chain_index in range(max_chains)
         ]
 
     @classmethod
@@ -947,7 +947,7 @@ class ResourceMapManager:
         rank,
         resources: dict[str, dict[str, Any]] | None = None,
     ) -> int:
-        return int(rank.n_replicas) * self.rank_capacity_per_replica(rank, resources)
+        return int(rank.max_chains) * self.rank_capacity_per_replica(rank, resources)
 
     def rank_allocation_summary(
         self,
@@ -1016,7 +1016,7 @@ class ResourceMapManager:
             for rank in action.ladder or []:
                 allocation = self.rank_allocation_summary(rank, resources)
                 env = self._env_key(rank.env)
-                gpus = int(rank.n_replicas) * int(allocation["capacity_per_replica"])
+                gpus = int(rank.max_chains) * int(allocation["capacity_per_replica"])
                 by_env[env] = by_env.get(env, 0) + gpus
 
                 instance_type = allocation.get("instance_type")
@@ -1025,7 +1025,7 @@ class ResourceMapManager:
                 key = (env, str(instance_type))
                 requested = by_pool.setdefault(key, {"units": 0, "gpus": 0})
                 requested["units"] += (
-                    gpus if allocation.get("allocation_kind") == "gpu" else int(rank.n_replicas)
+                    gpus if allocation.get("allocation_kind") == "gpu" else int(rank.max_chains)
                 )
                 requested["gpus"] += gpus
         return by_env, by_pool
@@ -1110,7 +1110,7 @@ class ResourceMapManager:
         """GPUs requested per env by a Plan's ladder-bearing actions.
 
         Accepts a typed Plan or any raw form Plan.from_raw accepts. Counts
-        each rank's full GPU footprint (n_replicas * tp * pp), not just its
+        each rank's full GPU footprint (max_chains * tp * pp), not just its
         replica count.
         """
         return self.requested_capacity(plan, resources)[0]
@@ -1250,7 +1250,7 @@ def _run_smoke(manager: ResourceMapManager, label: str) -> dict[str, Any]:
                         "role": "aggregate",
                         "env": env_parts,
                         "config": config,
-                        "n_replicas": 1,
+                        "max_chains": 1,
                     }
                 ],
             }

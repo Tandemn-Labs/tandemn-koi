@@ -563,7 +563,7 @@ class EigResourceSmokeTests(unittest.TestCase):
                             "role": "aggregate",
                             "env": env.split("|"),
                             "config": {"gpu_count": 2, "instance_type": "p4d.24xlarge"},
-                            "n_replicas": 1,
+                            "max_chains": 1,
                         }
                     ],
                 }
@@ -800,7 +800,7 @@ class EigResourceSmokeTests(unittest.TestCase):
                                 "tp": 2,
                                 "pp": 1,
                             },
-                            "n_replicas": 4,
+                            "max_chains": 4,
                         }
                     ],
                 }
