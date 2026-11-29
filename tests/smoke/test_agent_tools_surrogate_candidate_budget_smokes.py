@@ -813,6 +813,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             priorities = agent_tools.get_priority()
 
         by_id = {entry["job_id"]: entry for entry in priorities}
+        self.assertTrue(all("user_id" not in entry for entry in priorities))
         self.assertEqual([entry["job_id"] for entry in priorities], ["job-high", "job-low"])
         self.assertEqual(
             by_id["job-high"]["signals"],
