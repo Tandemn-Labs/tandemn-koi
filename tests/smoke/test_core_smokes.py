@@ -72,7 +72,7 @@ def test_deployment_identity_normalizes_store_enrichment():
     requested = {
         "env": ["reserved", "aws", "r1", "z1", "H100"],
         "config": {"instance_type": "p5", "gpu_count": 8, "tp": 8, "pp": 1},
-        "n_replicas": 2,
+        "max_chains": 2,
         "mechanism_id": "M_requested",
     }
     observed = {
@@ -259,17 +259,34 @@ class CoreSmokeTests(unittest.TestCase):
                 tick=1,
             )
 
-    def test_rank_rejects_nonpositive_replica_count(self):
-        for replicas in (0, -1, False, 1.5):
-            with self.subTest(replicas=replicas), self.assertRaisesRegex(ValueError, "n_replicas"):
-                RankSpec.from_dict(
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {"gpu_count": 1},
-                        "n_replicas": replicas,
-                    }
-                )
+    def test_rank_validates_chain_bounds(self):
+        raw = {"role": "aggregate", "config": {"tp": 2, "pp": 1}, "max_chains": 3}
+        for name in ("min_chains", "max_chains"):
+            for value in (0, -1, False, 1.5):
+                with (
+                    self.subTest(field=name, value=value),
+                    self.assertRaisesRegex(ValueError, name),
+                ):
+                    RankSpec.from_dict({**raw, name: value})
+        with self.assertRaisesRegex(ValueError, "must not exceed"):
+            RankSpec.from_dict({**raw, "min_chains": 4})
+        with self.assertRaisesRegex(ValueError, "max_chains"):
+            RankSpec.from_dict({**raw, "max_chains": None})
+        for legacy_key in ("n_replicas", "chains"):
+            with (
+                self.subTest(legacy_key=legacy_key),
+                self.assertRaisesRegex(ValueError, "must use"),
+            ):
+                RankSpec.from_dict({**raw, legacy_key: 5})
+        for kind, minimum in (("online", 1), ("batch", 3)):
+            with self.subTest(kind=kind):
+                rank = RankSpec.from_dict(raw)
+                rank.validate_chain_bounds(kind)
+                self.assertEqual((rank.min_chains, rank.max_chains), (minimum, 3))
+                self.assertEqual(rank.total_gpus(), 6)
+                self.assertEqual(RankSpec.from_dict(rank.to_dict()), rank)
+        with self.assertRaisesRegex(ValueError, "batch ranks require"):
+            RankSpec.from_dict({**raw, "min_chains": 1}).validate_chain_bounds("batch")
 
     def test_plan_action_autofills_and_preserves_rank_ids(self):
         plan = Plan.from_raw(
@@ -283,7 +300,7 @@ class CoreSmokeTests(unittest.TestCase):
                                 "role": "aggregate",
                                 "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                                 "config": {"gpu_count": 1},
-                                "n_replicas": 1,
+                                "max_chains": 1,
                                 "predicted_y": {"p99_ttft_ms": 120.0},
                                 "predicted_v": {"kv_cache_util": 0.4},
                             },
@@ -292,7 +309,7 @@ class CoreSmokeTests(unittest.TestCase):
                                 "rank_id": "latency_rank",
                                 "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                                 "config": {"gpu_count": 1},
-                                "n_replicas": 1,
+                                "max_chains": 1,
                             },
                         ],
                     }
