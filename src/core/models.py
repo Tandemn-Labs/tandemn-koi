@@ -228,9 +228,11 @@ def deployment_rank_identity(raw, *, replicas: int | None = None) -> tuple:
             raise ValueError(f"deployment {name} must be a positive integer")
         return parsed
 
-    replica_count = _positive_replica_count(
-        replicas if replicas is not None else shape.get("n_replicas")
+    replica_count = _positive_chain_count(
+        replicas if replicas is not None else shape.get("max_chains", 1)
     )
+    minimum = shape.get("min_chains")
+    min_chains = _positive_chain_count(1 if minimum is None else minimum, "min_chains")
     return (
         tuple(str(part) for part in env),
         str(config.get("instance_type") or ""),
@@ -241,6 +243,7 @@ def deployment_rank_identity(raw, *, replicas: int | None = None) -> tuple:
         positive_int("ep"),
         positive_int("cp"),
         positive_int("num_nodes_per_chain"),
+        min_chains,
         replica_count,
     )
 
@@ -258,20 +261,19 @@ def env_gpu_type(env) -> str | None:
     return str(env_tuple[ENV_GPU_TYPE_INDEX])
 
 
-def _positive_replica_count(value) -> int:
-    value = 1 if value is None else value
+def _positive_chain_count(value, name: str = "max_chains") -> int:
     if isinstance(value, bool):
-        raise ValueError("rank n_replicas must be a positive integer")
+        raise ValueError(f"rank {name} must be a positive integer")
     try:
         parsed = int(value)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("rank n_replicas must be a positive integer") from exc
+        raise ValueError(f"rank {name} must be a positive integer") from exc
     try:
         exact = float(value) == parsed
     except (TypeError, ValueError, OverflowError):
         exact = False
     if parsed < 1 or not exact:
-        raise ValueError("rank n_replicas must be a positive integer")
+        raise ValueError(f"rank {name} must be a positive integer")
     return parsed
 
 
@@ -281,7 +283,7 @@ class RankSpec:
 
     v0 is AGGREGATE-ONLY: role is always "aggregate" (one engine serves
     prefill+decode). The role-keyed shorthand {"aggregate": {"gpu": ...,
-    "chains": ...}} is accepted by from_dict, but the canonical stored form
+    "max_chains": ...}} is accepted by from_dict, but the canonical stored form
     is explicit. env and mechanism_id are NOT in the illustrative shorthand
     yet both are required by the system: env is the ICP environment AND the
     launch target (gpu_type alone cannot be launched - which cloud/region?),
@@ -293,7 +295,8 @@ class RankSpec:
     role: str  # v0: "aggregate" only ("prefill"/"decode" disabled, see KNOWN_ROLES)
     env: tuple | None  # (market, cloud, region, zone, gpu_type)
     config: dict  # X decision variables for this chain
-    n_replicas: int = 1  # "chains" in the shorthand
+    max_chains: int = 1
+    min_chains: int | None = None  # Resolved once the job's online/batch kind is known.
     rank_id: str | None = None  # globally unique Store rank id
     mechanism_id: str | None = None
     chain_id: str | None = None  # stable fingerprint for switch-cost delta matching
@@ -303,13 +306,33 @@ class RankSpec:
     prediction_lineage: dict | None = None
     rationale: str | None = None
 
+    def __post_init__(self) -> None:
+        # Automatically runs when RankSpec is constructed
+        # It checks that counts are positive integers and any
+        # supplied minimum does not exceed the maximum.
+        self.validate_chain_bounds()
+
+    def validate_chain_bounds(self, job_kind: str | None = None) -> None:
+        """Resolve omitted minima and enforce online bounds or a fixed batch count."""
+        self.max_chains = _positive_chain_count(self.max_chains)
+        if self.min_chains is None:
+            if job_kind is None:
+                return
+            self.min_chains = self.max_chains if job_kind == "batch" else 1
+        else:
+            self.min_chains = _positive_chain_count(self.min_chains, "min_chains")
+        if self.min_chains > self.max_chains:
+            raise ValueError("rank min_chains must not exceed max_chains")
+        if job_kind == "batch" and self.min_chains != self.max_chains:
+            raise ValueError("batch ranks require min_chains = max_chains")
+
     @classmethod
     def from_dict(cls, raw) -> "RankSpec":
         """Parse a rank from the explicit form or the role-keyed shorthand.
 
-        Explicit: {"role", "rank_id", "env", "config", "n_replicas", "mechanism_id"}.
+        Explicit: {"role", "rank_id", "env", "config", "min_chains", "max_chains", "mechanism_id"}.
         Shorthand: {"aggregate": {"gpu":..., "count":..., "tp":..., "pp":...,
-                    "chains":..., "env":..., "mechanism_id":...}}.
+                    "min_chains":..., "max_chains":..., "env":..., "mechanism_id":...}}.
 
         v0 is aggregate-only; a prefill/decode rank (either form) is
         rejected with a clear error until disaggregation lands.
@@ -320,6 +343,12 @@ class RankSpec:
         """
         if not isinstance(raw, dict):
             raise ValueError(f"rank must be a dict, got {type(raw).__name__}")
+
+        count_source = raw
+        if len(raw) == 1 and isinstance(raw.get("aggregate"), dict):
+            count_source = raw["aggregate"]
+        if "n_replicas" in count_source or "chains" in count_source:
+            raise ValueError("rank chain bounds must use min_chains/max_chains")
 
         requested = next(iter(raw)) if len(raw) == 1 else raw.get("role")
         if requested in _V0_DISABLED_ROLES:
@@ -344,13 +373,14 @@ class RankSpec:
                 predicted_v = inner.pop("predicted_v", None)
                 prediction_lineage = inner.pop("prediction_lineage", None)
                 rationale = inner.pop("rationale", None)
-                n_rep_raw = inner.pop("chains", inner.pop("n_replicas", 1))
-                n_rep = _positive_replica_count(n_rep_raw)
+                max_chains = inner.pop("max_chains", 1)
+                min_chains = inner.pop("min_chains", None)
                 return cls(
                     role=only_key,
                     env=_as_env_tuple(env),
                     config=_strip_engine_knobs(inner),
-                    n_replicas=n_rep,
+                    max_chains=max_chains,
+                    min_chains=min_chains,
                     rank_id=rank_id,
                     mechanism_id=mech,
                     chain_id=chain_id,
@@ -364,15 +394,12 @@ class RankSpec:
         role = raw.get("role")
         if role not in KNOWN_ROLES:
             raise ValueError(f"rank role must be one of {sorted(KNOWN_ROLES)}, got {role!r}")
-        n_rep_raw = (
-            raw.get("n_replicas") if raw.get("n_replicas") is not None else raw.get("chains", 1)
-        )
-        n_replicas = _positive_replica_count(n_rep_raw)
         return cls(
             role=role,
             env=_as_env_tuple(raw.get("env")),
             config=_strip_engine_knobs(raw.get("config", {})),
-            n_replicas=n_replicas,
+            max_chains=raw.get("max_chains", 1),
+            min_chains=raw.get("min_chains"),
             rank_id=raw.get("rank_id"),
             mechanism_id=raw.get("mechanism_id"),
             chain_id=raw.get("chain_id"),
@@ -388,7 +415,8 @@ class RankSpec:
             "role": self.role,
             "env": list(self.env) if self.env else None,
             "config": dict(self.config),
-            "n_replicas": self.n_replicas,
+            "max_chains": self.max_chains,
+            "min_chains": self.min_chains,
             "rank_id": self.rank_id,
             "mechanism_id": self.mechanism_id,
             "chain_id": self.chain_id,
@@ -415,8 +443,8 @@ class RankSpec:
         return max(1, int(cfg.get("tp", 1)) * int(cfg.get("pp", 1)))
 
     def total_gpus(self) -> int:
-        """Total GPUs this rank consumes: n_replicas * gpus_per_chain."""
-        return self.n_replicas * self.gpus_per_chain()
+        """Total GPUs this rank consumes: max_chains * gpus_per_chain."""
+        return self.max_chains * self.gpus_per_chain()
 
 
 @dataclass
