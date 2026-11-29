@@ -464,6 +464,39 @@ class ResourceMapManager:
                     return [node_type.id for node_type in pool.node_types]
         raise KeyError((cluster_id, pool_id))
 
+    def get_active_job_ids(self) -> list[str]:
+        """Return active and pending job IDs once, in snapshot order."""
+        active_phases = {
+            resource_map_pb2.WORKLOAD_PHASE_PENDING,
+            resource_map_pb2.WORKLOAD_PHASE_STARTING,
+            resource_map_pb2.WORKLOAD_PHASE_RUNNING,
+            resource_map_pb2.WORKLOAD_PHASE_DEGRADED,
+            resource_map_pb2.WORKLOAD_PHASE_DRAINING,
+        }
+        job_ids: list[str] = []
+        seen: set[str] = set()
+        for cluster in self.get_frozen_resource_map().cluster_resource_maps:
+            for job in cluster.jobs:
+                if job.status.phase in active_phases and job.job_id not in seen:
+                    job_ids.append(job.job_id)
+                    seen.add(job.job_id)
+        return job_ids
+
+    def get_rank_state(self, job_id: str, rank_id: str) -> resource_map_pb2.RankState:
+        """Return the reported rank state, searching across all clusters."""
+        for cluster in self.get_frozen_resource_map().cluster_resource_maps:
+            for job in cluster.jobs:
+                if job.job_id != job_id:
+                    continue
+                for rank in job.ranks:
+                    if rank.rank_id == rank_id:
+                        return rank
+        raise KeyError((job_id, rank_id))
+
+    def get_rank_chains(self, job_id: str, rank_id: str) -> list[resource_map_pb2.ChainState]:
+        """Return explicitly reported chains with their lifecycle state."""
+        return list(self.get_rank_state(job_id, rank_id).chains)
+
     def get_node_type(
         self, cluster_id: str, pool_id: str, node_type_id: str
     ) -> resource_map_pb2.NodeType:

@@ -240,6 +240,66 @@ class EigResourceSmokeTests(unittest.TestCase):
             resource_map_service_pb2.GetCurrGlobalRMRequest()
         )
 
+    def test_live_job_and_rank_views_span_clusters(self):
+        response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+        for cluster_id in ("aws", "gcp"):
+            cluster = response.global_resource_map.cluster_resource_maps.add(logical_counter=1)
+            cluster.cluster.cluster_id = cluster_id
+            cluster.collected_at.FromJsonString("2026-11-19T10:00:00Z")
+            response.global_resource_map.vector_clock[cluster_id] = 1
+            job = cluster.jobs.add(job_id="shared")
+            job.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+            rank = job.ranks.add(rank_id=f"{cluster_id}-rank", min_chains=1, max_chains=3)
+            rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_DEGRADED
+            for chain_id, phase in (
+                ("chain-0", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
+                ("chain-1", resource_map_pb2.WORKLOAD_PHASE_PENDING),
+            ):
+                chain = rank.chains.add(chain_id=chain_id)
+                chain.status.phase = phase
+                chain.pods.add(pod_index=0).status.phase = phase
+        aws, gcp = response.global_resource_map.cluster_resource_maps
+        for job_id, phase in (
+            ("pending", resource_map_pb2.WORKLOAD_PHASE_PENDING),
+            ("starting", resource_map_pb2.WORKLOAD_PHASE_STARTING),
+            ("degraded", resource_map_pb2.WORKLOAD_PHASE_DEGRADED),
+            ("draining", resource_map_pb2.WORKLOAD_PHASE_DRAINING),
+            ("finished", resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED),
+            ("failed", resource_map_pb2.WORKLOAD_PHASE_FAILED),
+        ):
+            aws.jobs.add(job_id=job_id).status.phase = phase
+        finished = aws.jobs.add(job_id="partly-finished")
+        finished.status.phase = resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED
+        running = gcp.jobs.add(job_id="partly-finished")
+        running.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+        stub = Mock()
+        stub.GetCurrGlobalRM.return_value = response
+        manager = ResourceMapManager(resource_map_stub=stub)
+        manager.snapshot_resource_map(tick=42)
+        response.global_resource_map.Clear()
+
+        self.assertEqual(
+            manager.get_active_job_ids(),
+            ["shared", "pending", "starting", "degraded", "draining", "partly-finished"],
+        )
+        rank = manager.get_rank_state("shared", "gcp-rank")
+        self.assertEqual(rank.status.phase, resource_map_pb2.WORKLOAD_PHASE_DEGRADED)
+        self.assertEqual(rank.max_chains, 3)
+        rank.Clear()
+        chains = manager.get_rank_chains("shared", "gcp-rank")
+        self.assertEqual([chain.chain_id for chain in chains], ["chain-0", "chain-1"])
+        self.assertEqual(chains[1].status.phase, resource_map_pb2.WORKLOAD_PHASE_PENDING)
+        self.assertEqual(chains[1].pods[0].status.phase, resource_map_pb2.WORKLOAD_PHASE_PENDING)
+        chains[1].Clear()
+        self.assertEqual(manager.get_rank_chains("shared", "gcp-rank")[1].chain_id, "chain-1")
+        with self.assertRaises(KeyError):
+            manager.get_rank_state("pending", "gcp-rank")
+        with self.assertRaises(KeyError):
+            manager.get_rank_chains("shared", "missing-rank")
+        stub.GetCurrGlobalRM.assert_called_once_with(
+            resource_map_service_pb2.GetCurrGlobalRMRequest()
+        )
+
     def test_underfilled_cloud_instances_consume_full_instance_capacity(self):
         env = "reserved|aws|us-east-2|use2-az3|A100"
 
