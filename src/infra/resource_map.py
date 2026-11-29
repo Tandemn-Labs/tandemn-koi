@@ -526,6 +526,78 @@ class ResourceMapManager:
         idle_nodes = node_type.total_count - len(node_type.in_use)
         return free_capacity + [node_type.accelerators_per_node] * idle_nodes
 
+    def schedulable_capacity_per_node(
+        self, cluster_id: str, pool_id: str, node_type_id: str
+    ) -> list[int]:
+        """Pack outstanding commitments with MostAllocated, preserving bound pods."""
+        # TODO (hetarth): reduce complexity of this code by separing packing
+        # and double counting into separate functions
+        free_capacity = self.physical_free_capacity_per_node(cluster_id, pool_id, node_type_id)
+        node_type = self.get_node_type(cluster_id, pool_id, node_type_id)
+        bound_pods = {
+            (allocation.job_id, allocation.rank_id, allocation.chain_id, allocation.pod_index)
+            for physical_occupancy in node_type.in_use
+            for allocation in physical_occupancy.allocations
+        }
+        future_chain_counts: dict[tuple[str, str], int] = {}
+        for reservation in node_type.reserved_for_autoscaling:
+            rank_key = (reservation.job_id, reservation.rank_id)
+            future_chain_counts[rank_key] = (
+                future_chain_counts.get(rank_key, 0) + reservation.additional_chains
+            )
+        pod_demands: list[int] = []
+        for cluster in self.get_frozen_resource_map().cluster_resource_maps:
+            if cluster.cluster.cluster_id != cluster_id:
+                continue
+            for job in sorted(cluster.jobs, key=lambda job: job.job_id):
+                for rank in sorted(job.ranks, key=lambda rank: rank.rank_id):
+                    requirements = [
+                        (index, requirement)
+                        for index, requirement in enumerate(rank.pod_requirements)
+                        if requirement.pool_id == pool_id
+                        and requirement.node_type_id == node_type_id
+                    ]
+                    if not requirements:
+                        continue
+                    future_chains = future_chain_counts.get((job.job_id, rank.rank_id), 0)
+                    if rank.status.phase not in (
+                        resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED,
+                        resource_map_pb2.WORKLOAD_PHASE_FAILED,
+                    ):
+                        # reported_chains = len(rank.chains) + future_chains
+                        # if reported_chains < rank.max_chains:
+                        #     raise ValueError(
+                        #         f"rank {job.job_id}/{rank.rank_id}: {reported_chains} chains "
+                        #         f"accounted for, max_chains={rank.max_chains}"
+                        #     )
+                        # TODO: TDCP should guarantee this. Check once its made.
+                        # Unbound slots, including failed chains, retain the active rank's footprint.
+                        for chain in sorted(rank.chains, key=lambda chain: chain.chain_id):
+                            for pod_index, requirement in requirements:
+                                pod_key = (job.job_id, rank.rank_id, chain.chain_id, pod_index)
+                                if pod_key not in bound_pods:
+                                    pod_demands.append(requirement.accelerator_count)
+                    # Future copies reuse the rank template and follow its reported chains for ties.
+                    for _ in range(future_chains):
+                        pod_demands.extend(
+                            requirement.accelerator_count for _, requirement in requirements
+                        )
+
+        for accelerator_count in sorted(pod_demands, reverse=True):
+            fitting_nodes = [
+                (available, index)
+                for index, available in enumerate(free_capacity)
+                if available >= accelerator_count
+            ]
+            if not fitting_nodes:
+                raise ValueError(
+                    f"target {(cluster_id, pool_id, node_type_id)}: committed "
+                    f"{accelerator_count}-accelerator pod cannot fit"
+                )
+            _, node_index = min(fitting_nodes)
+            free_capacity[node_index] -= accelerator_count
+        return free_capacity
+
     def snapshot(self) -> ClusterResourceSnapshot:
         return self.snapshot_cluster_state(tick=None)
 
