@@ -228,6 +228,148 @@ class EigResourceSmokeTests(unittest.TestCase):
             manager.get_frozen_resource_map()
         stub.GetCurrGlobalRM.assert_not_called()
 
+    def test_schedulable_capacity_protects_maximum_across_scale_up(self):
+        cases = [
+            (1, 1, 1, 2, [0, 6]),
+            (1, 3, 1, 2, [0, 6]),
+            (3, 3, 1, 2, [0, 6]),
+            (1, 1, 2, 3, [0, 0, 4]),
+        ]
+        for tick, (bound_count, chain_count, pod_count, node_count, expected) in enumerate(cases):
+            with self.subTest(bound=bound_count, chains=chain_count, pods=pod_count):
+                response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+                cluster = response.global_resource_map.cluster_resource_maps.add(logical_counter=1)
+                cluster.cluster.cluster_id = "aws"
+                cluster.collected_at.FromJsonString("2026-11-19T10:00:00Z")
+                response.global_resource_map.vector_clock["aws"] = 1
+                node_type = cluster.capacity_pools.add(id="default").node_types.add(
+                    id="gpu", accelerators_per_node=8, total_count=node_count
+                )
+                job = cluster.jobs.add(
+                    job_id="online", workload_kind=resource_map_pb2.WORKLOAD_KIND_ONLINE
+                )
+                job.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+                rank = job.ranks.add(rank_id="rank-0", min_chains=1, max_chains=5)
+                rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_DEGRADED
+                rank.runtime.parallelism.data = 7
+                for _ in range(pod_count):
+                    rank.pod_requirements.add(
+                        pool_id="default", node_type_id="gpu", accelerator_count=2
+                    )
+                physical_occupancy = node_type.in_use.add()
+                for chain_index in range(chain_count):
+                    chain = rank.chains.add(chain_id=f"chain-{chain_index}")
+                    chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                    for pod_index in range(pod_count):
+                        pod = chain.pods.add(pod_index=pod_index)
+                        pod.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                        if chain_index * pod_count + pod_index < bound_count:
+                            physical_occupancy.allocations.add(
+                                job_id=job.job_id,
+                                rank_id=rank.rank_id,
+                                chain_id=chain.chain_id,
+                                pod_index=pod_index,
+                                accelerator_count=2,
+                            )
+                reservation = node_type.reserved_for_autoscaling.add(
+                    job_id=job.job_id,
+                    rank_id=rank.rank_id,
+                    additional_chains=5 - chain_count,
+                    pod_requirements=rank.pod_requirements,
+                )
+                reservation.additional_chains -= 1
+                node_type.reserved_for_autoscaling.add(
+                    job_id=job.job_id,
+                    rank_id=rank.rank_id,
+                    additional_chains=1,
+                    pod_requirements=rank.pod_requirements,
+                )
+                stub = Mock()
+                stub.GetCurrGlobalRM.return_value = response
+                manager = ResourceMapManager(resource_map_stub=stub)
+                snapshot = manager.snapshot_resource_map(tick=tick)
+
+                self.assertEqual(
+                    manager.schedulable_capacity_per_node("aws", "default", "gpu"), expected
+                )
+                self.assertEqual(manager.get_frozen_resource_map(), snapshot)
+                stub.GetCurrGlobalRM.assert_called_once_with(
+                    resource_map_service_pb2.GetCurrGlobalRMRequest()
+                )
+
+                rank.chains[-1].status.phase = resource_map_pb2.WORKLOAD_PHASE_FAILED
+                for pod in rank.chains[-1].pods:
+                    pod.status.phase = resource_map_pb2.WORKLOAD_PHASE_FAILED
+                manager.snapshot_resource_map(tick=tick + 1)
+                self.assertEqual(
+                    manager.schedulable_capacity_per_node("aws", "default", "gpu"), expected
+                )
+
+                rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_FAILED
+                node_type.ClearField("reserved_for_autoscaling")
+                manager.snapshot_resource_map(tick=tick + 2)
+                self.assertEqual(
+                    manager.schedulable_capacity_per_node("aws", "default", "gpu"),
+                    [8 - bound_count * 2] + [8] * (node_count - 1),
+                )
+
+    def test_schedulable_capacity_packs_largest_first_on_fullest_fitting_node(self):
+        cases = [
+            ("largest first", [4, 3], [2, 3, 4], [0, 0]),
+            ("most allocated", [4, 4, 0], [4, 4], [0, 0, 8]),
+            ("node order tie", [4, 4, 0], [4], [0, 4, 8]),
+            ("fragmented", [4, 4], [8], None),
+            ("overcommitted", [4, 4], [4, 4, 4], None),
+        ]
+        for label, allocated_counts, pending_counts, expected in cases:
+            with self.subTest(label=label):
+                response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+                cluster = response.global_resource_map.cluster_resource_maps.add(logical_counter=1)
+                cluster.cluster.cluster_id = "aws"
+                cluster.collected_at.FromJsonString("2026-11-19T10:00:00Z")
+                response.global_resource_map.vector_clock["aws"] = 1
+                node_type = cluster.capacity_pools.add(id="default").node_types.add(
+                    id="gpu", accelerators_per_node=8, total_count=len(allocated_counts)
+                )
+                for index, count in enumerate(allocated_counts + pending_counts):
+                    if count == 0:
+                        continue
+                    job = cluster.jobs.add(job_id=f"job-{index}")
+                    job.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+                    rank = job.ranks.add(rank_id=f"rank-{index}", min_chains=1, max_chains=1)
+                    rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+                    rank.pod_requirements.add(
+                        pool_id="default", node_type_id="gpu", accelerator_count=count
+                    )
+                    chain = rank.chains.add(chain_id="chain-0")
+                    chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                    pod = chain.pods.add(pod_index=0)
+                    pod.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                    if index < len(allocated_counts):
+                        node_type.in_use.add().allocations.add(
+                            job_id=job.job_id,
+                            rank_id=rank.rank_id,
+                            chain_id=chain.chain_id,
+                            pod_index=0,
+                            accelerator_count=count,
+                        )
+                stub = Mock()
+                stub.GetCurrGlobalRM.return_value = response
+                manager = ResourceMapManager(resource_map_stub=stub)
+                snapshot = manager.snapshot_resource_map(tick=42)
+
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "committed .* pod cannot fit"):
+                        manager.schedulable_capacity_per_node("aws", "default", "gpu")
+                else:
+                    self.assertEqual(
+                        manager.schedulable_capacity_per_node("aws", "default", "gpu"), expected
+                    )
+                self.assertEqual(manager.get_frozen_resource_map(), snapshot)
+                stub.GetCurrGlobalRM.assert_called_once_with(
+                    resource_map_service_pb2.GetCurrGlobalRMRequest()
+                )
+
     def test_live_resource_map_propagates_rpc_errors(self):
         stub = Mock()
         manager = ResourceMapManager(resource_map_stub=stub)
@@ -247,10 +389,14 @@ class EigResourceSmokeTests(unittest.TestCase):
             cluster.cluster.cluster_id = cluster_id
             cluster.collected_at.FromJsonString("2026-11-19T10:00:00Z")
             response.global_resource_map.vector_clock[cluster_id] = 1
+            node_type = cluster.capacity_pools.add(id="default").node_types.add(
+                id="gpu", accelerator_model="H100", accelerators_per_node=8, total_count=2
+            )
             job = cluster.jobs.add(job_id="shared")
             job.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
             rank = job.ranks.add(rank_id=f"{cluster_id}-rank", min_chains=1, max_chains=3)
             rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_DEGRADED
+            rank.pod_requirements.add(pool_id="default", node_type_id="gpu", accelerator_count=2)
             for chain_id, phase in (
                 ("chain-0", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
                 ("chain-1", resource_map_pb2.WORKLOAD_PHASE_PENDING),
@@ -258,7 +404,32 @@ class EigResourceSmokeTests(unittest.TestCase):
                 chain = rank.chains.add(chain_id=chain_id)
                 chain.status.phase = phase
                 chain.pods.add(pod_index=0).status.phase = phase
+            node_type.in_use.add().allocations.add(
+                job_id=job.job_id,
+                rank_id=rank.rank_id,
+                chain_id="chain-0",
+                pod_index=0,
+                accelerator_count=2,
+            )
+            node_type.reserved_for_autoscaling.add(
+                job_id=job.job_id,
+                rank_id=rank.rank_id,
+                additional_chains=1,
+                pod_requirements=rank.pod_requirements,
+            )
         aws, gcp = response.global_resource_map.cluster_resource_maps
+        aws.capacity_pools[0].node_types.add(
+            id="l4-1", accelerator_model="L4", accelerators_per_node=1, total_count=4
+        )
+        aws.capacity_pools.add(id="spare").node_types.add(
+            id="gpu", accelerators_per_node=8, total_count=1
+        )
+        spare_rank = aws.jobs[0].ranks.add(rank_id="spare-rank", min_chains=1, max_chains=1)
+        spare_rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+        spare_rank.pod_requirements.add(pool_id="spare", node_type_id="gpu", accelerator_count=8)
+        spare_chain = spare_rank.chains.add(chain_id="chain-0")
+        spare_chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+        spare_chain.pods.add(pod_index=0).status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
         for job_id, phase in (
             ("pending", resource_map_pb2.WORKLOAD_PHASE_PENDING),
             ("starting", resource_map_pb2.WORKLOAD_PHASE_STARTING),
@@ -282,6 +453,12 @@ class EigResourceSmokeTests(unittest.TestCase):
             manager.get_active_job_ids(),
             ["shared", "pending", "starting", "degraded", "draining", "partly-finished"],
         )
+        self.assertEqual(manager.schedulable_capacity_per_node("aws", "default", "gpu"), [2, 8])
+        self.assertEqual(
+            manager.schedulable_capacity_per_node("aws", "default", "l4-1"), [1, 1, 1, 1]
+        )
+        self.assertEqual(manager.schedulable_capacity_per_node("gcp", "default", "gpu"), [2, 8])
+        self.assertEqual(manager.schedulable_capacity_per_node("aws", "spare", "gpu"), [0])
         rank = manager.get_rank_state("shared", "gcp-rank")
         self.assertEqual(rank.status.phase, resource_map_pb2.WORKLOAD_PHASE_DEGRADED)
         self.assertEqual(rank.max_chains, 3)
