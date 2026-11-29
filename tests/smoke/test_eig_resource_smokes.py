@@ -18,7 +18,7 @@ from src.infra.resource_map import (
     _run_used_capacity_check,
     _SmokeResourceMapManager,
 )
-from tdcp import global_resource_map_pb2, resource_map_service_pb2
+from tdcp import global_resource_map_pb2, resource_map_pb2, resource_map_service_pb2
 
 
 @dataclass
@@ -130,13 +130,21 @@ class EigResourceSmokeTests(unittest.TestCase):
 
     def test_live_resource_map_stays_frozen_until_next_tick(self):
         response = resource_map_service_pb2.GetCurrGlobalRMResponse()
-        for cluster_id, counter in (("aws", 12), ("gcp", 7)):
+        for cluster_id, counter, accelerators in (("aws", 12, 8), ("gcp", 7, 1)):
             cluster = response.global_resource_map.cluster_resource_maps.add(
                 logical_counter=counter
             )
             cluster.cluster.cluster_id = cluster_id
             cluster.collected_at.FromJsonString("2026-11-19T10:00:00Z")
+            cluster.capacity_pools.add(id="default", max_nodes=10).node_types.add(
+                id="gpu", accelerators_per_node=accelerators, total_count=3
+            )
             response.global_resource_map.vector_clock[cluster_id] = counter
+        aws = response.global_resource_map.cluster_resource_maps[0]
+        aws.capacity_pools[0].node_types.add(id="future", accelerators_per_node=8)
+        aws.capacity_pools.add(id="spare").node_types.add(
+            id="gpu", accelerators_per_node=2, total_count=1
+        )
         stub = Mock()
         stub.GetCurrGlobalRM.return_value = response
         manager = ResourceMapManager(resource_map_stub=stub)
@@ -156,6 +164,28 @@ class EigResourceSmokeTests(unittest.TestCase):
         self.assertEqual(
             frozen.cluster_resource_maps[0].collected_at.ToJsonString(), "2026-11-19T10:00:00Z"
         )
+        self.assertEqual(manager.get_all_cluster_ids(), ["aws", "gcp"])
+        self.assertEqual(manager.get_all_pool_ids("aws"), ["default", "spare"])
+        self.assertEqual(manager.get_all_pool_ids("gcp"), ["default"])
+        self.assertEqual(manager.get_all_node_type_ids("aws", "default"), ["gpu", "future"])
+        self.assertEqual(manager.get_all_node_type_ids("gcp", "default"), ["gpu"])
+        node_type = manager.get_node_type("aws", "default", "gpu")
+        self.assertEqual(node_type.accelerators_per_node, 8)
+        node_type.total_count = 100
+        self.assertEqual(
+            manager.physical_free_capacity_per_node("aws", "default", "gpu"), [8, 8, 8]
+        )
+        self.assertEqual(manager.physical_free_capacity_per_node("aws", "default", "future"), [])
+        self.assertEqual(manager.physical_free_capacity_per_node("aws", "spare", "gpu"), [2])
+        self.assertEqual(
+            manager.physical_free_capacity_per_node("gcp", "default", "gpu"), [1, 1, 1]
+        )
+        with self.assertRaises(KeyError):
+            manager.get_all_pool_ids("missing")
+        with self.assertRaises(KeyError):
+            manager.get_all_node_type_ids("gcp", "spare")
+        with self.assertRaises(KeyError):
+            manager.get_node_type("gcp", "default", "future")
         stub.GetCurrGlobalRM.assert_called_once_with(
             resource_map_service_pb2.GetCurrGlobalRMRequest()
         )
@@ -164,7 +194,32 @@ class EigResourceSmokeTests(unittest.TestCase):
         self.assertEqual(manager.snapshot_resource_map(tick=43), empty)
         self.assertEqual(manager.snapshot_resource_map(tick=43), empty)
         self.assertEqual(manager.get_frozen_resource_map(), empty)
+        self.assertEqual(manager.get_all_cluster_ids(), [])
         self.assertEqual(stub.GetCurrGlobalRM.call_count, 2)
+
+    def test_physical_free_capacity_preserves_shared_node_occupancy(self):
+        cases = [
+            (3, [[4, 2], [3]], [2, 5, 8]),
+            (1, [[4, 4]], [0]),
+            (2, [], [8, 8]),
+            (0, [], []),
+        ]
+        manager = ResourceMapManager()
+        for total_count, allocations, expected in cases:
+            with self.subTest(total_count=total_count, allocations=allocations):
+                node_type = resource_map_pb2.NodeType(
+                    id="gpu", accelerators_per_node=8, total_count=total_count
+                )
+                for counts in allocations:
+                    node = node_type.in_use.add()
+                    for count in counts:
+                        node.allocations.add(accelerator_count=count)
+                with patch.object(manager, "get_node_type", return_value=node_type) as lookup:
+                    self.assertEqual(
+                        manager.physical_free_capacity_per_node("aws", "default", "gpu"),
+                        expected,
+                    )
+                    lookup.assert_called_once_with("aws", "default", "gpu")
 
     def test_live_resource_map_requires_explicit_acquisition(self):
         stub = Mock()

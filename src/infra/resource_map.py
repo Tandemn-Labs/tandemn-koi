@@ -14,7 +14,7 @@ from tandemn_system_data.clients import (  # type: ignore[import-untyped]
     PostgresClient,
     ResourceMapStore,
 )
-from tdcp import global_resource_map_pb2, resource_map_service_pb2
+from tdcp import global_resource_map_pb2, resource_map_pb2, resource_map_service_pb2
 
 ACTIVE_CHAIN_STATUSES = ("launching", "running")
 WAITING_JOB_STATUSES = ("waiting",)
@@ -439,6 +439,59 @@ class ResourceMapManager:
         if self._frozen_resource_map is None:
             raise RuntimeError("resource map has not been acquired for this tick")
         return deepcopy(self._frozen_resource_map)
+
+    def get_all_cluster_ids(self) -> list[str]:
+        """Return visible cluster IDs in snapshot order."""
+        return [
+            cluster.cluster.cluster_id
+            for cluster in self.get_frozen_resource_map().cluster_resource_maps
+        ]
+
+    def get_all_pool_ids(self, cluster_id: str) -> list[str]:
+        """Return pool IDs within the selected cluster."""
+        for cluster in self.get_frozen_resource_map().cluster_resource_maps:
+            if cluster.cluster.cluster_id == cluster_id:
+                return [pool.id for pool in cluster.capacity_pools]
+        raise KeyError(cluster_id)
+
+    def get_all_node_type_ids(self, cluster_id: str, pool_id: str) -> list[str]:
+        """Return node-type IDs within the selected cluster and pool."""
+        for cluster in self.get_frozen_resource_map().cluster_resource_maps:
+            if cluster.cluster.cluster_id != cluster_id:
+                continue
+            for pool in cluster.capacity_pools:
+                if pool.id == pool_id:
+                    return [node_type.id for node_type in pool.node_types]
+        raise KeyError((cluster_id, pool_id))
+
+    def get_node_type(
+        self, cluster_id: str, pool_id: str, node_type_id: str
+    ) -> resource_map_pb2.NodeType:
+        """Resolve a target from the frozen map."""
+        for cluster in self.get_frozen_resource_map().cluster_resource_maps:
+            if cluster.cluster.cluster_id != cluster_id:
+                continue
+            for pool in cluster.capacity_pools:
+                if pool.id != pool_id:
+                    continue
+                for node_type in pool.node_types:
+                    if node_type.id == node_type_id:
+                        return node_type
+        raise KeyError((cluster_id, pool_id, node_type_id))
+
+    def physical_free_capacity_per_node(
+        self, cluster_id: str, pool_id: str, node_type_id: str
+    ) -> list[int]:
+        """Subtract bound allocations only; pending and future demands are separate."""
+        node_type = self.get_node_type(cluster_id, pool_id, node_type_id)
+        free_capacity = []
+        for physical_occupancy in node_type.in_use:
+            allocated = sum(
+                allocation.accelerator_count for allocation in physical_occupancy.allocations
+            )
+            free_capacity.append(node_type.accelerators_per_node - allocated)
+        idle_nodes = node_type.total_count - len(node_type.in_use)
+        return free_capacity + [node_type.accelerators_per_node] * idle_nodes
 
     def snapshot(self) -> ClusterResourceSnapshot:
         return self.snapshot_cluster_state(tick=None)
