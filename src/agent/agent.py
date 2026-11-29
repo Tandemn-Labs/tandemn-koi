@@ -657,8 +657,6 @@ class KoiAgentHarness:
             model here cuts cost where quality matters least.
         resource_map: Cluster resource service (snapshot, simulation,
             keep-all plan builder). Also reachable via agent_tools.
-        user_registry: Optional user policy service for envelopes. None
-            means Store user owns all visible capacity in v0.
         plan_validator: Optional validator with val_plan(...) used to
             pre-screen K_P candidates before scoring. S5 still runs the
             authoritative validation.
@@ -682,7 +680,6 @@ class KoiAgentHarness:
         llm_client,
         specialist_llm_client=None,
         resource_map=None,
-        user_registry=None,
         plan_validator=None,
         tool_dependencies: dict[str, Any] | None = None,
         config: dict[str, Any] | None = None,
@@ -690,7 +687,6 @@ class KoiAgentHarness:
         cfg = config or {}
         self.llm = llm_client
         self.resource_map = resource_map
-        self.user_registry = user_registry
         self.plan_validator = plan_validator
         self.k_p = int(cfg.get("k_p", K_P))
         self.k_max = int(cfg.get("k_max", K_MAX))
@@ -715,7 +711,6 @@ class KoiAgentHarness:
             agent_tools.bind_tools(**tool_dependencies)
         agent_tools.bind_tools(
             specialist_runner=self.specialist_runner,
-            user_registry=user_registry,
             resource_map=resource_map,
             plan_validator=plan_validator,
         )
@@ -889,7 +884,6 @@ class KoiAgentHarness:
             evidence_store=evidence_store,
             mechanism_registry=mechanism_registry,
             resource_map=self.resource_map,
-            user_registry=self.user_registry,
             plan=None,
             tick=tick,
             **callables,
@@ -1625,7 +1619,7 @@ class KoiAgentHarness:
             "Full cluster state is loaded in the REPL - do NOT ask for it in "
             "the prompt; inspect it with code and print summaries only. REPL "
             "variables: cluster_snapshot, slow_state, evidence_store, "
-            "mechanism_registry, resource_map, user_registry, plan, tick. "
+            "mechanism_registry, resource_map, plan, tick. "
             "These are live OBJECTS, not dicts: do NOT subscript them "
             "(cluster_snapshot['resources'] raises) and do NOT print them raw "
             "(you get a useless '<...object at 0x...>' repr, not the contents). "
@@ -1641,7 +1635,7 @@ class KoiAgentHarness:
             "get_z_star, size_ladder, check_feasibility, ...).\n\n"
             # ---------- YOUR JOB THIS TICK ----------
             "YOUR JOB: produce one cluster-wide plan that maximizes aggregate "
-            "sigma, subject to user policy/quota, reserved GPU capacity, "
+            "sigma, subject to the shared budget envelope, reserved GPU capacity, "
             "physical chain feasibility and the swap budget B_t, while using "
             "point-capacity, base-latency, and DRO estimates to rank risk. Direct "
             "does not model request queues. Only the "

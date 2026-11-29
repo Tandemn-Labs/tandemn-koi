@@ -11,7 +11,7 @@ ENV = "reserved|aws|us-east-1|us-east-1b|L40S"
 
 
 def _slice():
-    return {"user_id": "usr_test", "env_budget": {ENV: 4}}
+    return {"env_budget": {ENV: 4}}
 
 
 def _valid_place():

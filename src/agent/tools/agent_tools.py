@@ -39,9 +39,9 @@ Tool catalog:
         get_gpu_capacity            free GPUs per env for one gpu_type
         get_job_brief               assembled specialist input for one job
 
-    user / budget:
-        build_user_envelopes        deterministic envelopes per user
-        get_user_envelopes          cached envelopes for this tick
+    budget:
+        build_user_envelopes        one shared resource envelope
+        get_user_envelopes          cached envelope for this tick
         allocate_budget_book        default BudgetBook from priority + free GPUs
         validate_budget_book        deterministic BudgetBook validation
         run_job_specialists         bounded per-job specialist calls (post-validation)
@@ -365,7 +365,6 @@ class _ToolContext:
     switchcost_module = None
     plan_validator = None
     regret_calculator = None
-    user_registry = None
     specialist_runner = None
     tool_call_logger = None
     trace_logger = None
@@ -388,7 +387,7 @@ def bind_tools(**components) -> None:
             confidence_service, candidate_graph, resource_map, surrogate,
             telemetry, cusum, icp, quadrant_validator, eig_module,
             tchebycheff_module, switchcost_module, plan_validator,
-            regret_calculator, user_registry, specialist_runner).
+            regret_calculator, specialist_runner).
             None values are ignored so partial rebinds are safe.
 
     Raises:
@@ -435,9 +434,8 @@ def _require(*names: str) -> None:
 
 # Components every planning run needs. Asserted once at the start of the S4
 # loop so a wiring gap surfaces at tick start with the full list, not one
-# tool at a time deep inside a trajectory. user_registry is intentionally
-# absent (the Store user_id owns all capacity in v0), and
-# plan_validator is absent (K_P pre-screen is optional; S5 is authoritative).
+# tool at a time deep inside a trajectory. plan_validator is absent
+# (K_P pre-screen is optional; S5 is authoritative).
 _PLANNING_DEPENDENCIES = (
     "slow_loop",
     "dro",
@@ -1068,7 +1066,7 @@ def get_active_jobs() -> list[dict[str, Any]]:
     """Return descriptors for currently running jobs.
 
     Returns:
-        List of dicts with at least job_id, user_id, current ladder
+        List of dicts with at least job_id, current ladder
         summary, and recent Q label where available.
     """
     snap = _snapshot()
@@ -1186,7 +1184,7 @@ def get_priority() -> list[dict[str, Any]]:
     specific jobs near decision boundaries.
 
     Returns:
-        List of {"job_id", "user_id", "priority_score", "signals"}
+        List of {"job_id", "priority_score", "signals"}
         sorted by descending score.
     """
 
@@ -1253,7 +1251,6 @@ def get_priority() -> list[dict[str, Any]]:
         scored.append(
             {
                 "job_id": j.get("job_id", j.get("id")),
-                "user_id": j.get("user_id"),
                 "priority_score": score,
                 "signals": signals,
             }
@@ -1296,7 +1293,7 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
         job_id: The job to brief.
 
     Returns:
-        Dict with job_id, user_id, job_features, current_ladder,
+        Dict with job_id, job_features, current_ladder,
         recent_q_labels, recent_theory_blobs, similar_deployments,
         mechanism_candidates.
     """
@@ -1343,7 +1340,6 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
 
     return {
         "job_id": job_id,
-        "user_id": (descriptor or {}).get("user_id"),
         "job_features": features,
         "model_catalog": model_catalog,
         "current_ladder": (descriptor or {}).get("current_ladder"),
@@ -1404,7 +1400,7 @@ def instance_catalog() -> dict[str, dict[str, dict[str, Any]]]:
 
 
 # ----------------------------------------------------------------------
-# User / budget tools
+# Budget tools
 # ----------------------------------------------------------------------
 
 
@@ -1441,66 +1437,22 @@ def _parse_pool_budget(slice_: dict[str, Any]) -> tuple[dict[str, dict[str, int]
     return budget, violations
 
 
-def build_user_envelopes() -> dict[str, dict[str, Any]]:
-    """Build deterministic user envelopes for this tick.
-
-    Envelopes are the legal resource boundary per user: floors,
-    ceilings, quotas, and env allow/deny lists. The root reasons over
-    them but cannot exceed them. With no user_registry bound, each Store
-    user owns all capacity exposed by their resource map.
-
-    Returns:
-        Dict user_id -> envelope dict. Also cached for get_user_envelopes
-        and validate_budget_book.
-    """
+def build_user_envelopes() -> dict[str, Any]:
+    """Cache one shared envelope allowing all visible capacity for this tick."""
+    # TODO (hetarth): Revisit envelope policies in V1 - not right now.
     resources = get_resource_map()
     capacity = {_env_key(env): int(info.get("free", 0)) for env, info in resources.items()}
-    current_user_id = getattr(getattr(_CTX, "resource_map", None), "user_id", None)
-    if not isinstance(current_user_id, str) or not current_user_id:
-        raise ValueError("resource_map.user_id is required to build user envelopes")
-
-    if _CTX.user_registry is None:
-        envelopes: dict[str, dict[str, Any]] = {
-            current_user_id: {
-                "user_id": current_user_id,
-                "priority_tier": "standard",
-                "fairness_weight": 1.0,
-                "guaranteed_floor": {},
-                "burst_ceiling": dict(capacity),
-                "hard_quota": dict(capacity),
-                "allowed_envs": list(capacity.keys()),
-                "denied_envs": [],
-                "budget_usd_remaining": None,
-                "can_use_spot": False,
-            }
-        }
-    else:
-        users = _CTX.user_registry.list_users()
-        total_weight = sum(float(u.get("fairness_weight", 1.0)) for u in users) or 1.0
-        envelopes = {}
-        for u in users:
-            user_id = str(u["user_id"])
-            weight = float(u.get("fairness_weight", 1.0))
-            share = {env: int(free * weight / total_weight) for env, free in capacity.items()}
-            envelopes[user_id] = {
-                "user_id": user_id,
-                "priority_tier": u.get("priority_tier", "standard"),
-                "fairness_weight": weight,
-                "guaranteed_floor": dict(u.get("guaranteed_floor", {})),
-                "burst_ceiling": dict(u.get("burst_ceiling", share)),
-                "hard_quota": dict(u.get("hard_quota", share)),
-                "allowed_envs": list(u.get("allowed_envs", capacity.keys())),
-                "denied_envs": list(u.get("denied_envs", [])),
-                "budget_usd_remaining": u.get("budget_usd_remaining"),
-                "can_use_spot": bool(u.get("can_use_spot", False)),
-            }
-
-    _CTX.user_envelopes = envelopes
-    return envelopes
+    envelope = {
+        "hard_quota": capacity,
+        "allowed_envs": list(capacity),
+        "denied_envs": [],
+    }
+    _CTX.user_envelopes = envelope
+    return envelope
 
 
-def get_user_envelopes() -> dict[str, dict[str, Any]]:
-    """Return the cached user envelopes, building them if needed."""
+def get_user_envelopes() -> dict[str, Any]:
+    """Return the shared envelope, building it from the tick's resource view if needed."""
     if _CTX.user_envelopes is None:
         return build_user_envelopes()
     return _CTX.user_envelopes
@@ -1510,7 +1462,7 @@ def allocate_budget_book() -> dict[str, Any]:
     """Build the default BudgetBook expected by ``validate_budget_book``.
 
     v0 hands every job a PERMISSIVE upper-bound budget: each job may see the FULL
-    free pool in every env it is allowed (capped by the user's hard quota), NOT
+    free pool in every env it is allowed (capped by the shared envelope), NOT
     an exclusive slice. Budgets deliberately OVERLAP across jobs. The old
     pre-partition was the split-brain bug: a fair-share split stranded H100 with
     a job that did not need it and boxed the one that did out of the 8-GPU frame
@@ -1522,7 +1474,7 @@ def allocate_budget_book() -> dict[str, Any]:
     """
     _require("slow_loop")
     resources = get_resource_map()
-    envelopes = get_user_envelopes()
+    envelope = get_user_envelopes()
     pending = list(get_pending_jobs())
     active = list(get_active_jobs())
     pending_ids = {j.get("job_id", j.get("id")) for j in pending}
@@ -1530,6 +1482,9 @@ def allocate_budget_book() -> dict[str, Any]:
     by_id = {j.get("job_id", j.get("id")): j for j in pending + active}
     free_env = {_env_key(env): int(info.get("free", 0)) for env, info in resources.items()}
     free_pools = {env: dict(pools) for env, pools in _pool_budget_by_env(resources).items()}
+    allowed = {_env_key(env) for env in envelope.get("allowed_envs", free_env.keys())}
+    denied = {_env_key(env) for env in envelope.get("denied_envs", [])}
+    quota = {_env_key(e): int(n) for e, n in envelope.get("hard_quota", {}).items()}
     priorities = get_priority()
     job_budgets: dict[str, dict[str, Any]] = {}
 
@@ -1538,14 +1493,7 @@ def allocate_budget_book() -> dict[str, Any]:
         if not job_id or job_id not in by_id:
             continue
         job = by_id[job_id]
-        user_id = job.get("user_id")
-        if not isinstance(user_id, str) or not user_id:
-            raise ValueError(f"job {job_id!r} missing user_id")
-        envelope = envelopes.get(user_id, {})
-        allowed = {_env_key(env) for env in envelope.get("allowed_envs", free_env.keys())}
-        denied = {_env_key(env) for env in envelope.get("denied_envs", [])}
-        quota = {_env_key(e): int(n) for e, n in envelope.get("hard_quota", {}).items()}
-        # Full free pool per allowed env, capped only by the user's hard quota.
+        # Full free pool per allowed env, capped only by the shared envelope.
         # Overlaps other jobs on purpose - it is an upper bound, not a reservation.
         env_budget: dict[str, int] = {}
         for env in allowed - denied:
@@ -1562,7 +1510,6 @@ def allocate_budget_book() -> dict[str, Any]:
         is_active = job_id in active_ids or job.get("status") == "running"
         job_budgets[job_id] = {
             "slice_id": job_id,
-            "user_id": user_id,
             "job_id": job_id,
             "env_budget": env_budget,
             "pool_budget": pool_budget,
@@ -1589,10 +1536,10 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
     """Deterministically validate a BudgetBook before specialists run.
 
     Checks, in order:
-        1. Every job budget references a known user envelope.
-        2. No job budget uses an env denied to its user.
-        3. Each job's per-env budget stays within the user hard quota.
-        4. Each job's per-env budget stays within free capacity minus reserves.
+        1. Each job budget uses environments allowed by the shared envelope.
+        2. Each job's per-env budget stays within the shared quota.
+        3. Each job's per-env budget stays within free capacity minus reserves.
+        4. Pool budgets stay within available units.
         5. Implied active-job swaps stay within the swap budget B_t.
 
     Budgets are PERMISSIVE upper bounds that overlap across jobs (see
@@ -1606,7 +1553,7 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
     Args:
         budget_book: {"tick": int, "job_budgets": {job_id: slice},
             "reserves": {env_key: int}, "rationale": str}. Each slice is
-            {"user_id", "job_id", "env_budget": {env_key: gpus},
+            {"job_id", "env_budget": {env_key: gpus},
             "pool_budget": {env_key: {instance_type: units}},
             "allowed_actions", "strategy_hint", "canary_cap",
             "priority_score", "notes"}.
@@ -1616,9 +1563,12 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
     """
     _require("slow_loop")
     violations: list[str] = []
-    envelopes = get_user_envelopes()
+    envelope = get_user_envelopes()
     resources = get_resource_map()
     capacity = {_env_key(env): int(info.get("free", 0)) for env, info in resources.items()}
+    allowed = {_env_key(e) for e in envelope.get("allowed_envs", capacity.keys())}
+    denied = {_env_key(e) for e in envelope.get("denied_envs", [])}
+    quota = {_env_key(e): int(n) for e, n in envelope.get("hard_quota", {}).items()}
     pool_limits = _pool_limits(resources)
     reserves = {_env_key(env): int(n) for env, n in (budget_book.get("reserves") or {}).items()}
 
@@ -1631,14 +1581,6 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
     # each is validated as a cap - never a cross-job sum. The shared-pool fit is
     # decided globally by jointly_select_placements + check_feasibility.
     for job_id, slice_ in job_budgets.items():
-        user_id = slice_.get("user_id")
-        envelope = envelopes.get(user_id)
-        if envelope is None:
-            violations.append(f"job {job_id}: unknown user {user_id!r}")
-            continue
-
-        denied = {_env_key(e) for e in envelope.get("denied_envs", [])}
-        quota = {_env_key(e): int(n) for e, n in envelope.get("hard_quota", {}).items()}
         env_budget = {
             _env_key(env): int(gpus) for env, gpus in (slice_.get("env_budget") or {}).items()
         }
@@ -1646,8 +1588,10 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
             if gpus < 0:
                 violations.append(f"job {job_id}: negative budget in {key}")
                 continue
+            if key not in allowed:
+                violations.append(f"job {job_id}: env {key} is not allowed")
             if key in denied:
-                violations.append(f"job {job_id}: env {key} denied for user {user_id}")
+                violations.append(f"job {job_id}: env {key} is denied")
             if gpus > allocatable.get(key, 0):
                 violations.append(
                     f"job {job_id}: {gpus} GPUs in {key} exceeds free capacity "
@@ -1655,7 +1599,7 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
                 )
             limit = quota.get(key)
             if limit is not None and gpus > limit:
-                violations.append(f"job {job_id}: {gpus} GPUs in {key} exceeds user quota {limit}")
+                violations.append(f"job {job_id}: {gpus} GPUs in {key} exceeds quota {limit}")
 
         pool_budget, pool_errors = _parse_pool_budget(slice_)
         violations.extend(f"job {job_id}: {error}" for error in pool_errors)

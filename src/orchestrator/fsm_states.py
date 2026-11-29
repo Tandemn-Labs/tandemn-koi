@@ -214,7 +214,7 @@ class TickRunner:
         recalibrate_every: Meta-cadence (ticks) for CUSUM (delta, h)
             recalibration. 0 disables.
         on_tick_start: Optional zero-arg hook run in S0. Boot wires
-            agent_tools.reset_tick_caches here so user envelopes and the
+            agent_tools.reset_tick_caches here so the shared envelope and the
             validated BudgetBook cannot leak across ticks.
         typical_ranges: Per-objective scale; defaults to slow_loop's.
     """
@@ -359,7 +359,7 @@ class TickRunner:
 
         The snapshot is the single consistent input every later state
         references. The on_tick_start hook clears agent-tool tick caches
-        (user envelopes, validated BudgetBook) so nothing budget-shaped
+        (shared envelope, validated BudgetBook) so nothing budget-shaped
         survives from the previous tick's capacity.
         """
         if self.on_tick_start is not None:

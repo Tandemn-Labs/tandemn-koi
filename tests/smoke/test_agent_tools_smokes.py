@@ -1144,13 +1144,13 @@ class AgentToolsSmokeTests(unittest.TestCase):
             tick=1,
             resources=resources,
             active_jobs=[],
-            pending_jobs=[{"job_id": "job_1", "user_id": "usr_test", "status": "waiting"}],
+            pending_jobs=[
+                {"job_id": "job_1", "status": "waiting"},
+                {"job_id": "job_2", "status": "waiting"},
+            ],
         )
 
         class BudgetResourceMap(ResourceMapManager):
-            def __init__(self):
-                super().__init__(user_id="usr_test")
-
             def snapshot(self):
                 return snapshot
 
@@ -1166,7 +1166,6 @@ class AgentToolsSmokeTests(unittest.TestCase):
             for name in (
                 "resource_map",
                 "slow_loop",
-                "user_registry",
                 "user_envelopes",
                 "validated_budget_book",
                 "cluster_snapshot",
@@ -1175,21 +1174,25 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools._CTX.resource_map = BudgetResourceMap()
             agent_tools._CTX.slow_loop = SlowLoop()
-            agent_tools._CTX.user_registry = None
             agent_tools._CTX.user_envelopes = None
             agent_tools._CTX.cluster_snapshot = snapshot
             book = agent_tools.allocate_budget_book()
             slice_ = book["job_budgets"]["job_1"]
 
             self.assertEqual(
+                agent_tools.get_user_envelopes(),
+                {"allowed_envs": [env], "denied_envs": [], "hard_quota": {env: 16}},
+            )
+            for job_budget in book["job_budgets"].values():
+                self.assertNotIn("user_id", job_budget)
+                self.assertEqual(job_budget["env_budget"], {env: 16})
+            self.assertEqual(
                 slice_["pool_budget"][env],
                 {"g6e.xlarge": 4, "g6e.12xlarge": 3},
             )
             self.assertTrue(agent_tools.validate_budget_book(book)["ok"])
 
-            legacy_book = {
-                "job_budgets": {"job_1": {"user_id": "usr_test", "env_budget": {env: 16}}}
-            }
+            legacy_book = {"job_budgets": {"job_1": {"env_budget": {env: 16}}}}
             legacy_result = agent_tools.validate_budget_book(legacy_book)
             self.assertFalse(legacy_result["ok"])
             self.assertTrue(
@@ -1199,7 +1202,6 @@ class AgentToolsSmokeTests(unittest.TestCase):
             split_book = {
                 "job_budgets": {
                     job_id: {
-                        "user_id": "usr_test",
                         "env_budget": {env: 8},
                         "pool_budget": {env: {"g6e.12xlarge": 2}},
                     }
@@ -1208,6 +1210,12 @@ class AgentToolsSmokeTests(unittest.TestCase):
             }
             split_result = agent_tools.validate_budget_book(split_book)
             self.assertTrue(split_result["ok"])
+
+            unknown_target = agent_tools.validate_budget_book(
+                {"job_budgets": {"job_1": {"env_budget": {"missing-env": 0}}}}
+            )
+            self.assertFalse(unknown_target["ok"])
+            self.assertIn("job job_1: env missing-env is not allowed", unknown_target["violations"])
 
             action = PlanAction.from_dict(
                 {
@@ -1585,6 +1593,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             )
             brief = agent_tools.get_job_brief("job_1")
 
+            self.assertNotIn("user_id", brief)
             self.assertEqual(brief["job_features"]["model_id"], "meta-llama/Llama-3.1-8B-Instruct")
             self.assertEqual(brief["model_catalog"]["model_params_b"], 70.0)
             self.assertNotIn("model_params_b", brief["job_features"])
