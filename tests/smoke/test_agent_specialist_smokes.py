@@ -17,7 +17,6 @@ def _slice():
 def _valid_place():
     return {
         "job_id": "job_1",
-        "user_id": "usr_test",
         "type": "place",
         "ladder": [
             {
@@ -58,6 +57,8 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
         self.assertIn("deterministic candidate builder owns alternatives and composites", prompt)
         self.assertIn("gpu_count must equal tp*pp exactly", prompt)
         self.assertIn("EP is unsupported in this version; omit it", prompt)
+        self.assertIn("keys: job_id, type, ladder", prompt)
+        self.assertNotIn("user_id", KoiAgentHarness._plan_schema_section())
 
     def test_fallback_preserves_rejected_specialist_proposal(self):
         class LLM:
@@ -78,6 +79,7 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             result = SpecialistRunner(LLM(json.dumps(rejected))).run_one("job_1", _slice())
 
             self.assertEqual(result["type"], "defer")
+            self.assertNotIn("user_id", result)
             self.assertEqual(result["fitness"], "blocked")
             self.assertEqual(result["rejected_ladder"], rejected["ladder"])
             self.assertEqual(result["rejected_proposal"]["ladder"], rejected["ladder"])
@@ -128,6 +130,8 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
         )
         action = plan.actions[0]
 
+        self.assertFalse(hasattr(action, "user_id"))
+        self.assertNotIn("user_id", action.to_dict())
         self.assertEqual(plan.tick_rationale, "Plan rationale.")
         self.assertEqual(action.rationale, "Action rationale.")
         self.assertEqual(

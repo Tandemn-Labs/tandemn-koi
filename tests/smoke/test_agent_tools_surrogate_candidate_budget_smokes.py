@@ -909,13 +909,13 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 side_effect=agent_tools.SurrogateBudgetExceeded("search cap reached"),
             ),
         ):
-            frame = agent_tools._score_one_frame("job", "user", "slice", ranks[0], {})
-            composite = agent_tools._score_composite("job", "user", "slice", ranks, {})
+            frame = agent_tools._score_one_frame("job", "slice", ranks[0], {})
+            composite = agent_tools._score_composite("job", "slice", ranks, {})
 
         self.assertEqual(frame["diag"]["status"], "budget_exhausted")
         self.assertEqual(composite["diag"]["status"], "budget_exhausted")
 
-        def sized(scored_ranks, _features):
+        def sized(scored_ranks, _features, capacity_credit=None):
             return {
                 "ranks": scored_ranks,
                 "meets_target": True,
@@ -934,8 +934,8 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 side_effect=agent_tools.SurrogateBudgetExceeded("score cap reached"),
             ),
         ):
-            frame = agent_tools._score_one_frame("job", "user", "slice", ranks[0], {})
-            composite = agent_tools._score_composite("job", "user", "slice", ranks, {})
+            frame = agent_tools._score_one_frame("job", "slice", ranks[0], {})
+            composite = agent_tools._score_composite("job", "slice", ranks, {})
 
         self.assertEqual(frame["diag"]["status"], "budget_exhausted")
         self.assertEqual(composite["diag"]["status"], "budget_exhausted")
@@ -951,7 +951,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             ),
             patch.object(agent_tools, "size_ladder") as size_ladder,
         ):
-            result = agent_tools._score_one_frame("job", "user", "slice", rank, {})
+            result = agent_tools._score_one_frame("job", "slice", rank, {})
 
         self.assertIsNone(result["candidate"])
         self.assertEqual(result["diag"]["status"], "resource_budget")
@@ -1038,7 +1038,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 return_value={"per_job": {"job": {"sigma": -1.0, "pr_slo_dro": 1.0}}},
             ),
         ):
-            result = agent_tools._score_one_frame("job", "user", "slice", rank, features)
+            result = agent_tools._score_one_frame("job", "slice", rank, features)
 
         candidate = result["candidate"]
         self.assertIsNotNone(candidate)
@@ -1110,7 +1110,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             ),
         ):
             result = agent_tools._score_one_frame(
-                "job", "user", "slice", rank, features, action_type="swap"
+                "job", "slice", rank, features, action_type="swap"
             )
 
         self.assertIsNotNone(result["candidate"])
@@ -1125,7 +1125,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             "target_p99_tpot_ms": 10.0,
         }
 
-        def sized(scored_ranks, _features):
+        def sized(scored_ranks, _features, capacity_credit=None):
             per_rank = [
                 {
                     "n_replicas": rank.get("n_replicas", 1),
@@ -1160,10 +1160,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 return_value={"per_job": {"job": {"sigma": -0.25}}},
             ),
         ):
-            frame = agent_tools._score_one_frame("job", "user", "slice", ranks[0], features)
+            frame = agent_tools._score_one_frame("job", "slice", ranks[0], features)
             composite = agent_tools._score_composite(
                 "job",
-                "user",
                 "slice",
                 ranks,
                 features,
@@ -1172,6 +1171,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         for result in (frame, composite):
             candidate = result["candidate"]
             self.assertIsNotNone(candidate)
+            self.assertNotIn("user_id", candidate)
             self.assertEqual(candidate["achieved_tps"], 50.0)
             self.assertEqual(candidate["unmet_tps"], 50.0)
             self.assertFalse(candidate["meets_target"])
@@ -1213,7 +1213,6 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         ):
             result = agent_tools._score_one_frame(
                 "job",
-                "user",
                 "slice",
                 rank,
                 {"type": "online"},
@@ -1250,7 +1249,6 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         ):
             result = agent_tools._score_one_frame(
                 "job",
-                "user",
                 "slice",
                 rank,
                 {
@@ -1298,7 +1296,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 return_value={"per_job": {"job": {"sigma": -0.5}}},
             ),
         ):
-            result = agent_tools._score_one_frame("job", "user", "slice", rank, features)
+            result = agent_tools._score_one_frame("job", "slice", rank, features)
 
         candidate = result["candidate"]
         self.assertIsNotNone(candidate)
@@ -1421,7 +1419,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         }
         frames = []
 
-        def score(jid, _user_id, _slice_id, rank, _features):
+        def score(jid, _slice_id, rank, _features):
             frames.append(rank)
             return {
                 "candidate": {"job_id": jid},
@@ -1488,7 +1486,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         }
         calls = []
 
-        def score(jid, _user_id, _slice_id, rank, _features):
+        def score(jid, _slice_id, rank, _features):
             marker = rank["config"]["instance_type"]
             calls.append((jid, marker))
             if len(calls) == 4:
@@ -1541,7 +1539,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         pending = [{"job_id": "job-low"}, {"job_id": "job-high"}]
         calls = []
 
-        def score(jid, _user_id, _slice_id, _rank, _features):
+        def score(jid, _slice_id, _rank, _features):
             calls.append(jid)
             return {
                 "candidate": {"job_id": jid},
@@ -1589,7 +1587,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         }
         calls = []
 
-        def score(jid, _user_id, _slice_id, rank, _features):
+        def score(jid, _slice_id, rank, _features):
             marker = ("|".join(rank["env"]), rank["config"]["instance_type"])
             calls.append(marker)
             return {
@@ -1615,11 +1613,11 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
 
     def test_generated_frames_enumerate_fixed_replica_options_within_budget(self):
         env = "reserved|aws|r1|a|H100"
-        resources = {env: {"free": 4, "gpu_type": "H100"}}
+        resources = {env: {"free": 4, "gpu_type": "H100", "pools": [{"total": 8}]}}
         specs = {env: {"p5": {"gpus_per_instance": 1, "free_instances": 4}}}
         replicas = []
 
-        def score(jid, _user_id, _slice_id, rank, _features):
+        def score(jid, _slice_id, rank, _features):
             replicas.append(rank["n_replicas"])
             return {
                 "candidate": {"job_id": jid, "marker": rank["n_replicas"]},
@@ -1657,7 +1655,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         }
         frames = []
 
-        def score(jid, _user_id, _slice_id, rank, _features):
+        def score(jid, _slice_id, rank, _features):
             marker = (rank["config"]["instance_type"], rank["n_replicas"])
             frames.append(marker)
             return {
@@ -1774,7 +1772,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         }
         action_types = []
 
-        def score(jid, _user_id, _slice_id, rank, _features, action_type="place"):
+        def score(jid, _slice_id, rank, _features, action_type="place", budget_exempt=False):
             action_types.append(action_type)
             return {
                 "candidate": {"job_id": jid, "type": action_type, "ladder": [rank]},
@@ -1932,7 +1930,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         }
         composite_orders = []
 
-        def score(jid, _user_id, _slice_id, rank, _features):
+        def score(jid, _slice_id, rank, _features):
             marker = rank["config"]["instance_type"]
             return {
                 "candidate": None,
@@ -1945,7 +1943,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 },
             }
 
-        def score_composite(jid, _user_id, _slice_id, ranks, _features):
+        def score_composite(jid, _slice_id, ranks, _features, gpu_cap=None):
             composite_orders.append([rank["config"]["instance_type"] for rank in ranks])
             return {
                 "candidate": {"job_id": jid, "marker": "composite"},
@@ -1982,7 +1980,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             }
         }
 
-        def score(jid, _user_id, _slice_id, _rank, _features):
+        def score(jid, _slice_id, _rank, _features):
             return {
                 "candidate": None,
                 "composite_eligible": True,
@@ -2033,7 +2031,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             }
         }
 
-        def score(jid, _user_id, _slice_id, rank, _features):
+        def score(jid, _slice_id, rank, _features):
             return {
                 "candidate": {
                     "job_id": jid,
@@ -2654,7 +2652,6 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 ):
                     scored = agent_tools._score_one_frame(
                         "job",
-                        "user",
                         "slice",
                         _rank("reserved|aws|r1|z1|H100", "p5"),
                         features,
@@ -2702,7 +2699,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                     ),
                     patch.object(agent_tools, "compute_sigma") as compute_sigma,
                 ):
-                    result = agent_tools._score_one_frame("job", "user", "slice", rank, features)
+                    result = agent_tools._score_one_frame("job", "slice", rank, features)
 
                 candidate = result["candidate"]
                 self.assertIsNotNone(candidate)
