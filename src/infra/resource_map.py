@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -13,6 +14,7 @@ from tandemn_system_data.clients import (  # type: ignore[import-untyped]
     PostgresClient,
     ResourceMapStore,
 )
+from tdcp import global_resource_map_pb2, resource_map_service_pb2
 
 ACTIVE_CHAIN_STATUSES = ("launching", "running")
 WAITING_JOB_STATUSES = ("waiting",)
@@ -94,7 +96,7 @@ class AllocationUnit:
 
 
 class ResourceMapManager:
-    """Read Koi resource/job state from Tandemn Store public clients."""
+    """Read live resource maps and job/catalog state for Koi."""
 
     def __init__(
         self,
@@ -102,10 +104,15 @@ class ResourceMapManager:
         postgres_client=None,
         rank_failure_history_seconds: int = RANK_FAILURE_HISTORY_TICKS
         * DEFAULT_TICK_INTERVAL_SECONDS,
+        *,
+        resource_map_stub=None,  # shortcut: make required when startup wiring is migrated.
     ):
         self.user_id = user_id
         self._postgres_client = postgres_client
         self._rank_failure_history_seconds = int(rank_failure_history_seconds)
+        self._resource_map_stub = resource_map_stub
+        self._resource_map_tick: int | None = None
+        self._frozen_resource_map: global_resource_map_pb2.GlobalResourceMap | None = None
 
     # ------------------------------------------------------------------
     # Tandemn Store access
@@ -414,6 +421,24 @@ class ResourceMapManager:
     # ------------------------------------------------------------------
     # Koi-facing snapshot API
     # ------------------------------------------------------------------
+
+    def snapshot_resource_map(self, tick: int) -> global_resource_map_pb2.GlobalResourceMap:
+        """Acquire the global map once for this tick."""
+        if self._resource_map_tick == tick and self._frozen_resource_map is not None:
+            return self.get_frozen_resource_map()
+
+        response = self._resource_map_stub.GetCurrGlobalRM(
+            resource_map_service_pb2.GetCurrGlobalRMRequest()
+        )
+        self._frozen_resource_map = deepcopy(response.global_resource_map)
+        self._resource_map_tick = tick
+        return self.get_frozen_resource_map()
+
+    def get_frozen_resource_map(self) -> global_resource_map_pb2.GlobalResourceMap:
+        """Return a copy so mutable protobuf messages cannot alter the cached observation."""
+        if self._frozen_resource_map is None:
+            raise RuntimeError("resource map has not been acquired for this tick")
+        return deepcopy(self._frozen_resource_map)
 
     def snapshot(self) -> ClusterResourceSnapshot:
         return self.snapshot_cluster_state(tick=None)

@@ -3,8 +3,9 @@ import io
 import unittest
 from dataclasses import dataclass
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from grpc import RpcError
 from src.agent.tools import agent_tools
 from src.core.candidate_graph import CandidateGraph
 from src.core.confidence_service import ConfidenceService
@@ -17,6 +18,7 @@ from src.infra.resource_map import (
     _run_used_capacity_check,
     _SmokeResourceMapManager,
 )
+from tdcp import global_resource_map_pb2, resource_map_service_pb2
 
 
 @dataclass
@@ -125,6 +127,63 @@ class EigResourceSmokeTests(unittest.TestCase):
         self.assertEqual(result["pending_jobs"], 0)
         self.assertEqual(used["free"], 72)
         self.assertEqual(used["total"], 80)
+
+    def test_live_resource_map_stays_frozen_until_next_tick(self):
+        response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+        for cluster_id, counter in (("aws", 12), ("gcp", 7)):
+            cluster = response.global_resource_map.cluster_resource_maps.add(
+                logical_counter=counter
+            )
+            cluster.cluster.cluster_id = cluster_id
+            cluster.collected_at.FromJsonString("2026-11-19T10:00:00Z")
+            response.global_resource_map.vector_clock[cluster_id] = counter
+        stub = Mock()
+        stub.GetCurrGlobalRM.return_value = response
+        manager = ResourceMapManager(resource_map_stub=stub)
+
+        snapshot = manager.snapshot_resource_map(tick=42)
+        self.assertEqual(snapshot, response.global_resource_map)
+        response.global_resource_map.Clear()
+        snapshot.cluster_resource_maps[0].cluster.cluster_id = "changed"
+        snapshot.vector_clock.clear()
+        manager.get_frozen_resource_map().Clear()
+
+        frozen = manager.snapshot_resource_map(tick=42)
+        self.assertEqual(
+            [c.cluster.cluster_id for c in frozen.cluster_resource_maps], ["aws", "gcp"]
+        )
+        self.assertEqual(dict(frozen.vector_clock), {"aws": 12, "gcp": 7})
+        self.assertEqual(
+            frozen.cluster_resource_maps[0].collected_at.ToJsonString(), "2026-11-19T10:00:00Z"
+        )
+        stub.GetCurrGlobalRM.assert_called_once_with(
+            resource_map_service_pb2.GetCurrGlobalRMRequest()
+        )
+
+        empty = global_resource_map_pb2.GlobalResourceMap()
+        self.assertEqual(manager.snapshot_resource_map(tick=43), empty)
+        self.assertEqual(manager.snapshot_resource_map(tick=43), empty)
+        self.assertEqual(manager.get_frozen_resource_map(), empty)
+        self.assertEqual(stub.GetCurrGlobalRM.call_count, 2)
+
+    def test_live_resource_map_requires_explicit_acquisition(self):
+        stub = Mock()
+        manager = ResourceMapManager(resource_map_stub=stub)
+        with self.assertRaisesRegex(RuntimeError, "has not been acquired"):
+            manager.get_frozen_resource_map()
+        stub.GetCurrGlobalRM.assert_not_called()
+
+    def test_live_resource_map_propagates_rpc_errors(self):
+        stub = Mock()
+        manager = ResourceMapManager(resource_map_stub=stub)
+        error = RpcError("RM unavailable")
+        stub.GetCurrGlobalRM.side_effect = error
+        with self.assertRaises(RpcError) as raised:
+            manager.snapshot_resource_map(tick=42)
+        self.assertIs(raised.exception, error)
+        stub.GetCurrGlobalRM.assert_called_once_with(
+            resource_map_service_pb2.GetCurrGlobalRMRequest()
+        )
 
     def test_underfilled_cloud_instances_consume_full_instance_capacity(self):
         env = "reserved|aws|us-east-2|use2-az3|A100"
