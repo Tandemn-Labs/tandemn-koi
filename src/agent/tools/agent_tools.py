@@ -4679,7 +4679,6 @@ def _candidate_budget_errors(jid: str, action: dict[str, Any]) -> list[str]:
 
 def _score_one_frame(
     jid: str,
-    user_id: Any,
     slice_id: Any,
     rank: dict[str, Any],
     features: dict[str, Any],
@@ -4725,7 +4724,6 @@ def _score_one_frame(
             {
                 "job_id": jid,
                 "type": action_type,
-                "user_id": user_id,
                 "ladder": [scored_rank],
                 "mechanism_id": mid,
                 "budget_ref": slice_id,
@@ -4865,7 +4863,6 @@ def _score_one_frame(
     act = {
         "job_id": jid,
         "type": action_type,
-        "user_id": user_id,
         "ladder": ranks,
         "target_tps": target_tps,
         "mechanism_id": mid,
@@ -4959,7 +4956,6 @@ def _cap_composite_ranks(scored_ranks: list[dict[str, Any]], gpu_cap: int) -> li
 
 def _score_composite(
     jid: str,
-    user_id: Any,
     slice_id: Any,
     ranks: list[dict[str, Any]],
     features: dict[str, Any],
@@ -5011,7 +5007,6 @@ def _score_composite(
         {
             "job_id": jid,
             "type": "place",
-            "user_id": user_id,
             "ladder": scored_ranks,
             "mechanism_id": scored_ranks[0].get("mechanism_id"),
             "budget_ref": slice_id,
@@ -5091,7 +5086,6 @@ def _score_composite(
     act = {
         "job_id": jid,
         "type": "place",
-        "user_id": user_id,
         "ladder": sized_ranks,
         "target_tps": target_tps,
         "mechanism_id": sized_ranks[0].get("mechanism_id"),
@@ -5326,7 +5320,7 @@ def build_scored_candidates(
     # small-tp frames (right for small models), big instances give the tp ladder
     # (tp2*DP4 .. tp8*DP1) for big ones; the solver picks the best-sigma survivor.
     frames_by_job: dict[str, list[dict[str, Any]]] = {}
-    ctx_by_job: dict[str, tuple[Any, Any, dict[str, Any], str]] = {}
+    ctx_by_job: dict[str, tuple[Any, dict[str, Any], str]] = {}
     blocked_by_job: dict[str, dict[str, Any]] = {}
     attempted_identities_by_job: dict[str, list[Any]] = {}
     pending_jobs = list(get_pending_jobs())
@@ -5397,7 +5391,6 @@ def build_scored_candidates(
         if str(jid) not in pending_ids:
             features["_active_health"] = copy.deepcopy(job.get("health") or {})
         model_id = features.get("model_id") or job.get("model_id")
-        user_id = job.get("user_id") or features.get("user_id")
         slice_ = budgets.get(jid) or {}
         slice_id = slice_.get("slice_id", jid)
         heads = _model_num_heads({"model_id": model_id}, features)
@@ -5413,7 +5406,7 @@ def build_scored_candidates(
         attempt_gate_applies = is_pending or job.get("deployment_action_type") == "swap"
         if attempt_gate_applies and deployment_status == "deployment_pending":
             frames_by_job[jid] = []
-            ctx_by_job[jid] = (user_id, slice_id, features, retry_action_type)
+            ctx_by_job[jid] = (slice_id, features, retry_action_type)
             blocked_by_job[jid] = _empty_frame_result(
                 "deployment_pending",
                 "prior placement is still inside the materialization grace period",
@@ -5430,7 +5423,7 @@ def build_scored_candidates(
             # left jobs unserved while the cluster still had free capacity.
             if job.get("deployment_retry_allowed") is not True:
                 frames_by_job[jid] = []
-                ctx_by_job[jid] = (user_id, slice_id, features, retry_action_type)
+                ctx_by_job[jid] = (slice_id, features, retry_action_type)
                 blocked_by_job[jid] = _empty_frame_result(
                     "deployment_retry_backoff",
                     "prior placement timed out; waiting for retry backoff",
@@ -5617,7 +5610,6 @@ def build_scored_candidates(
             )
         frames_by_job[jid] = frames
         ctx_by_job[jid] = (
-            user_id,
             slice_id,
             features,
             "place" if str(jid) in pending_ids else "swap",
@@ -5636,13 +5628,12 @@ def build_scored_candidates(
         for jid, frames in frames_by_job.items():
             if frame_index >= len(frames):
                 continue
-            user_id, slice_id, features, action_type = ctx_by_job[jid]
+            slice_id, features, action_type = ctx_by_job[jid]
             scored = (
-                _score_one_frame(jid, user_id, slice_id, frames[frame_index], features)
+                _score_one_frame(jid, slice_id, frames[frame_index], features)
                 if action_type == "place"
                 else _score_one_frame(
                     jid,
-                    user_id,
                     slice_id,
                     frames[frame_index],
                     features,
@@ -5725,7 +5716,7 @@ def build_scored_candidates(
                 if rank_key > current_key:
                     best_by_pool[key] = (frame, result)
             composable = list(best_by_pool.values())
-            user_id, slice_id, features, action_type = ctx_by_job[jid]
+            slice_id, features, action_type = ctx_by_job[jid]
             if action_type == "swap":
                 continue
             single_meets = any(r.get("meets_target") for _, r in composable)
@@ -5756,9 +5747,7 @@ def build_scored_candidates(
                     for identity in attempted_identities_by_job.get(jid, [])
                 ):
                     continue
-                composite = _score_composite(
-                    jid, user_id, slice_id, order, features, gpu_cap=job_cap_gpus
-                )
+                composite = _score_composite(jid, slice_id, order, features, gpu_cap=job_cap_gpus)
                 scored_by_job[jid].append(composite)
                 if composite.get("diag", {}).get("status") == "budget_exhausted":
                     budget_exhausted = True
@@ -6019,7 +6008,6 @@ def build_scored_candidates(
             try:
                 outcome = _score_one_frame(
                     subject_id,
-                    job.get("user_id") or features.get("user_id"),
                     slice_.get("slice_id", subject_id),
                     shrunk,
                     features,
@@ -6119,7 +6107,7 @@ def jointly_select_placements(
                                       # (NOT aggregate_sigma - the serve penalty is applied here),
                "served_fraction": float, # 0..1 target throughput covered
                 "ladder": [rank, ...] # each rank carries env + config.gpu_count + n_replicas,
-               ...}                  # any other keys (type, user_id, target_tps, mechanism_id,
+               ...}                  # any other keys (type, target_tps, mechanism_id,
                                      # rationale, ...) pass through on the winner, so the chosen
                                      # entries are ready to drop into plan["actions"].
         reserves: optional {env_key: int} GPUs to hold back.

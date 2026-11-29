@@ -281,7 +281,7 @@ class SpecialistRunner:
             "- Set only instance_type, parallelism, optional num_nodes_per_chain/"
             "interconnect_type, and replicas. Omit model_id/gpu_type (derived) and "
             "all engine, dtype, quantization, cache, batching, routing, and scheduling knobs.\n\n"
-            "Output only one JSON object with keys: job_id, user_id, type, ladder, "
+            "Output only one JSON object with keys: job_id, type, ladder, "
             "budget_utilization, used_capacity, fitness, marginal_value_of_more, "
             "unused_capacity, mechanism_ids, new_mechanism_proposals, reasoning. "
             "For starved fitness report marginal capacity by canonical env; for "
@@ -375,7 +375,6 @@ class SpecialistRunner:
         is_active = brief.get("current_ladder") is not None
         fallback: dict[str, Any] = {
             "job_id": job_id,
-            "user_id": slice_.get("user_id"),
             "type": "keep" if is_active else "defer",
             "ladder": [],
             "budget_utilization": {},
@@ -1295,7 +1294,6 @@ class KoiAgentHarness:
                 ]
                 accounting_fields = (
                     "type",
-                    "user_id",
                     "target_tps",
                     "target_p99_ttft_ms",
                     "target_p99_tpot_ms",
@@ -1864,7 +1862,7 @@ class KoiAgentHarness:
             "    'actions': [ <one action dict per job you decide> ],\n"
             "  }\n"
             "Action dict:\n"
-            "  {'job_id': str, 'type': <action>, 'user_id': str,\n"
+            "  {'job_id': str, 'type': <action>,\n"
             "   'ladder': [<rank>, ...],            # only for place/swap\n"
             "   'service_class': 'supported|partial|exploratory|idle_capacity_fallback',\n"
             "                                            # optional; place/swap only\n"

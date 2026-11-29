@@ -834,7 +834,6 @@ class AgentToolsSmokeTests(unittest.TestCase):
     def test_score_one_frame_reports_invalid_config_before_prediction(self):
         result = agent_tools._score_one_frame(
             "job",
-            "user",
             "slice",
             {
                 "role": "aggregate",
