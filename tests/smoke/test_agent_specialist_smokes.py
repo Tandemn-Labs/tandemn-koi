@@ -31,7 +31,7 @@ def _valid_place():
                     "pp": 1,
                     "engine_name": "vllm",
                 },
-                "n_replicas": 4,
+                "max_chains": 4,
                 "mechanism_id": "M_demo",
             }
         ],
@@ -347,7 +347,7 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             with self.subTest(action_type=action_type):
                 result = _valid_place()
                 result["type"] = action_type
-                result["ladder"].append({**result["ladder"][0], "n_replicas": 1})
+                result["ladder"].append({**result["ladder"][0], "max_chains": 1})
 
                 violations = SpecialistRunner._validate(result, "job_1", _slice())
 

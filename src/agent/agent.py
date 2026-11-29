@@ -261,11 +261,13 @@ class SpecialistRunner:
             "- Every env is [market,cloud,region,zone,gpu_type]. Every ladder rank is "
             "{'role':'aggregate','env':[...],'config':{'instance_type':str,"
             "'gpu_count':int,'tp':int,'pp':int,'sp':int,'cp':int},"
-            "'n_replicas':int,'mechanism_id':'M_...'}. Do not use shorthand ranks.\n"
+            "'min_chains':int,'max_chains':int,'mechanism_id':'M_...'}. Do not use shorthand ranks.\n"
+            "- Online ranks require 1 <= min_chains <= max_chains; omitted min_chains defaults "
+            "to 1. Batch ranks use a fixed count: min_chains = max_chains.\n"
             "- Ladder ranks are simultaneous deployment components, not alternatives. "
             "For place or swap, return exactly one ladder rank; the deterministic "
             "candidate builder owns alternatives and composites.\n"
-            "- gpu_count, tp, pp, and n_replicas are positive integers. gpu_count must "
+            "- gpu_count, tp, pp, and max_chains are positive integers. gpu_count must "
             "equal tp*pp exactly. EP is unsupported in this version; omit it and Koi "
             "will fix it to 1. At EP=1, TP shards an MoE model's per-GPU expert "
             "weights. An MoE model that still misses memory at pp=1 needs the smallest "
@@ -617,9 +619,15 @@ class SpecialistRunner:
                     f"{prefix}.config.gpu_count must equal tp*pp={expected_gpu_count}"
                 )
 
-        replicas = rank.get("n_replicas")
+        replicas = rank.get("max_chains")
         if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas <= 0:
-            violations.append(f"{prefix}.n_replicas must be a positive int")
+            violations.append(f"{prefix}.max_chains must be a positive int")
+        minimum = rank.get("min_chains")
+        if minimum is not None:
+            if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum <= 0:
+                violations.append(f"{prefix}.min_chains must be a positive int")
+            elif isinstance(replicas, int) and minimum > replicas:
+                violations.append(f"{prefix}.min_chains must not exceed max_chains")
         mechanism_id = rank.get("mechanism_id")
         if not mechanism_id:
             violations.append(f"{prefix}.mechanism_id is required")
@@ -1144,6 +1152,13 @@ class KoiAgentHarness:
         if not action.ladder:
             raise PlanMaterializationError(f"job {jid}: ladder is empty")
 
+        job_features = agent_tools._job_features_for(cluster_snapshot, jid)
+        for i, rank in enumerate(action.ladder):
+            try:
+                rank.validate_chain_bounds(agent_tools._job_mode(job_features))
+            except ValueError as exc:
+                raise PlanMaterializationError(f"job {jid} rank {i}: {exc}") from exc
+
         descriptor = None
         if cluster_snapshot is not None:
             for accessor in ("active_jobs_summary", "pending_jobs_summary"):
@@ -1325,15 +1340,12 @@ class KoiAgentHarness:
         except ValueError as exc:
             raise PlanMaterializationError(str(exc)) from exc
 
-        job_features = agent_tools._job_features_for(cluster_snapshot, jid)
         for i, rank in enumerate(action.ladder):
             if rank.env is None or len(rank.env) != 5:
                 raise PlanMaterializationError(
                     f"job {jid} rank {i}: env must be a 5-tuple "
                     "(market, cloud, region, zone, gpu_type) to be launchable"
                 )
-            if rank.n_replicas < 1:
-                raise PlanMaterializationError(f"job {jid} rank {i}: n_replicas must be >= 1")
             if rank.mechanism_id is None:
                 rank.mechanism_id = action.mechanism_id
             if rank.mechanism_id is None:
@@ -1889,7 +1901,8 @@ class KoiAgentHarness:
             "   # prefix_cache_enabled, chunked_prefill_enabled, gpu_mem_util,\n"
             "   # kv_transfer_method, max_num_seq, max_num_batched_tokens, block_size.\n"
             "   # Any such key you set is dropped; the engine/catalog supplies it.\n"
-            "   'n_replicas': int,       # rank DP / max endpoint count; do NOT put dp in config\n"
+            "   'max_chains': int,       # rank DP / max endpoint count; do NOT put dp in config\n"
+            "   'min_chains': int,       # optional: defaults to 1 online, max_chains for batch\n"
             "   'rank_traffic_share': float,        # optional partial-admission traffic share\n"
             "   'mechanism_id': 'M_...',           # defaults to the action's mechanism_id\n"
             "   'rationale': str | None}            # optional, specific to this rank\n"
@@ -1916,7 +1929,7 @@ class KoiAgentHarness:
             "config.instance_type is required when the env has multiple pools. "
             "gpu_count is engine GPU demand, not "
             "reserved capacity; Koi reserves and charges one full instance per "
-            "n_replicas. n_replicas is the rank's DP/max endpoint count; do not "
+            "max_chains. max_chains is the rank's DP/max endpoint count; do not "
             "set dp separately. Discrete on-prem GPU pools may remain GPU-granular. "
             "Jobs without a joint-chosen placement may be omitted and are auto-kept "
             "(running) or auto-deferred (waiting). Overriding a joint-chosen job still "
