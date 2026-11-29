@@ -459,6 +459,29 @@ class EigResourceSmokeTests(unittest.TestCase):
         )
         self.assertEqual(manager.schedulable_capacity_per_node("gcp", "default", "gpu"), [2, 8])
         self.assertEqual(manager.schedulable_capacity_per_node("aws", "spare", "gpu"), [0])
+        self.assertEqual(
+            manager.get_capacity_summary("aws", "default"),
+            {
+                "gpu": {
+                    "existing_nodes": 2,
+                    "occupied_nodes": 1,
+                    "total_accelerators": 16,
+                    "allocated_accelerators": 2,
+                    "unallocated_accelerators": 14,
+                    "free_per_node": [6, 8],
+                    "schedulable_capacity": [2, 8],
+                },
+                "l4-1": {
+                    "existing_nodes": 4,
+                    "occupied_nodes": 0,
+                    "total_accelerators": 4,
+                    "allocated_accelerators": 0,
+                    "unallocated_accelerators": 4,
+                    "free_per_node": [1, 1, 1, 1],
+                    "schedulable_capacity": [1, 1, 1, 1],
+                },
+            },
+        )
         rank = manager.get_rank_state("shared", "gcp-rank")
         self.assertEqual(rank.status.phase, resource_map_pb2.WORKLOAD_PHASE_DEGRADED)
         self.assertEqual(rank.max_chains, 3)

@@ -512,6 +512,29 @@ class ResourceMapManager:
                         return node_type
         raise KeyError((cluster_id, pool_id, node_type_id))
 
+    def get_capacity_summary(
+        self, cluster_id: str, pool_id: str
+    ) -> dict[str, dict[str, int | list[int]]]:
+        """Return counts and physical/schedulable per-node capacity, keyed by node-type ID."""
+        summary: dict[str, dict[str, int | list[int]]] = {}
+        for node_type_id in self.get_all_node_type_ids(cluster_id, pool_id):
+            node_type = self.get_node_type(cluster_id, pool_id, node_type_id)
+            free_per_node = self.physical_free_capacity_per_node(cluster_id, pool_id, node_type_id)
+            total_accelerators = node_type.total_count * node_type.accelerators_per_node
+            unallocated_accelerators = sum(free_per_node)
+            summary[node_type_id] = {
+                "existing_nodes": node_type.total_count,
+                "occupied_nodes": len(node_type.in_use),
+                "total_accelerators": total_accelerators,
+                "allocated_accelerators": total_accelerators - unallocated_accelerators,
+                "unallocated_accelerators": unallocated_accelerators,
+                "free_per_node": free_per_node,
+                "schedulable_capacity": self.schedulable_capacity_per_node(
+                    cluster_id, pool_id, node_type_id
+                ),
+            }
+        return summary
+
     def physical_free_capacity_per_node(
         self, cluster_id: str, pool_id: str, node_type_id: str
     ) -> list[int]:
@@ -530,9 +553,16 @@ class ResourceMapManager:
         self, cluster_id: str, pool_id: str, node_type_id: str
     ) -> list[int]:
         """Pack outstanding commitments with MostAllocated, preserving bound pods."""
-        # TODO (hetarth): reduce complexity of this code by separing packing
-        # and double counting into separate functions
         free_capacity = self.physical_free_capacity_per_node(cluster_id, pool_id, node_type_id)
+        pod_demands = self._outstanding_pod_demands(cluster_id, pool_id, node_type_id)
+        return self._pack_pod_demands(
+            free_capacity, pod_demands, (cluster_id, pool_id, node_type_id)
+        )
+
+    def _outstanding_pod_demands(
+        self, cluster_id: str, pool_id: str, node_type_id: str
+    ) -> list[int]:
+        """Collect unbound and future pods in job/rank/chain/pod order."""
         node_type = self.get_node_type(cluster_id, pool_id, node_type_id)
         bound_pods = {
             (allocation.job_id, allocation.rank_id, allocation.chain_id, allocation.pod_index)
@@ -582,7 +612,14 @@ class ResourceMapManager:
                         pod_demands.extend(
                             requirement.accelerator_count for _, requirement in requirements
                         )
+        return pod_demands
 
+    @staticmethod
+    def _pack_pod_demands(
+        free_capacity: list[int], pod_demands: list[int], target: tuple[str, str, str]
+    ) -> list[int]:
+        """Pack into a copy, largest-first onto the fullest fitting node."""
+        free_capacity = free_capacity.copy()
         for accelerator_count in sorted(pod_demands, reverse=True):
             fitting_nodes = [
                 (available, index)
@@ -591,8 +628,7 @@ class ResourceMapManager:
             ]
             if not fitting_nodes:
                 raise ValueError(
-                    f"target {(cluster_id, pool_id, node_type_id)}: committed "
-                    f"{accelerator_count}-accelerator pod cannot fit"
+                    f"target {target}: committed {accelerator_count}-accelerator pod cannot fit"
                 )
             _, node_index = min(fitting_nodes)
             free_capacity[node_index] -= accelerator_count
