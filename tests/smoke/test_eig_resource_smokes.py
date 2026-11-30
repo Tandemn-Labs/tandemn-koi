@@ -1,11 +1,21 @@
 import contextlib
 import io
+import os
+import shutil
+import subprocess
 import unittest
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, call, patch
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
+import psycopg
+from db.postgres import postgres_pool
 from grpc import RpcError
+from psycopg import sql
+from psycopg.types.json import Jsonb
 from src.agent.tools import agent_tools
 from src.core.candidate_graph import CandidateGraph
 from src.core.confidence_service import ConfidenceService
@@ -267,6 +277,12 @@ class EigResourceSmokeTests(unittest.TestCase):
         manager = ResourceMapManager(resource_map_stub=stub)
         with self.assertRaisesRegex(RuntimeError, "has not been acquired"):
             manager.get_frozen_resource_map()
+        with self.assertRaisesRegex(RuntimeError, "has not been acquired for tick 42"):
+            manager.snapshot_resource_state(tick=42)
+        with self.assertRaisesRegex(RuntimeError, "planning inputs"):
+            manager.get_waiting_job_ids()
+        with self.assertRaisesRegex(RuntimeError, "planning inputs"):
+            manager.get_job_detail("job")
         with self.assertRaisesRegex(RuntimeError, "has not been acquired"):
             manager.rank_resource_requirements(
                 Placement(
@@ -999,6 +1015,257 @@ class EigResourceSmokeTests(unittest.TestCase):
         self.assertEqual(pool["total"], 4)
         self.assertEqual(pool["free"], 2)
         self.assertEqual(resources["free"], 2)
+
+
+@unittest.skipUnless(
+    os.environ.get("TEST_DATABASE_URL") and shutil.which("dbmate"),
+    "Requires dbmate and TEST_DATABASE_URL pointing to local PostgreSQL",
+)
+class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
+    def setUp(self):
+        url = os.environ["TEST_DATABASE_URL"]
+        parsed = urlsplit(url)
+        self.assertIn(parsed.hostname, {"localhost", "127.0.0.1", "::1"})
+        name = f"koi_snapshot_test_{uuid4().hex}"
+        admin = psycopg.connect(url, autocommit=True)
+        self.addCleanup(admin.close)
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        self.addCleanup(admin.execute, sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+        database_url = urlunsplit(parsed._replace(path=f"/{name}"))
+        subprocess.run(
+            [
+                "dbmate",
+                "--no-dump-schema",
+                "--migrations-dir",
+                str(Path(__file__).resolve().parents[2] / "db" / "migrations"),
+                "migrate",
+                "--strict",
+            ],
+            env={**os.environ, "DATABASE_URL": database_url},
+            check=True,
+            timeout=60,
+        )
+        self.pool = self.enterContext(postgres_pool(database_url))
+
+    def test_global_snapshot_joins_database_and_rm_once_per_tick(self):
+        kinds = {
+            "shared": "online",
+            "starting": "online",
+            "waiting": "online",
+            "batch": "batch",
+            "failed": "online",
+            "retired": "batch",
+            "unreported": "batch",
+        }
+        running = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+        starting = resource_map_pb2.WORKLOAD_PHASE_STARTING
+        succeeded = resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED
+        failed = resource_map_pb2.WORKLOAD_PHASE_FAILED
+        rank_rows = [
+            ("aws", "shared", "aws-rank", 3, running),
+            ("gcp", "shared", "gcp-rank", 2, running),
+            ("aws", "starting", "starting-rank", 2, starting),
+            ("aws", "batch", "batch-aws", 2, succeeded),
+            ("gcp", "batch", "batch-gcp", 2, running),
+            ("aws", "failed", "failed-rank", 1, failed),
+        ]
+        response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+        clusters = {}
+        for cluster_id, counter in (("aws", 10), ("gcp", 20)):
+            cluster = response.global_resource_map.cluster_resource_maps.add(
+                logical_counter=counter
+            )
+            cluster.cluster.cluster_id = cluster_id
+            cluster.collected_at.FromJsonString("2026-11-19T10:00:00Z")
+            response.global_resource_map.vector_clock[cluster_id] = counter
+            cluster.capacity_pools.add(id="default").node_types.add(
+                id="gpu", accelerators_per_node=8, total_count=4
+            )
+            clusters[cluster_id] = cluster
+        for cluster_id, job_id, rank_id, maximum, phase in rank_rows:
+            job = clusters[cluster_id].jobs.add(
+                job_id=job_id,
+                workload_kind=(
+                    resource_map_pb2.WORKLOAD_KIND_BATCH
+                    if kinds[job_id] == "batch"
+                    else resource_map_pb2.WORKLOAD_KIND_ONLINE
+                ),
+            )
+            job.status.phase = phase
+            desired = maximum if kinds[job_id] == "batch" else 1
+            rank = job.ranks.add(
+                rank_id=rank_id, min_chains=desired, max_chains=maximum, desired_chains=desired
+            )
+            rank.status.phase = phase
+            rank.runtime.parallelism.tensor = 2
+            rank.runtime.parallelism.pipeline = 1
+            rank.runtime.parallelism.data = 7
+            rank.pod_requirements.add(pool_id="default", node_type_id="gpu", accelerator_count=2)
+            node_type = clusters[cluster_id].capacity_pools[0].node_types[0]
+            for index in range(desired):
+                chain = rank.chains.add(chain_id=f"chain-{index}")
+                chain.status.phase = phase
+                chain.pods.add(pod_index=0).status.phase = phase
+                if phase == running:
+                    node_type.in_use.add().allocations.add(
+                        job_id=job_id,
+                        rank_id=rank_id,
+                        chain_id=chain.chain_id,
+                        pod_index=0,
+                        accelerator_count=2,
+                    )
+            if maximum > desired:
+                node_type.reserved_for_autoscaling.add(
+                    job_id=job_id,
+                    rank_id=rank_id,
+                    additional_chains=maximum - desired,
+                    pod_requirements=rank.pod_requirements,
+                )
+        clusters["aws"].jobs.add(
+            job_id="unreported", workload_kind=resource_map_pb2.WORKLOAD_KIND_BATCH
+        ).status.phase = succeeded
+
+        with self.pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO model_architecture (model_id, num_attn_heads) VALUES ('model', 64)"
+            )
+            for engine in ("vllm", "sglang"):
+                conn.execute(
+                    "INSERT INTO job_engine_defaults (model_id, engine_name, max_num_seq) VALUES (%s, %s, %s)",
+                    ("model", engine, Jsonb([{"gpu_type": "H100", "value": 128}])),
+                )
+            conn.execute(
+                "INSERT INTO hardware_catalog (cloud_name, catalog) VALUES (%s, %s)",
+                ("aws", Jsonb({"marker": "original"})),
+            )
+            for job_id, kind in kinds.items():
+                status = "queued"
+                if job_id == "retired":
+                    status = "finished"
+                elif job_id == "unreported":
+                    status = "pending"
+                conn.execute(
+                    "INSERT INTO jobs (job_id, kind, status, model_id) VALUES (%s, %s, %s, 'model')",
+                    (job_id, kind, status),
+                )
+            for cluster_id, job_id, rank_id, maximum, _ in rank_rows:
+                conn.execute(
+                    "INSERT INTO placement (job_id, rank_id, cluster_id, pool_id, node_type_id, "
+                    "tensor_parallelism, pipeline_parallelism, max_replicas) "
+                    "VALUES (%s, %s, %s, 'default', 'gpu', 2, 1, %s)",
+                    (job_id, rank_id, cluster_id, maximum),
+                )
+            for tick, job_id in (
+                (38, "shared"),
+                (39, "shared"),
+                (41, "shared"),
+                (42, "shared"),
+                (40, "retired"),
+            ):
+                conn.execute(
+                    "INSERT INTO master_table (tick, job_id, rank_id, rank_status, reasoning) "
+                    "VALUES (%s, %s, 'prior-rank', 'failed', '')",
+                    (tick, job_id),
+                )
+        stub = Mock()
+        stub.GetCurrGlobalRM.return_value = response
+        manager = ResourceMapManager(pool=self.pool, resource_map_stub=stub)
+        resource_map = manager.snapshot_resource_map(tick=42)
+        with patch.object(manager, "_client", side_effect=AssertionError("legacy Store access")):
+            snapshot = manager.snapshot_resource_state(tick=42)
+        self.assertEqual(snapshot.resource_map, resource_map)
+        self.assertEqual(snapshot.tick, 42)
+        self.assertIsNotNone(snapshot.captured_at.tzinfo)
+        self.assertEqual(dict(snapshot.resource_map.vector_clock), {"aws": 10, "gcp": 20})
+        self.assertEqual(
+            {job_id: view.job["status"] for job_id, view in snapshot.job_intents.items()},
+            {
+                "shared": "running",
+                "starting": "pending",
+                "waiting": "queued",
+                "batch": "running",
+                "failed": "failed",
+                "unreported": "pending",
+            },
+        )
+        self.assertEqual(manager.get_waiting_job_ids(), ["waiting"])
+        shared = manager.get_job_detail("shared")
+        self.assertEqual(set(shared.ranks), {"aws-rank", "gcp-rank"})
+        self.assertEqual(shared.job["kind"], "online")
+        self.assertNotIn("user_id", shared.job)
+        self.assertNotIn("job_features", shared.job)
+        self.assertEqual(
+            manager.get_placement("shared", "gcp-rank"),
+            Placement(
+                "gcp",
+                "default",
+                "gpu",
+                tensor_parallelism=2,
+                pipeline_parallelism=1,
+                min_chains=1,
+                max_chains=2,
+            ),
+        )
+        self.assertEqual(manager.get_placement("batch", "batch-gcp").min_chains, 2)
+        self.assertEqual(shared.ranks["aws-rank"].resource_state.runtime.parallelism.data, 7)
+        self.assertEqual(
+            set(snapshot.model_catalogs["model"]["engine_defaults"]), {"vllm", "sglang"}
+        )
+        self.assertEqual(snapshot.hardware_catalog, {"aws": {"marker": "original"}})
+        self.assertEqual([row["tick"] for row in snapshot.recent_rank_failures], [39, 41])
+        with self.pool.connection() as conn:
+            self.assertEqual(
+                conn.execute("SELECT status FROM jobs WHERE job_id = 'shared'").fetchone()[
+                    "status"
+                ],
+                "queued",
+            )
+            conn.execute(
+                "UPDATE job_engine_defaults SET max_num_seq = %s",
+                (Jsonb([{"gpu_type": "H100", "value": 256}]),),
+            )
+
+        snapshot.resource_map.Clear()
+        snapshot.job_intents["shared"].job["kind"] = "changed"
+        shared.ranks["aws-rank"].resource_state.Clear()
+        snapshot.model_catalogs.clear()
+        with patch.object(self.pool, "connection", side_effect=AssertionError("same-tick DB read")):
+            repeated = manager.snapshot_resource_state(tick=42)
+            self.assertEqual(repeated.resource_map, resource_map)
+            self.assertEqual(manager.get_job_detail("shared").job["kind"], "online")
+            self.assertEqual(manager.get_placement("shared", "aws-rank").max_chains, 3)
+            self.assertEqual(manager.get_waiting_job_ids(), ["waiting"])
+            self.assertEqual(
+                repeated.model_catalogs["model"]["engine_defaults"]["vllm"]["max_num_seq"][0][
+                    "value"
+                ],
+                128,
+            )
+            with self.assertRaisesRegex(RuntimeError, "tick 43"):
+                manager.snapshot_resource_state(tick=43)
+        stub.GetCurrGlobalRM.assert_called_once_with(
+            resource_map_service_pb2.GetCurrGlobalRMRequest()
+        )
+
+        batch = next(job for job in clusters["gcp"].jobs if job.job_id == "batch")
+        batch.status.phase = succeeded
+        batch.ranks[0].status.phase = succeeded
+        for chain in batch.ranks[0].chains:
+            chain.status.phase = succeeded
+            for pod in chain.pods:
+                pod.status.phase = succeeded
+        clusters["gcp"].logical_counter += 1
+        response.global_resource_map.vector_clock["gcp"] = clusters["gcp"].logical_counter
+        manager.snapshot_resource_map(tick=43)
+        with self.assertRaisesRegex(RuntimeError, "planning inputs"):
+            manager.get_job_detail("shared")
+        completed = manager.snapshot_resource_state(tick=43)
+        self.assertEqual(completed.job_intents["batch"].job["status"], "finished")
+        self.assertEqual(
+            completed.model_catalogs["model"]["engine_defaults"]["vllm"]["max_num_seq"][0]["value"],
+            256,
+        )
+        self.assertEqual(stub.GetCurrGlobalRM.call_count, 2)
 
 
 if __name__ == "__main__":
