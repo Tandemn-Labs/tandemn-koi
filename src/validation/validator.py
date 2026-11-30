@@ -340,12 +340,7 @@ class Validator:
             for accessor in ("active_jobs_summary", "pending_jobs_summary"):
                 if hasattr(snapshot, accessor):
                     jobs.extend(getattr(snapshot, accessor)() or [])
-        model_by_job = {
-            str(job.get("job_id", job.get("id"))): str(
-                (job.get("job_features") or {}).get("model_id") or job.get("model_id") or ""
-            )
-            for job in jobs
-        }
+        jobs_by_id = {str(job.get("job_id", job.get("id"))): job for job in jobs}
         policy = load_config_policy()
         for action in typed.actions:
             if action.type not in LADDER_ACTIONS:
@@ -356,6 +351,16 @@ class Validator:
                     f"C6 physics: job {action.job_id} {action.type.value} has no ladder"
                 )
                 continue
+            job = jobs_by_id.get(action.job_id, {})
+            features = job.get("job_features") or {}
+            model_id = str(features.get("model_id") or job.get("model_id") or "")
+            job_kind = str(
+                features.get("type")
+                or features.get("workload_type")
+                or features.get("kind")
+                or job.get("kind")
+                or "online"
+            ).lower()
             for i, rank in enumerate(action.ladder):
                 if rank.env is None or len(rank.env) != 5:
                     violations.append(
@@ -363,10 +368,11 @@ class Validator:
                         "(market, cloud, region, zone, gpu_type) to be launchable"
                     )
                     continue
-                if rank.n_replicas < 1:
-                    violations.append(
-                        f"C6 physics: job {action.job_id} rank {i} n_replicas must be >= 1"
-                    )
+                try:
+                    rank.validate_chain_bounds(job_kind)
+                except ValueError as exc:
+                    violations.append(f"C6 physics: job {action.job_id} rank {i}: {exc}")
+                    continue
                 cfg = rank.config or {}
                 rank_errors = []
                 if not cfg.get("instance_type"):
@@ -397,7 +403,6 @@ class Validator:
                         f"C6 physics: job {action.job_id} rank {i} ep must be exactly "
                         f"{SUPPORTED_EP}, got {ep!r}"
                     )
-                model_id = model_by_job.get(action.job_id, "")
                 gpu_type = str(rank.env[4])
                 max_tp = MODEL_MAX_TP.get(model_id)
                 if max_tp is not None and tp > max_tp:
@@ -1013,7 +1018,7 @@ class Validator:
                 return int(resource_map.rank_capacity_footprint(rank, resources))
             except (TypeError, ValueError):
                 pass
-        return int(rank.n_replicas) * engine_gpus
+        return int(rank.max_chains) * engine_gpus
 
     def _rank_allocation_summary(
         self,

@@ -146,7 +146,7 @@ def test_validator_rejects_phi_tp8_from_snapshot_model_identity():
                             "tp": 8,
                             "pp": 1,
                         },
-                        "n_replicas": 1,
+                        "max_chains": 1,
                     }
                 ],
             }

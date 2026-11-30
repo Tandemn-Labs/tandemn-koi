@@ -3,8 +3,8 @@ import unittest
 import numpy as np
 from src.core.candidate_graph import CandidateGraph
 from src.core.mechanism_registry import MechanismRegistry
-from src.core.models import Edge, EdgeMetadata, EvidenceRow, Mechanism, Node
-from src.infra.resource_map import ResourceMapManager
+from src.core.models import Edge, EdgeMetadata, EvidenceRow, Mechanism, Node, Plan
+from src.infra.resource_map import ClusterResourceSnapshot, ResourceMapManager
 from src.validation.cusum import Cusum, CusumDirection, CusumResult
 from src.validation.icp import ICP, ICPResult
 from src.validation.quadrants import Quadrant, QuadrantValidator
@@ -357,6 +357,27 @@ class ValidationSmokeTests(unittest.TestCase):
 
         self.assertTrue(result.feasible, result.violations)
 
+    def test_validator_resolves_and_enforces_fixed_batch_chain_counts(self):
+        raw = _raw_place_plan({"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1, "pp": 1})
+        rank = raw["actions"][0]["ladder"][0]
+        rank["max_chains"] = 3
+        snapshot = ClusterResourceSnapshot(
+            tick=1,
+            resources={"|".join(rank["env"]): {"free": 8, "total": 8}},
+            active_jobs=[],
+            pending_jobs=[{"job_id": "job_1", "kind": "batch", "status": "waiting"}],
+        )
+        for minimum, feasible in ((None, True), (3, True), (1, False)):
+            with self.subTest(minimum=minimum):
+                rank["min_chains"] = minimum
+                plan = Plan.from_raw(raw, tick=1)
+                result = Validator().val_plan(plan, cluster_snapshot=snapshot)
+                self.assertEqual(result.feasible, feasible, result.violations)
+                if feasible:
+                    self.assertEqual(plan.actions[0].ladder[0].min_chains, 3)
+                else:
+                    self.assertTrue(any("batch ranks require" in v for v in result.violations))
+
     def test_validator_accepts_full_service_accounting_without_admission_fields(self):
         plan = _raw_partial_plan()
         action = plan["actions"][0]
@@ -572,7 +593,7 @@ class ValidationSmokeTests(unittest.TestCase):
                     "tp": 1,
                     "pp": 1,
                 },
-                "n_replicas": 1,
+                "max_chains": 1,
             }
         )
 
@@ -629,7 +650,7 @@ class ValidationSmokeTests(unittest.TestCase):
                 "tp": 2,
                 "pp": 1,
             },
-            "n_replicas": 2,
+            "max_chains": 2,
         }
         plan = {
             "actions": [
@@ -659,7 +680,7 @@ def _raw_place_plan(config):
                         "role": "aggregate",
                         "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                         "config": config,
-                        "n_replicas": 1,
+                        "max_chains": 1,
                     }
                 ],
             }

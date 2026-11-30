@@ -764,7 +764,10 @@ def _job_features_for(snapshot, job_id: str) -> dict[str, Any]:
             continue
         for job in getattr(snapshot, accessor)() or []:
             if job.get("job_id", job.get("id")) == job_id:
-                return dict(job.get("job_features") or {})
+                features = dict(job.get("job_features") or {})
+                if job.get("kind") is not None:
+                    features.setdefault("kind", job["kind"])
+                return features
     return {}
 
 
@@ -816,6 +819,7 @@ def _rank_prediction_payload(
 ) -> dict:
     """Build a fixed-frame Direct payload without synthetic offered-load overrides."""
     features = _sanitize_agent_features(dict(job_features or {}))
+    rank.validate_chain_bounds(_job_mode(features))
     # Kept in the signature for compatibility with older callers. Direct is a point
     # estimator, so changing this value must not be used to synthesize queue behavior.
     _ = arrival_rate_rps
@@ -853,7 +857,7 @@ def _rank_prediction_payload(
                 resources=resources,
                 hardware_catalog=resource_map.hardware_catalog(),
                 model_catalog=model_catalog,
-                replica_count=max(1, int(rank.n_replicas or 1)),
+                replica_count=max(1, int(rank.max_chains or 1)),
             )
             config.update(compiled_x)
             config.update(materialize_launch_config(model_catalog, str(env[4])))
@@ -864,13 +868,14 @@ def _rank_prediction_payload(
         except Exception:
             log.exception("rank prediction X assembly failed; using rank config only")
     config.pop("_arrival_share_rps", None)
+    config["dp"] = rank.max_chains
     return {"job_config": config, "job_features": features}
 
 
 def _rank_mechanism_context(rank: RankSpec, job_features: dict[str, Any]) -> dict[str, Any]:
     """Return the same enriched rank context used for prediction."""
     payload = _rank_prediction_payload(rank, job_features)
-    return {**payload["job_features"], **payload["job_config"], "dp": rank.n_replicas}
+    return {**payload["job_features"], **payload["job_config"], "dp": rank.max_chains}
 
 
 def _prev_ladder_for(snapshot, job_id: str) -> list:
@@ -973,11 +978,11 @@ def _compose_job_y_hat(
             raise
         if not y:
             return {}
-        samples.append((max(1, int(rank.n_replicas or 1)), y))
+        samples.append((max(1, int(rank.max_chains or 1)), y))
     if not samples:
         return {}
     # Always roll up (even a single rank) so DP is applied: a lone rank with
-    # n_replicas=N must report N * per_chain throughput, not per_chain.
+    # max_chains=N must report N * per_chain throughput, not per_chain.
     return _roll_up_ranks(samples)
 
 
@@ -985,8 +990,8 @@ def _roll_up_ranks(samples: list[tuple[int, dict]]) -> dict[str, Any]:
     """Roll up per-rank y_hat samples into one job y_hat.
 
     Each rank's y_hat is ALREADY the DP-aggregate the surrogate simulated for that
-    rank (num_workers = n_replicas), so we compose ACROSS RANKS only - we do NOT
-    scale by n_replicas again (that was the throughput double-count that surfaced
+    rank (num_workers = max_chains), so we compose ACROSS RANKS only - we do NOT
+    scale by max_chains again (that was the throughput double-count that surfaced
     once the surrogate started honoring dp):
       throughput -> SUM across ranks (parallel ranks add up)
       latency    -> MAX across ranks (a request hits one rank; every serving rank
@@ -994,7 +999,7 @@ def _roll_up_ranks(samples: list[tuple[int, dict]]) -> dict[str, Any]:
       cost/token -> throughput-weighted mean (= total $ / total tokens)
       slo_margin -> MIN across ranks (worst headroom)
       other      -> throughput-weighted mean
-    The n_replicas in each sample is ignored for scaling; it is left in the tuple
+    The max_chains in each sample is ignored for scaling; it is left in the tuple
     only for backward compatibility with callers.
     """
 
@@ -1318,6 +1323,8 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
             blobs.append({"tick": r.tick, "theory_blob": r.theory_blob})
 
     features = dict(descriptor.get("job_features", {})) if descriptor else {}
+    if descriptor is not None and descriptor.get("kind") is not None:
+        features.setdefault("kind", descriptor["kind"])
     spec = dict((descriptor or {}).get("spec_json") or {})
     model_id = features.get("model_id") or spec.get("model_id")
     model_catalog = {}
@@ -2005,7 +2012,7 @@ def size_ladder(
 ) -> dict[str, Any]:
     """Evaluate fixed-rank proposals with Direct point estimates.
 
-    ``n_replicas`` is part of each proposed frame and is never resized here. Direct
+    ``max_chains`` is part of each proposed frame and is never resized here. Direct
     supplies point capacity and base service latency for that exact geometry; it does
     not simulate an offered-load queue. Generated replica alternatives therefore must
     be enumerated by the candidate builder before calling this function.
@@ -2025,7 +2032,7 @@ def size_ladder(
         utilization_target: Deprecated compatibility input; ignored.
 
     Returns:
-        {"ranks": [deployable rank dicts, n_replicas >= 1], "regime",
+        {"ranks": [deployable rank dicts, max_chains >= 1], "regime",
          "target_tps", "point_capacity_tps", "achieved_tps", "unmet_tps",
          "meets_target", "candidate_kind",
          "per_rank": [...all ranks incl. dropped/excluded...],
@@ -2114,7 +2121,7 @@ def size_ladder(
                 rank.config.get("instance_type"),
                 rank.config.get("tp"),
                 rank.config.get("pp"),
-                rank.n_replicas,
+                rank.max_chains,
                 reason,
             )
             physical_rejections.append(reason)
@@ -2191,7 +2198,7 @@ def size_ladder(
                 rank.config.get("instance_type"),
                 rank.config.get("tp"),
                 rank.config.get("pp"),
-                rank.n_replicas,
+                rank.max_chains,
                 exc,
             )
             physical_rejections.append(str(exc))
@@ -2209,7 +2216,7 @@ def size_ladder(
                 rank.config.get("instance_type"),
                 rank.config.get("tp"),
                 rank.config.get("pp"),
-                rank.n_replicas,
+                rank.max_chains,
                 exc,
             )
             issue = {
@@ -2242,6 +2249,7 @@ def size_ladder(
         prediction_rejection_start = len(prediction_rejections)
         try:
             rank = RankSpec.from_dict(raw)
+            rank.validate_chain_bounds(regime)
         except (TypeError, ValueError) as exc:
             parse_issue = {"kind": "hard", "status": "invalid_config", "reason": str(exc)}
             hard_issue = hard_issue or parse_issue
@@ -2249,8 +2257,8 @@ def size_ladder(
                 {
                     "role": raw.get("role") if isinstance(raw, dict) else None,
                     "env": raw.get("env") if isinstance(raw, dict) else None,
-                    "n_replicas": 0,
-                    "requested_replicas": raw.get("n_replicas") if isinstance(raw, dict) else None,
+                    "max_chains": 0,
+                    "requested_replicas": raw.get("max_chains") if isinstance(raw, dict) else None,
                     "served_tps": 0.0,
                     "point_capacity_tps": None,
                     "slo_ok": False,
@@ -2265,7 +2273,7 @@ def size_ladder(
                 }
             )
             continue
-        requested_replicas = int(rank.n_replicas)
+        requested_replicas = int(rank.max_chains)
         gpus_per_chain = rank.gpus_per_chain()
         gpu_type = env_gpu_type(rank.env)
         env_key = _env_key(rank.env)
@@ -2311,7 +2319,7 @@ def size_ladder(
             issue = {
                 "kind": "hard",
                 "status": "invalid_config",
-                "reason": "n_replicas must be >= 1",
+                "reason": "max_chains must be >= 1",
             }
         elif not runnable:
             issue = {
@@ -2378,7 +2386,8 @@ def size_ladder(
                 else None,
                 "max_replicas_by_capacity": max_by_cap,
                 "requested_replicas": requested_replicas,
-                "n_replicas": requested_replicas if issue is None or issue["kind"] == "soft" else 0,
+                "max_chains": requested_replicas if issue is None or issue["kind"] == "soft" else 0,
+                "min_chains": rank.min_chains,
                 "share_tps": None,
                 "served_tps": 0.0,
                 "point_capacity_tps": point_capacity,
@@ -2416,7 +2425,7 @@ def size_ladder(
     achieved_tps = 0.0 if exploratory else min(target, point_capacity_total)
     unmet_tps = max(0.0, target - achieved_tps)
     capacity_fraction = min(1.0, achieved_tps / target) if target > 0 else 0.0
-    serving = [rank for rank in per_rank if rank["n_replicas"] >= 1]
+    serving = [rank for rank in per_rank if rank["max_chains"] >= 1]
     base_latency_ok = bool(serving) and all(
         rank["base_latency_within_target"] is True for rank in serving
     )
@@ -3041,7 +3050,7 @@ def _attach_peak_multiturn_stress(action: dict[str, Any], job_features: dict[str
             )
             y = dict(pred.get("y_hat_raw") or pred.get("y_hat") or {})
             v = dict(pred.get("v_hat") or {})
-            replicas = max(1, int(rank.n_replicas or 1))
+            replicas = max(1, int(rank.max_chains or 1))
             if y:
                 samples.append((replicas, y))
             completed = v.get("completed_requests") or v.get("expected_completed_requests")
@@ -3161,7 +3170,7 @@ def stamp_plan_predictions(plan, cluster_snapshot=None):
                             job_features, "osl_token_max", "output_len_tokens_max"
                         ),
                         aggregate_capacity_tps=rank.predicted_y.get("throughput_token_per_sec"),
-                        replicas=rank.n_replicas,
+                        replicas=rank.max_chains,
                         base_ttft_ms=rank.predicted_y.get("p99_ttft_ms"),
                         homogeneous=len(action.ladder) == 1,
                         scenario="peak",
@@ -3214,7 +3223,7 @@ def stamp_plan_predictions(plan, cluster_snapshot=None):
                                     "env": list(rank.env or []),
                                     "instance_type": rank.config.get("instance_type"),
                                     "tp": rank.config.get("tp"),
-                                    "n_replicas": rank.n_replicas,
+                                    "max_chains": rank.max_chains,
                                 }
                                 for rank in action.ladder or []
                             ],
@@ -3406,7 +3415,7 @@ def compute_eig(candidate_ladder: dict[str, Any]) -> float:
 
     Args:
         candidate_ladder: Canonical ladder list of rank dicts. Each rank
-            carries mechanism_id, config, n_replicas, and env.
+            carries mechanism_id, config, max_chains, and env.
 
     Returns:
         Non-negative EIG value.
@@ -4109,7 +4118,7 @@ def _ladder_capacity_cost(
       ('gpu', env_key)            -> GPUs reserved, including idle GPUs in a
                                      whole-instance allocation
       ('pool', env_key, instance) -> whole INSTANCES used
-                                     = sum(n_replicas * ceil(gpu_count / gpus_per_instance))
+                                     = sum(max_chains * ceil(gpu_count / gpus_per_instance))
     Per-pool instances is the constraint the old env-GPU-only check missed: eight
     1-GPU g6e.xlarge replicas need 8 INSTANCES even though they are only 8 of the
     L40S env's 16 GPUs, and only 4 g6e.xlarge may be free (validator C5) - so the
@@ -4127,7 +4136,7 @@ def _ladder_capacity_cost(
         cfg = rank.get("config") or {}
         try:
             gpus = max(0, int(cfg.get("gpu_count", 0) or 0))
-            reps = max(0, int(rank.get("n_replicas", 1) or 1))
+            reps = max(0, int(rank.get("max_chains", 1) or 1))
         except (TypeError, ValueError):
             continue
         instance_type = cfg.get("instance_type")
@@ -4177,7 +4186,7 @@ def _pending_deployment_capacity(specs: dict[str, Any]) -> dict[tuple, int]:
                         "tp": tp,
                         "pp": pp,
                     },
-                    "n_replicas": int(shape.get("n_replicas") or 1),
+                    "max_chains": int(shape.get("max_chains") or 1),
                 }
             )
         for key, amount in _ladder_capacity_cost(ranks, specs).items():
@@ -4460,7 +4469,7 @@ def _prediction_assessment(sized: dict[str, Any], features: dict[str, Any]) -> d
     queue_affects_selection = False
     if _job_mode(features) == "online" and status == "success":
         per_rank = [
-            rank for rank in (sized.get("per_rank") or []) if int(rank.get("n_replicas") or 0) > 0
+            rank for rank in (sized.get("per_rank") or []) if int(rank.get("max_chains") or 0) > 0
         ]
         try:
             shadow = estimate_queue_shadow(
@@ -4478,7 +4487,7 @@ def _prediction_assessment(sized: dict[str, Any], features: dict[str, Any]) -> d
                     features, "osl_token_max", "output_len_tokens_max"
                 ),
                 aggregate_capacity_tps=sized.get("point_capacity_tps"),
-                replicas=sum(int(rank.get("n_replicas") or 0) for rank in per_rank),
+                replicas=sum(int(rank.get("max_chains") or 0) for rank in per_rank),
                 base_ttft_ms=max(
                     (
                         float(rank["base_p99_ttft_ms"])
@@ -4525,14 +4534,14 @@ def _sized_online_slo_risk(sized: dict[str, Any], features: dict[str, Any]) -> b
     if _job_mode(features) != "online" or sized.get("failure_kind") == "soft":
         return False
     serving = [
-        rank for rank in (sized.get("per_rank") or []) if int(rank.get("n_replicas") or 0) >= 1
+        rank for rank in (sized.get("per_rank") or []) if int(rank.get("max_chains") or 0) >= 1
     ]
     return any(
         rank.get("prediction_complete") is True and rank.get("slo_ok") is False for rank in serving
     )
 
 
-def _normalize_candidate_rank(raw: Any) -> dict[str, Any] | None:
+def _normalize_candidate_rank(raw: Any, job_kind: str | None = None) -> dict[str, Any] | None:
     """Clean any proposed rank to the canonical shape, or None if unusable."""
     if not isinstance(raw, dict):
         return None
@@ -4564,21 +4573,17 @@ def _normalize_candidate_rank(raw: Any) -> dict[str, Any] | None:
         ("num_nodes_per_chain", 1),
     ):
         config.setdefault(knob, default)
-    raw_replicas = raw.get("n_replicas", 1)
-    if isinstance(raw_replicas, bool):
-        return None
     try:
-        n_replicas = int(raw_replicas)
-        exact = float(raw_replicas) == n_replicas
+        rank = RankSpec.from_dict({**raw, "role": "aggregate", "config": config})
+        rank.validate_chain_bounds(job_kind)
     except (TypeError, ValueError, OverflowError):
-        return None
-    if n_replicas < 1 or not exact:
         return None
     normalized = {
         "role": "aggregate",
         "env": list(env),
         "config": config,
-        "n_replicas": n_replicas,
+        "max_chains": rank.max_chains,
+        "min_chains": rank.min_chains,
     }
     if isinstance(raw.get("mechanism_id"), str) and raw["mechanism_id"]:
         normalized["mechanism_id"] = raw["mechanism_id"]
@@ -4598,7 +4603,8 @@ def _rank_shape_key(rank: dict[str, Any]) -> tuple:
         cfg.get("gpu_count"),
         cfg.get("num_nodes_per_chain", 1),
         cfg.get("interconnect_type"),
-        rank.get("n_replicas", 1),
+        rank.get("max_chains", 1),
+        rank.get("min_chains") or 1,
         rank.get("rank_traffic_share"),
         rank.get("mechanism_id"),
     )
@@ -4883,7 +4889,7 @@ def _cap_composite_ranks(scored_ranks: list[dict[str, Any]], gpu_cap: int) -> li
     used = 0
     for rank in scored_ranks:
         per_replica = int((rank.get("config") or {}).get("gpu_count") or 1)
-        replicas = int(rank.get("n_replicas") or 1)
+        replicas = int(rank.get("max_chains") or 1)
         if per_replica <= 0 or replicas <= 0:
             continue
         room = gpu_cap - used
@@ -4892,7 +4898,9 @@ def _cap_composite_ranks(scored_ranks: list[dict[str, Any]], gpu_cap: int) -> li
             continue
         if fit != replicas:
             rank = dict(rank)
-            rank["n_replicas"] = fit
+            rank["max_chains"] = fit
+            if rank.get("min_chains") is not None:
+                rank["min_chains"] = min(rank["min_chains"], fit)
         capped.append(rank)
         used += fit * per_replica
     return capped
@@ -5127,10 +5135,10 @@ def _reclaim_current_rank(ladder):
     """The single current rank of a shrinkable deployment, with dp restored.
 
     Accepts both ladder encodings. Plan/sim-style ladders keep one rank dict
-    that carries n_replicas. The real executor materializes dp as one chain
-    row per replica (resource_map expands a rank with n_replicas=N into N
+    that carries max_chains. The real executor materializes dp as one chain
+    row per replica (resource_map expands a rank with max_chains=N into N
     entries whose shape_json repeats the rank_id), so there dp survives only
-    as chain multiplicity. Returns a normalized rank whose n_replicas is the
+    as chain multiplicity. Returns a normalized rank whose max_chains is the
     actual replica count, or None when the deployment is not a simple shrink
     subject: empty, malformed, multi-rank, or any replica not running.
     """
@@ -5177,12 +5185,13 @@ def _reclaim_current_rank(ladder):
                     "tp": shape.get("tp"),
                     "pp": shape.get("pp"),
                 },
-                "n_replicas": head.get("n_replicas") or shape.get("n_replicas") or len(chains),
-            }
+                "max_chains": head.get("max_chains") or shape.get("max_chains") or len(chains),
+                "min_chains": head.get("min_chains", shape.get("min_chains")),
+            },
         )
     if current is None:
         return None
-    current["n_replicas"] = max(int(current.get("n_replicas") or 1), len(chains))
+    current["max_chains"] = max(int(current.get("max_chains") or 1), len(chains))
     return current
 
 
@@ -5299,7 +5308,7 @@ def build_scored_candidates(
             if current is None:
                 continue
             current_cfg = current.get("config") or {}
-            current_gpus = int(current.get("n_replicas") or 1) * int(
+            current_gpus = int(current.get("max_chains") or 1) * int(
                 current_cfg.get("gpu_count") or 1
             )
             if current_gpus >= job_cap_gpus:
@@ -5376,10 +5385,10 @@ def build_scored_candidates(
                 )
                 continue
         for raw in (spec_by_job.get(jid) or {}).get("ladder") or []:
-            rank = _normalize_candidate_rank(raw)
+            rank = _normalize_candidate_rank(raw, _job_mode(features))
             if rank is None or _deployment_shape_key(rank) in seen:
                 continue
-            rank_gpus = int(rank.get("n_replicas") or 1) * int(
+            rank_gpus = int(rank.get("max_chains") or 1) * int(
                 (rank.get("config") or {}).get("gpu_count") or 1
             )
             if rank_gpus > job_cap_gpus:
@@ -5492,8 +5501,9 @@ def build_scored_candidates(
                                     "tp": tp,
                                     "pp": pp,
                                 },
-                                "n_replicas": replicas,
-                            }
+                                "max_chains": replicas,
+                            },
+                            _job_mode(features),
                         )
                         if rank is not None and _deployment_shape_key(rank) not in generated_seen:
                             rank["proposal_source"] = "generated"
@@ -5877,7 +5887,7 @@ def build_scored_candidates(
                 continue
             ladder = list(job.get("current_ladder") or job.get("active_chains") or [])
             current = _reclaim_current_rank(ladder)
-            if current is None or int(current.get("n_replicas") or 1) < 2:
+            if current is None or int(current.get("max_chains") or 1) < 2:
                 continue
             # Burst gate: never shrink a live replica of a bursty online job -
             # its extra replica is deliberate peak headroom, not waste.
@@ -5933,7 +5943,9 @@ def build_scored_candidates(
         for _subject_priority, job, current in reclaim_subjects[:3]:
             subject_id = str(job.get("job_id", job.get("id")))
             shrunk = copy.deepcopy(current)
-            shrunk["n_replicas"] = int(current.get("n_replicas") or 2) - 1
+            shrunk["max_chains"] = int(current.get("max_chains") or 2) - 1
+            if shrunk.get("min_chains") is not None:
+                shrunk["min_chains"] = min(shrunk["min_chains"], shrunk["max_chains"])
             shrunk["proposal_source"] = "capacity_reclaim"
             features = _job_features_for(snapshot, subject_id) or dict(
                 job.get("job_features") or {}
@@ -5946,7 +5958,7 @@ def build_scored_candidates(
             current_cfg = current.get("config") or {}
             reclaim_credit = {
                 (_env_key(current.get("env")), current_cfg.get("instance_type")): (
-                    int(current.get("n_replicas") or 1) * int(current_cfg.get("gpu_count") or 1)
+                    int(current.get("max_chains") or 1) * int(current_cfg.get("gpu_count") or 1)
                 )
             }
             try:
@@ -6008,7 +6020,7 @@ def _ladder_stranded_gpus(ladder: list[dict[str, Any]] | None, specs: dict[str, 
         try:
             gpi = int(spec.get("gpus_per_instance") or 0)
             gpus = int(config.get("gpu_count") or 0)
-            replicas = int(rank.get("n_replicas") or 1)
+            replicas = int(rank.get("max_chains") or 1)
         except (TypeError, ValueError):
             continue
         if gpi <= 0 or gpus <= 0 or gpus > gpi:
@@ -6050,7 +6062,7 @@ def jointly_select_placements(
                                       # compute_sigma(one_job_plan)["per_job"][job_id]["sigma"]
                                       # (NOT aggregate_sigma - the serve penalty is applied here),
                "served_fraction": float, # 0..1 target throughput covered
-                "ladder": [rank, ...] # each rank carries env + config.gpu_count + n_replicas,
+                "ladder": [rank, ...] # each rank carries env + config.gpu_count + max_chains,
                ...}                  # any other keys (type, target_tps, mechanism_id,
                                      # rationale, ...) pass through on the winner, so the chosen
                                      # entries are ready to drop into plan["actions"].
@@ -6671,7 +6683,7 @@ def jointly_select_placements(
                                         "instance_type"
                                     ),
                                     "tp": (rank.get("config") or {}).get("tp"),
-                                    "n_replicas": rank.get("n_replicas"),
+                                    "max_chains": rank.get("max_chains"),
                                 }
                                 for rank in candidate.get("ladder") or []
                             ],
@@ -6894,7 +6906,7 @@ def check_canary_sanity(plan) -> dict[str, Any]:
     for action in typed.actions:
         if action.type not in LADDER_ACTIONS or not action.ladder:
             continue
-        total = sum(rank.n_replicas for rank in action.ladder)
+        total = sum(rank.max_chains for rank in action.ladder)
         if total > 10:
             warnings.append(
                 f"job {action.job_id}: ladder launches {total} chains (> 10 canary heuristic)"
@@ -6962,7 +6974,7 @@ def simulate_outcome_trajectory(plan) -> dict[str, Any]:
         plan: A typed Plan or any raw form Plan.from_raw accepts.
 
     Returns:
-        Dict job_id -> {"per_rank": [{"env", "n_replicas", "mechanism_id",
+        Dict job_id -> {"per_rank": [{"env", "max_chains", "mechanism_id",
         "y_hat", "v_hat", "dro_band"}, ...], "job_y_hat": composed y_hat}.
     """
     typed = _as_plan(plan)
@@ -6979,7 +6991,7 @@ def simulate_outcome_trajectory(plan) -> dict[str, Any]:
             per_rank.append(
                 {
                     "env": list(rank.env) if rank.env else None,
-                    "n_replicas": rank.n_replicas,
+                    "max_chains": rank.max_chains,
                     "mechanism_id": rank.mechanism_id or action.mechanism_id,
                     "y_hat": pred.get("y_hat", {}),
                     "v_hat": pred.get("v_hat", {}),
@@ -7025,7 +7037,7 @@ def _materialize_ladder(ladder_ranks):
         if rank.mechanism_id is None:
             raise ValueError("ladder rank requires mechanism_id")
         rank.config = _sanitize_agent_config(r.get("config", {}))
-        rank.n_replicas = int(r.get("n_replicas", 1))
+        rank.n_replicas = int(r.get("max_chains", 1))
         rank.is_canary = bool(r.get("is_canary", False))
         env = r.get("env")
         # env arrives as a list from RankSpec.to_dict; envs() puts these in
@@ -7058,12 +7070,15 @@ def _materialize_chain_list(chain_list):
     """
     if not chain_list:
         return []
-    if hasattr(chain_list[0], "chain_id"):
-        return list(chain_list)
     from src.cost.switch_cost import ChainEntry
 
     out = []
     for c in chain_list:
+        if isinstance(c, RankSpec):
+            c = c.to_dict()
+        elif hasattr(c, "chain_id"):
+            out.append(c)
+            continue
         shape = c.get("shape_json") or {}
         config = c.get("config") or shape
         env = c.get("env") or c.get("target_node") or shape.get("env") or shape.get("target_node")
@@ -7083,7 +7098,7 @@ def _materialize_chain_list(chain_list):
                 chain_id=chain_id,
                 config=config,
                 env=env,
-                n_replicas=int(c.get("n_replicas") or c.get("chains") or 1),
+                n_replicas=int(c.get("max_chains") or 1),
             )
         )
     return out

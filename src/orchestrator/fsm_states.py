@@ -1068,7 +1068,8 @@ class TickRunner:
                     "cp": rank.config.get("cp"),
                     "num_nodes_per_chain": rank.config.get("num_nodes_per_chain"),
                     "interconnect_type": rank.config.get("interconnect_type"),
-                    "n_replicas": rank.n_replicas,
+                    "max_chains": rank.max_chains,
+                    "min_chains": rank.min_chains,
                 }
                 for rank in action.ladder
             ]

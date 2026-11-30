@@ -94,7 +94,7 @@ def test_deployment_reconciliation_requires_requested_shape_for_reused_rank_id()
         "sp": 1,
         "ep": 1,
         "cp": 1,
-        "n_replicas": 1,
+        "max_chains": 1,
     }
     runner._deployment_ledger["job-1"] = {
         "request_tick": 1,
@@ -143,7 +143,7 @@ def test_deployment_reconciliation_ignores_store_enriched_runtime_fields():
             "tp": 8,
             "pp": 1,
         },
-        "n_replicas": 1,
+        "max_chains": 1,
     }
     signature = runner._deployment_shape_signature(requested_shape)
     runner._deployment_ledger["job-1"] = {
@@ -239,7 +239,7 @@ def test_created_ack_is_recorded_without_claiming_materialization():
                     "role": "aggregate",
                     "env": ["reserved", "aws", "r1", "z1", "H100"],
                     "config": {"instance_type": "p5", "gpu_count": 8, "tp": 8, "pp": 1},
-                    "n_replicas": 1,
+                    "max_chains": 1,
                 }
             ],
         }
@@ -270,7 +270,7 @@ def test_swap_cooldown_starts_when_swap_materializes():
                     "role": "aggregate",
                     "env": ["reserved", "aws", "r1", "z1", "H100"],
                     "config": {"instance_type": "p5", "gpu_count": 2, "tp": 2, "pp": 1},
-                    "n_replicas": 1,
+                    "max_chains": 1,
                 }
             ],
         }
@@ -314,7 +314,7 @@ def test_prediction_identity_retains_runtime_configuration():
             "kv_cache_dtype": "auto",
             "chunked_prefill_enabled": True,
         },
-        "n_replicas": 1,
+        "max_chains": 1,
     }
 
     assert runner._deployment_shape_signature(base) == runner._deployment_shape_signature(
