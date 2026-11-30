@@ -206,6 +206,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         }
         response = (
             "```repl\n"
+            "assert 'resource_map' not in globals()\n"
             "joint = jointly_select_placements([])\n"
             f"plan = {explicit!r}\n"
             "FINAL_VAR(plan)\n"

@@ -13,6 +13,7 @@ from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node, Placement
 from src.exploration.eig import aggregate_cluster_eig, compute_eig
 from src.infra.resource_map import (
+    ClusterResourceSnapshot,
     ResourceMapManager,
     _run_smoke,
     _run_used_capacity_check,
@@ -647,7 +648,8 @@ class EigResourceSmokeTests(unittest.TestCase):
                 }
             ]
         }
-        ok, violations = manager.check_resource_feasibility(plan)
+        snapshot = ClusterResourceSnapshot(42, resources, [], [])
+        ok, violations = manager.check_resource_feasibility(plan, snapshot)
         self.assertFalse(ok)
         self.assertEqual(
             violations,
@@ -884,11 +886,12 @@ class EigResourceSmokeTests(unittest.TestCase):
                 }
             ]
         }
-        future = manager.simulate_future_resources(plan)[env]
+        snapshot = ClusterResourceSnapshot(42, {env: resources}, [], [])
+        future = manager.simulate_future_resources(plan, snapshot)[env]
         large_pool = next(
             pool for pool in future["pools"] if pool["instance_type"] == "g6e.12xlarge"
         )
-        ok, violations = manager.check_resource_feasibility(plan)
+        ok, violations = manager.check_resource_feasibility(plan, snapshot)
 
         self.assertEqual(future["free_after"], 0)
         self.assertEqual(large_pool["free_units_after"], -1)

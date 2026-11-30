@@ -5,6 +5,7 @@ from typing import ClassVar
 from unittest.mock import patch
 
 from src.agent.tools import agent_tools
+from src.infra.resource_map import ClusterResourceSnapshot
 
 
 class _DRO:
@@ -135,6 +136,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         agent_tools.configure_surrogate_call_budget(100)
         agent_tools.configure_partial_online_admission("off")
         agent_tools.reset_tick_caches()
+        agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
+            tick=1, resources={}, active_jobs=[], pending_jobs=[]
+        )
 
     def tearDown(self):
         agent_tools.reset_tick_caches()
@@ -202,6 +206,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         if include_tpot_target:
             features["target_p99_tpot_ms"] = 10.0
         agent_tools._CTX.resource_map = ResourceMap()
+        agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
+            tick=1, resources=ResourceMap.resources_summary(), active_jobs=[], pending_jobs=[]
+        )
         agent_tools._CTX.surrogate = object()
         agent_tools._CTX.candidate_graph = object()
         agent_tools._CTX.dro = _DRO()
@@ -2764,6 +2771,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             }
 
         agent_tools._CTX.resource_map = ResourceMap()
+        agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
+            tick=1, resources=ResourceMap.resources_summary(), active_jobs=[], pending_jobs=[]
+        )
         agent_tools._CTX.surrogate = object()
         agent_tools._CTX.candidate_graph = object()
         agent_tools._CTX.dro = _DRO()
@@ -2833,6 +2843,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             }
 
         agent_tools._CTX.resource_map = ResourceMap()
+        agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
+            tick=1, resources=ResourceMap.resources_summary(), active_jobs=[], pending_jobs=[]
+        )
         agent_tools._CTX.surrogate = object()
         agent_tools._CTX.candidate_graph = object()
         agent_tools._CTX.dro = _DRO()

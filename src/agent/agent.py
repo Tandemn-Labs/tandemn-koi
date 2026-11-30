@@ -891,7 +891,6 @@ class KoiAgentHarness:
             slow_state=slow_state,
             evidence_store=evidence_store,
             mechanism_registry=mechanism_registry,
-            resource_map=self.resource_map,
             plan=None,
             tick=tick,
             **callables,
@@ -1364,7 +1363,9 @@ class KoiAgentHarness:
             )
             if not runnable:
                 raise PlanMaterializationError(f"job {jid} rank {i}: {policy_reason}")
-            context = agent_tools._rank_mechanism_context(rank, job_features)
+            context = agent_tools._rank_mechanism_context(
+                rank, job_features, snapshot=cluster_snapshot
+            )
             match = registry.match_scope(mechanism, context)
             if match["quality"] == "reject":
                 raise PlanMaterializationError(
@@ -1631,7 +1632,7 @@ class KoiAgentHarness:
             "Full cluster state is loaded in the REPL - do NOT ask for it in "
             "the prompt; inspect it with code and print summaries only. REPL "
             "variables: cluster_snapshot, slow_state, evidence_store, "
-            "mechanism_registry, resource_map, plan, tick. "
+            "mechanism_registry, plan, tick. "
             "These are live OBJECTS, not dicts: do NOT subscript them "
             "(cluster_snapshot['resources'] raises) and do NOT print them raw "
             "(you get a useless '<...object at 0x...>' repr, not the contents). "
