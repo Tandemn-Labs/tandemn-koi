@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from src.core.models import LADDER_ACTIONS, Plan, env_gpu_type
+from src.core.models import LADDER_ACTIONS, Placement, Plan, env_gpu_type
 from tandemn_system_data.clients import (  # type: ignore[import-untyped]
     JobStore,
     PostgresClient,
@@ -633,6 +633,28 @@ class ResourceMapManager:
             _, node_index = min(fitting_nodes)
             free_capacity[node_index] -= accelerator_count
         return free_capacity
+
+    def rank_resource_requirements(
+        self, placement: Placement
+    ) -> list[resource_map_pb2.PodRequirement]:
+        """Return the maximum commitment in chain/pod order; each pod fits one node."""
+        node_type = self.get_node_type(
+            placement.cluster_id, placement.pool_id, placement.node_type_id
+        )
+        if placement.tensor_parallelism > node_type.accelerators_per_node:
+            raise ValueError(
+                f"target {(placement.cluster_id, placement.pool_id, placement.node_type_id)}: "
+                f"TP={placement.tensor_parallelism} exceeds "
+                f"{node_type.accelerators_per_node} accelerators per node"
+            )
+        return [
+            resource_map_pb2.PodRequirement(
+                pool_id=placement.pool_id,
+                node_type_id=placement.node_type_id,
+                accelerator_count=placement.tensor_parallelism,
+            )
+            for _ in range(placement.max_chains * placement.pipeline_parallelism)
+        ]
 
     def snapshot(self) -> ClusterResourceSnapshot:
         return self.snapshot_cluster_state(tick=None)
