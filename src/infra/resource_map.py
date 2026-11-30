@@ -61,6 +61,29 @@ def merge_hardware_catalogs(catalogs: Sequence[object]) -> dict[str, Any]:
 
 
 @dataclass
+class RankPlanningView:
+    placement: Placement
+    resource_state: resource_map_pb2.RankState | None
+
+
+@dataclass
+class JobPlanningView:
+    job: dict[str, Any]
+    ranks: dict[str, RankPlanningView]
+
+
+@dataclass
+class GlobalPlanningSnapshot:
+    tick: int
+    captured_at: datetime
+    resource_map: global_resource_map_pb2.GlobalResourceMap
+    job_intents: dict[str, JobPlanningView]
+    model_catalogs: dict[str, dict[str, Any]]
+    hardware_catalog: dict[str, Any]
+    recent_rank_failures: list[dict[str, Any]]
+
+
+@dataclass
 class ClusterResourceSnapshot:
     tick: int | None
     resources: dict[str, Any]
@@ -108,13 +131,16 @@ class ResourceMapManager:
         * DEFAULT_TICK_INTERVAL_SECONDS,
         *,
         resource_map_stub=None,  # shortcut: make required when startup wiring is migrated.
+        pool=None,
     ):
         self.user_id = user_id
         self._postgres_client = postgres_client
         self._rank_failure_history_seconds = int(rank_failure_history_seconds)
         self._resource_map_stub = resource_map_stub
+        self._pool = pool
         self._resource_map_tick: int | None = None
         self._frozen_resource_map: global_resource_map_pb2.GlobalResourceMap | None = None
+        self._frozen_planning_snapshot: GlobalPlanningSnapshot | None = None
 
     # ------------------------------------------------------------------
     # Tandemn Store access
@@ -441,6 +467,136 @@ class ResourceMapManager:
         if self._frozen_resource_map is None:
             raise RuntimeError("resource map has not been acquired for this tick")
         return deepcopy(self._frozen_resource_map)
+
+    def snapshot_resource_state(self, tick: int) -> GlobalPlanningSnapshot:
+        """Join the acquired RM with one read-only snapshot of Koi's database."""
+        if self._resource_map_tick != tick:
+            raise RuntimeError(f"resource map has not been acquired for tick {tick}")
+        snapshot = self._frozen_planning_snapshot
+        if snapshot is not None and snapshot.tick == tick:
+            return deepcopy(snapshot)
+        if self._pool is None:
+            raise RuntimeError("PostgreSQL pool is required to capture planning inputs")
+        resource_map = self.get_frozen_resource_map()
+        captured_at = datetime.now(UTC)
+        observed_job_ids = {
+            job.job_id for cluster in resource_map.cluster_resource_maps for job in cluster.jobs
+        }
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            jobs = {
+                row["job_id"]: JobPlanningView(job=row, ranks={})
+                for row in conn.execute(
+                    "SELECT * FROM jobs WHERE status IN ('queued', 'pending', 'running') "
+                    "OR job_id = ANY(%s) ORDER BY job_id",
+                    (sorted(observed_job_ids),),
+                )
+            }
+            job_ids = list(jobs)
+            for row in conn.execute(
+                "SELECT job_id, rank_id, cluster_id, pool_id, node_type_id, "
+                "tensor_parallelism, pipeline_parallelism, "
+                "min_replicas AS min_chains, max_replicas AS max_chains "
+                "FROM placement WHERE job_id = ANY(%s) ORDER BY job_id, rank_id",
+                (job_ids,),
+            ):
+                job_id, rank_id = row.pop("job_id"), row.pop("rank_id")
+                jobs[job_id].ranks[rank_id] = RankPlanningView(
+                    placement=Placement.from_dict(row, job_kind=jobs[job_id].job["kind"]),
+                    resource_state=None,
+                )
+            model_ids = sorted({view.job["model_id"] for view in jobs.values()})
+            model_catalogs = {
+                row["model_id"]: {**row, "engine_defaults": {}}
+                for row in conn.execute(
+                    "SELECT * FROM model_architecture WHERE model_id = ANY(%s) ORDER BY model_id",
+                    (model_ids,),
+                )
+            }
+            for row in conn.execute(
+                "SELECT * FROM job_engine_defaults WHERE model_id = ANY(%s) "
+                "ORDER BY model_id, engine_name",
+                (model_ids,),
+            ):
+                model_catalogs[row["model_id"]]["engine_defaults"][row["engine_name"]] = row
+            hardware_catalog = {
+                row["cloud_name"]: row["catalog"]
+                for row in conn.execute(
+                    "SELECT cloud_name, catalog FROM hardware_catalog ORDER BY cloud_name"
+                )
+            }
+            recent_rank_failures = conn.execute(
+                "SELECT tick, job_id, rank_id, rank_status FROM master_table "
+                "WHERE tick >= %s AND tick < %s AND rank_status = 'failed' "
+                "AND job_id = ANY(%s) ORDER BY tick, job_id, rank_id",
+                (max(0, tick - RANK_FAILURE_HISTORY_TICKS), tick, job_ids),
+            ).fetchall()
+
+        phases_by_job: dict[str, set[int]] = {}
+        for cluster in resource_map.cluster_resource_maps:
+            for observed_job in cluster.jobs:
+                view = jobs[observed_job.job_id]
+                phases = phases_by_job.setdefault(observed_job.job_id, set())
+                phases.add(observed_job.status.phase)
+                for rank in observed_job.ranks:
+                    view.ranks[rank.rank_id].resource_state = rank
+                    phases.add(rank.status.phase)
+        # TODO: define partial cluster-loss behavior in the follow-up PR.
+        for job_id, phases in phases_by_job.items():
+            view = jobs[job_id]
+            if phases & {
+                resource_map_pb2.WORKLOAD_PHASE_RUNNING,
+                resource_map_pb2.WORKLOAD_PHASE_DEGRADED,
+                resource_map_pb2.WORKLOAD_PHASE_DRAINING,
+            }:
+                view.job["status"] = "running"
+            elif phases & {
+                resource_map_pb2.WORKLOAD_PHASE_PENDING,
+                resource_map_pb2.WORKLOAD_PHASE_STARTING,
+            }:
+                view.job["status"] = "pending"
+            elif resource_map_pb2.WORKLOAD_PHASE_FAILED in phases:
+                view.job["status"] = "failed"
+            elif (
+                phases == {resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED}
+                and view.ranks
+                and all(rank.resource_state is not None for rank in view.ranks.values())
+            ):
+                view.job["status"] = "finished"
+
+        snapshot = GlobalPlanningSnapshot(
+            tick=tick,
+            captured_at=captured_at,
+            resource_map=resource_map,
+            job_intents=jobs,
+            model_catalogs=model_catalogs,
+            hardware_catalog=hardware_catalog,
+            recent_rank_failures=recent_rank_failures,
+        )
+        self._frozen_planning_snapshot = snapshot
+        return deepcopy(snapshot)
+
+    def _planning_snapshot(self) -> GlobalPlanningSnapshot:
+        snapshot = self._frozen_planning_snapshot
+        if snapshot is None or snapshot.tick != self._resource_map_tick:
+            raise RuntimeError("planning inputs have not been captured for this tick")
+        return snapshot
+
+    def get_waiting_job_ids(self) -> list[str]:
+        """Return stored queued jobs that have not become active in the frozen RM."""
+        return [
+            job_id
+            for job_id, view in self._planning_snapshot().job_intents.items()
+            if view.job["status"] == "queued"
+        ]
+
+    def get_job_detail(self, job_id: str) -> JobPlanningView:
+        """Return this tick's job record with stored placements and reported rank states."""
+        return deepcopy(self._planning_snapshot().job_intents[job_id])
+
+    def get_placement(self, job_id: str, rank_id: str) -> Placement:
+        """Return the database placement captured for this rank, without a new read."""
+        return self._planning_snapshot().job_intents[job_id].ranks[rank_id].placement
 
     def get_all_cluster_ids(self) -> list[str]:
         """Return visible cluster IDs in snapshot order."""
