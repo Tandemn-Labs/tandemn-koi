@@ -10,7 +10,7 @@ from src.agent.tools import agent_tools
 from src.core.candidate_graph import CandidateGraph
 from src.core.confidence_service import ConfidenceService
 from src.core.mechanism_registry import MechanismRegistry
-from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node
+from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node, Placement
 from src.exploration.eig import aggregate_cluster_eig, compute_eig
 from src.infra.resource_map import (
     ResourceMapManager,
@@ -226,7 +226,85 @@ class EigResourceSmokeTests(unittest.TestCase):
         manager = ResourceMapManager(resource_map_stub=stub)
         with self.assertRaisesRegex(RuntimeError, "has not been acquired"):
             manager.get_frozen_resource_map()
+        with self.assertRaisesRegex(RuntimeError, "has not been acquired"):
+            manager.rank_resource_requirements(
+                Placement(
+                    "aws",
+                    "default",
+                    "gpu",
+                    tensor_parallelism=2,
+                    pipeline_parallelism=1,
+                    max_chains=3,
+                )
+            )
         stub.GetCurrGlobalRM.assert_not_called()
+
+    def test_rank_resource_requirements_preserve_pod_shape_and_maximum(self):
+        response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+        for cluster_id, accelerators in (("aws", 8), ("gcp", 1)):
+            cluster = response.global_resource_map.cluster_resource_maps.add()
+            cluster.cluster.cluster_id = cluster_id
+            cluster.capacity_pools.add(id="default").node_types.add(
+                id="gpu", accelerators_per_node=accelerators, total_count=2
+            )
+        stub = Mock()
+        stub.GetCurrGlobalRM.return_value = response
+        manager = ResourceMapManager(resource_map_stub=stub)
+        frozen = manager.snapshot_resource_map(tick=42)
+        response.global_resource_map.Clear()
+
+        target = ("aws", "default", "gpu")
+        cases = [
+            (2, 1, 3, [2, 2, 2], [2, 8]),
+            (2, 2, 3, [2, 2, 2, 2, 2, 2], [0, 4]),
+            (4, 2, 1, [4, 4], [0, 8]),
+            (8, 2, 1, [8, 8], [0, 0]),
+        ]
+        for tp, pp, maximum, expected, remaining in cases:
+            with self.subTest(tp=tp, pp=pp, maximum=maximum):
+                placement = Placement(
+                    *target, tensor_parallelism=tp, pipeline_parallelism=pp, max_chains=maximum
+                )
+                pods = manager.rank_resource_requirements(placement)
+                demands = [pod.accelerator_count for pod in pods]
+                self.assertEqual(demands, expected)
+                self.assertTrue(all((pod.pool_id, pod.node_type_id) == target[1:] for pod in pods))
+                self.assertEqual(
+                    manager._pack_pod_demands(
+                        manager.schedulable_capacity_per_node(*target), demands, target
+                    ),
+                    remaining,
+                )
+        for cluster_id, tp in (("aws", 16), ("gcp", 2)):
+            with (
+                self.subTest(cluster_id=cluster_id, tp=tp),
+                self.assertRaisesRegex(ValueError, "accelerators per node"),
+            ):
+                manager.rank_resource_requirements(
+                    Placement(
+                        cluster_id,
+                        "default",
+                        "gpu",
+                        tensor_parallelism=tp,
+                        pipeline_parallelism=1,
+                        max_chains=1,
+                    )
+                )
+        with self.assertRaises(KeyError):
+            manager.rank_resource_requirements(
+                Placement(
+                    "aws",
+                    "missing",
+                    "gpu",
+                    tensor_parallelism=1,
+                    pipeline_parallelism=1,
+                    max_chains=1,
+                )
+            )
+        self.assertEqual(manager.get_frozen_resource_map(), frozen)
+        stub.GetCurrGlobalRM.assert_called_once_with(
+            resource_map_service_pb2.GetCurrGlobalRMRequest()
+        )
 
     def test_schedulable_capacity_protects_maximum_across_scale_up(self):
         cases = [

@@ -16,6 +16,7 @@ from src.core.models import (
     Mechanism,
     MechanismMetadata,
     Node,
+    Placement,
     Plan,
     RankSpec,
     deployment_ladder_identity,
@@ -287,6 +288,59 @@ class CoreSmokeTests(unittest.TestCase):
                 self.assertEqual(RankSpec.from_dict(rank.to_dict()), rank)
         with self.assertRaisesRegex(ValueError, "batch ranks require"):
             RankSpec.from_dict({**raw, "min_chains": 1}).validate_chain_bounds("batch")
+
+    def test_placement_validates_resource_fields_and_job_kind(self):
+        raw = {
+            "cluster_id": "aws",
+            "pool_id": "default",
+            "node_type_id": "h100-8",
+            "tensor_parallelism": 2,
+            "pipeline_parallelism": 3,
+            "max_chains": 5,
+        }
+        for kind, minimum in (("online", 1), ("batch", 5)):
+            with self.subTest(kind=kind):
+                placement = Placement.from_dict(raw, job_kind=kind)
+                self.assertEqual((placement.min_chains, placement.max_chains), (minimum, 5))
+                self.assertEqual(Placement.from_dict(placement.to_dict(), job_kind=kind), placement)
+                self.assertNotIn("min_chains", raw)
+                self.assertEqual(
+                    Placement.from_dict({**raw, "min_chains": None}, job_kind=kind), placement
+                )
+        self.assertEqual(
+            Placement.from_dict({**raw, "min_chains": 2}, job_kind="online").min_chains, 2
+        )
+        with self.assertRaisesRegex(ValueError, "batch placements require"):
+            Placement.from_dict({**raw, "min_chains": 2}, job_kind="batch")
+        with self.assertRaisesRegex(ValueError, "must not exceed"):
+            Placement.from_dict({**raw, "min_chains": 6}, job_kind="online")
+        for kind in (None, "", "unknown"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "job kind"):
+                Placement.from_dict(raw, job_kind=kind)
+        with self.assertRaises(TypeError):
+            Placement.from_dict(raw)
+        for name in ("cluster_id", "pool_id", "node_type_id"):
+            for value in (None, "", " ", ["aws"], 1):
+                with (
+                    self.subTest(field=name, value=value),
+                    self.assertRaisesRegex(ValueError, name),
+                ):
+                    Placement.from_dict({**raw, name: value}, job_kind="online")
+        for name in ("tensor_parallelism", "pipeline_parallelism", "max_chains", "min_chains"):
+            for value in (False, 0, -1, 1.5, "2"):
+                with (
+                    self.subTest(field=name, value=value),
+                    self.assertRaisesRegex(ValueError, name),
+                ):
+                    Placement.from_dict({**raw, name: value}, job_kind="online")
+        for name in raw:
+            with self.subTest(missing=name), self.assertRaises(TypeError):
+                Placement.from_dict(
+                    {key: value for key, value in raw.items() if key != name}, job_kind="online"
+                )
+        for name in ("env", "n_replicas", "gpu_count", "ep", "cp", "sp", "dp"):
+            with self.subTest(unsupported=name), self.assertRaises(TypeError):
+                Placement.from_dict({**raw, name: 2}, job_kind="online")
 
     def test_plan_action_autofills_and_preserves_rank_ids(self):
         plan = Plan.from_raw(

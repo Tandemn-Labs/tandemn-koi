@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 
 import numpy as np
@@ -275,6 +275,49 @@ def _positive_chain_count(value, name: str = "max_chains") -> int:
     if parsed < 1 or not exact:
         raise ValueError(f"rank {name} must be a positive integer")
     return parsed
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Resource target and homogeneous chain geometry for one rank."""
+
+    cluster_id: str
+    pool_id: str
+    node_type_id: str
+    tensor_parallelism: int
+    pipeline_parallelism: int
+    max_chains: int
+    min_chains: int = 1
+
+    def __post_init__(self) -> None:
+        for name in ("cluster_id", "pool_id", "node_type_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"placement {name} must be a non-empty string")
+        for name in ("tensor_parallelism", "pipeline_parallelism", "min_chains", "max_chains"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"placement {name} must be a positive integer")
+        if self.min_chains > self.max_chains:
+            raise ValueError("placement min_chains must not exceed max_chains")
+
+    @classmethod
+    def from_dict(cls, raw: dict, *, job_kind: str) -> "Placement":
+        """Resolve chain bounds using the authoritative job kind."""
+        if job_kind not in ("online", "batch"):
+            raise ValueError("job kind must be 'online' or 'batch'")
+        if not isinstance(raw, dict):
+            raise ValueError("placement must be a dict")
+        values = dict(raw)
+        if values.get("min_chains") is None:
+            values["min_chains"] = values.get("max_chains") if job_kind == "batch" else 1
+        placement = cls(**values)
+        if job_kind == "batch" and placement.min_chains != placement.max_chains:
+            raise ValueError("batch placements require min_chains = max_chains")
+        return placement
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @dataclass
