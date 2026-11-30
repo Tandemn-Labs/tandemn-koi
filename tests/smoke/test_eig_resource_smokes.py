@@ -3,7 +3,7 @@ import io
 import unittest
 from dataclasses import dataclass
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from grpc import RpcError
 from src.agent.tools import agent_tools
@@ -197,6 +197,46 @@ class EigResourceSmokeTests(unittest.TestCase):
         self.assertEqual(manager.get_frozen_resource_map(), empty)
         self.assertEqual(manager.get_all_cluster_ids(), [])
         self.assertEqual(stub.GetCurrGlobalRM.call_count, 2)
+
+    def test_s0_captures_catalogs_for_active_and_waiting_jobs(self):
+        manager = ResourceMapManager()
+        active = [
+            {
+                "job_id": "active",
+                "job_features": {"model_id": "shared"},
+                "active_chains": [{"shape_json": {"model_id": "deployed"}}],
+            }
+        ]
+        waiting = [
+            {"job_id": "waiting-1", "job_features": {"model_id": "shared"}},
+            {"job_id": "waiting-2", "spec_json": {"model_id": "waiting-only"}},
+        ]
+        models = {
+            "deployed": {"num_attn_heads": 64},
+            "shared": {"max_num_seq": [{"gpu_type": "H100", "value": 128}]},
+            "waiting-only": {"num_attn_heads": 32},
+        }
+        hardware = {"regions": [{"region": "us-east-1"}]}
+        with (
+            patch.object(manager, "resources_summary", return_value={}),
+            patch.object(manager, "get_running_jobs", return_value=active),
+            patch.object(manager, "get_waiting_jobs", return_value=waiting),
+            patch.object(manager, "model_catalog", side_effect=models.__getitem__) as model_read,
+            patch.object(manager, "hardware_catalog", return_value=hardware) as hardware_read,
+        ):
+            first = manager.snapshot_cluster_state(tick=42)
+            self.assertEqual(
+                model_read.call_args_list, [call("deployed"), call("shared"), call("waiting-only")]
+            )
+            hardware_read.assert_called_once_with()
+            self.assertEqual(first.model_catalogs, models)
+            models["shared"]["max_num_seq"][0]["value"] = 256
+            hardware["regions"][0]["region"] = "changed"
+            self.assertEqual(first.model_catalogs["shared"]["max_num_seq"][0]["value"], 128)
+            self.assertEqual(first.hardware_catalog["regions"][0]["region"], "us-east-1")
+            second = manager.snapshot_cluster_state(tick=43)
+            self.assertEqual(second.model_catalogs["shared"]["max_num_seq"][0]["value"], 256)
+            self.assertEqual(second.hardware_catalog["regions"][0]["region"], "changed")
 
     def test_physical_free_capacity_preserves_shared_node_occupancy(self):
         cases = [
@@ -648,7 +688,9 @@ class EigResourceSmokeTests(unittest.TestCase):
                 }
             ]
         }
-        snapshot = ClusterResourceSnapshot(42, resources, [], [])
+        snapshot = ClusterResourceSnapshot(
+            42, resources, [], [], model_catalogs={}, hardware_catalog={}
+        )
         ok, violations = manager.check_resource_feasibility(plan, snapshot)
         self.assertFalse(ok)
         self.assertEqual(
@@ -886,7 +928,9 @@ class EigResourceSmokeTests(unittest.TestCase):
                 }
             ]
         }
-        snapshot = ClusterResourceSnapshot(42, {env: resources}, [], [])
+        snapshot = ClusterResourceSnapshot(
+            42, {env: resources}, [], [], model_catalogs={}, hardware_catalog={}
+        )
         future = manager.simulate_future_resources(plan, snapshot)[env]
         large_pool = next(
             pool for pool in future["pools"] if pool["instance_type"] == "g6e.12xlarge"

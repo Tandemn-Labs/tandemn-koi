@@ -196,8 +196,12 @@ class AgentToolsSmokeTests(unittest.TestCase):
             patch.object(
                 manager, "snapshot", side_effect=AssertionError("snapshot refresh")
             ) as refresh,
-            patch.object(manager, "model_catalog", side_effect=catalogs.model_catalog),
-            patch.object(manager, "hardware_catalog", side_effect=catalogs.hardware_catalog),
+            patch.object(
+                manager, "model_catalog", side_effect=AssertionError("fresh model read")
+            ) as model_read,
+            patch.object(
+                manager, "hardware_catalog", side_effect=AssertionError("fresh hardware read")
+            ) as hardware_read,
         ):
             payload = agent_tools._rank_prediction_payload(rank, features)
             sized = agent_tools.size_ladder([rank.to_dict()], features, target_tps=100)
@@ -207,7 +211,11 @@ class AgentToolsSmokeTests(unittest.TestCase):
             )
             read.assert_not_called()
             refresh.assert_not_called()
+            model_read.assert_not_called()
+            hardware_read.assert_not_called()
         self.assertEqual(payload["job_config"]["price_per_hour"], 55.04)
+        self.assertEqual(payload["job_config"]["gpu_mem_gb"], 80)
+        self.assertEqual(payload["job_config"]["model_params_b"], 70)
         self.assertEqual(len(sized["ranks"]), 1)
         self.assertEqual(pricing[env]["by_instance_type"]["p5.48xlarge"], 55.04)
         self.assertEqual(simulation[env]["free_after"], 0)
@@ -1182,6 +1190,8 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 {"job_id": "job_1", "status": "waiting"},
                 {"job_id": "job_2", "status": "waiting"},
             ],
+            model_catalogs={},
+            hardware_catalog={},
         )
 
         class BudgetResourceMap(ResourceMapManager):
@@ -1705,6 +1715,12 @@ class AgentToolsSmokeTests(unittest.TestCase):
 class _Snapshot:
     def __init__(self, resources=None):
         self.resources = resources if resources is not None else _ResourceMap().resources_summary()
+        catalogs = _ResourceMap()
+        self.model_catalogs = {
+            model_id: catalogs.model_catalog(model_id)
+            for model_id in ("meta-llama/Llama-3.1-8B-Instruct", "Qwen/Qwen2.5-72B-Instruct")
+        }
+        self.hardware_catalog = catalogs.hardware_catalog()
 
     def resources_summary(self):
         return self.resources

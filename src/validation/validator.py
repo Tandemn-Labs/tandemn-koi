@@ -418,12 +418,10 @@ class Validator:
                     )
                 if rule is not None:
                     launch = {}
-                    if self.resource_map is not None and hasattr(
-                        self.resource_map, "model_catalog"
-                    ):
+                    if snapshot is not None:
                         try:
                             launch = materialize_launch_config(
-                                self.resource_map.model_catalog(model_id), gpu_type
+                                snapshot.model_catalogs.get(model_id, {}), gpu_type
                             )
                         except Exception:
                             launch = {}

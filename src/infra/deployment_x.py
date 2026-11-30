@@ -144,8 +144,6 @@ class DeploymentXIndex:
 def build_deployment_x_index(
     snapshot: Any,
     *,
-    hardware_catalog: dict[str, Any],
-    model_catalogs: dict[str, dict[str, Any]],
     x_fields: list[str] | tuple[str, ...],
 ) -> DeploymentXIndex:
     """Return the rank-level X index consumed by S2 evidence creation."""
@@ -155,11 +153,11 @@ def build_deployment_x_index(
     active_jobs = list(snapshot.active_jobs_summary())
     if not any(job.get("active_chains") for job in active_jobs):
         return DeploymentXIndex({})
-    if not hardware_catalog:
+    if not snapshot.hardware_catalog:
         raise ValueError("hardware catalog is required to build deployment X")
 
     resources = dict(snapshot.resources_summary())
-    catalog = _catalog_by_instance(hardware_catalog)
+    catalog = _catalog_by_instance(snapshot.hardware_catalog)
     by_rank: dict[RankKey, RankDeployment] = {}
 
     for job in active_jobs:
@@ -175,7 +173,7 @@ def build_deployment_x_index(
                 total_replicas=total_replicas,
                 resources=resources,
                 catalog=catalog,
-                model_catalogs=model_catalogs,
+                model_catalogs=snapshot.model_catalogs,
                 x_fields=x_fields,
             )
     return DeploymentXIndex(by_rank)

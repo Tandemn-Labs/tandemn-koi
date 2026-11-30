@@ -1,7 +1,25 @@
+from unittest.mock import Mock, patch
+
+import pytest
+from src.agent.tools import agent_tools
 from src.agent.tools.agent_tools import _generated_tp_options, config_runnable
 from src.config.policy import load_config_policy
 from src.infra.resource_map import ClusterResourceSnapshot
 from src.validation.validator import Validator
+
+
+@pytest.fixture(autouse=True)
+def planning_snapshot():
+    snapshot = ClusterResourceSnapshot(
+        1,
+        {},
+        [],
+        [],
+        model_catalogs={"microsoft/phi-4": {"num_attn_heads": 40}},
+        hardware_catalog={},
+    )
+    with patch.object(agent_tools._CTX, "cluster_snapshot", snapshot):
+        yield
 
 
 def test_policy_resolves_phi_rules_and_global_tp_ceiling():
@@ -130,6 +148,8 @@ def test_validator_rejects_phi_tp8_from_snapshot_model_identity():
         {},
         [],
         [{"job_id": "phi", "job_features": {"model_id": "microsoft/phi-4"}}],
+        model_catalogs={},
+        hardware_catalog={},
     )
     plan = {
         "actions": [
@@ -157,6 +177,17 @@ def test_validator_rejects_phi_tp8_from_snapshot_model_identity():
 
     assert not result.feasible
     assert any("C6 policy" in violation for violation in result.violations)
+
+    rank = plan["actions"][0]["ladder"][0]
+    rank["config"].update(tp=2, gpu_count=2)
+    snapshot.resources = {"|".join(rank["env"]): {"free": 8, "total": 8}}
+    snapshot.model_catalogs = {"microsoft/phi-4": {"weight_dtype": "bfloat16"}}
+    manager = Mock(spec=["model_catalog"])
+    manager.model_catalog.return_value = {"weight_dtype": "float16"}
+    result = Validator(resource_map=manager).val_plan(plan, snapshot)
+    assert not result.feasible
+    assert any("requires fp16" in violation for violation in result.violations)
+    manager.model_catalog.assert_not_called()
 
 
 def test_generated_phi_frames_use_policy_tp_values_on_eight_gpu_instance():

@@ -24,7 +24,9 @@ def test_deployment_reconciliation_marks_repeated_missing_action():
     pending = {"job_id": "job-1", "job_features": {}}
     ctx = TickContext(
         tick=3,
-        cluster_snapshot=ClusterResourceSnapshot(3, {}, [], [pending]),
+        cluster_snapshot=ClusterResourceSnapshot(
+            3, {}, [], [pending], model_catalogs={}, hardware_catalog={}
+        ),
     )
 
     result = runner._reconcile_deployments(ctx)
@@ -50,7 +52,9 @@ def test_deployment_reconciliation_observes_expected_rank():
     }
     ctx = TickContext(
         tick=2,
-        cluster_snapshot=ClusterResourceSnapshot(2, {}, [active], []),
+        cluster_snapshot=ClusterResourceSnapshot(
+            2, {}, [active], [], model_catalogs={}, hardware_catalog={}
+        ),
     )
 
     result = runner._reconcile_deployments(ctx)
@@ -76,7 +80,9 @@ def test_deployment_reconciliation_accepts_any_successful_retry_attempt():
     }
     ctx = TickContext(
         tick=3,
-        cluster_snapshot=ClusterResourceSnapshot(3, {}, [active], []),
+        cluster_snapshot=ClusterResourceSnapshot(
+            3, {}, [active], [], model_catalogs={}, hardware_catalog={}
+        ),
     )
 
     result = runner._reconcile_deployments(ctx)
@@ -125,7 +131,9 @@ def test_deployment_reconciliation_requires_requested_shape_for_reused_rank_id()
     }
     ctx = TickContext(
         tick=2,
-        cluster_snapshot=ClusterResourceSnapshot(2, {}, [active], []),
+        cluster_snapshot=ClusterResourceSnapshot(
+            2, {}, [active], [], model_catalogs={}, hardware_catalog={}
+        ),
     )
 
     result = runner._reconcile_deployments(ctx)
@@ -184,7 +192,12 @@ def test_deployment_reconciliation_ignores_store_enriched_runtime_fields():
     }
 
     result = runner._reconcile_deployments(
-        TickContext(tick=1, cluster_snapshot=ClusterResourceSnapshot(1, {}, [active], []))
+        TickContext(
+            tick=1,
+            cluster_snapshot=ClusterResourceSnapshot(
+                1, {}, [active], [], model_catalogs={}, hardware_catalog={}
+            ),
+        )
     )
 
     assert result[0]["status"] == "active"
@@ -215,14 +228,24 @@ def test_timed_out_deployment_becomes_retryable_after_backoff():
     pending = {"job_id": "job-1", "job_features": {}}
 
     runner._reconcile_deployments(
-        TickContext(tick=3, cluster_snapshot=ClusterResourceSnapshot(3, {}, [], [pending]))
+        TickContext(
+            tick=3,
+            cluster_snapshot=ClusterResourceSnapshot(
+                3, {}, [], [pending], model_catalogs={}, hardware_catalog={}
+            ),
+        )
     )
     assert pending["deployment_status"] == "deployment_not_materialized"
     assert pending["deployment_retry_allowed"] is False
     assert pending["deployment_retry_after_tick"] == 4
 
     runner._reconcile_deployments(
-        TickContext(tick=4, cluster_snapshot=ClusterResourceSnapshot(4, {}, [], [pending]))
+        TickContext(
+            tick=4,
+            cluster_snapshot=ClusterResourceSnapshot(
+                4, {}, [], [pending], model_catalogs={}, hardware_catalog={}
+            ),
+        )
     )
     assert pending["deployment_retry_allowed"] is True
     assert pending["attempted_deployment_identities"] == [(identity,)]
@@ -294,7 +317,12 @@ def test_swap_cooldown_starts_when_swap_materializes():
         ],
     }
     runner._reconcile_deployments(
-        TickContext(tick=2, cluster_snapshot=ClusterResourceSnapshot(2, {}, [active], []))
+        TickContext(
+            tick=2,
+            cluster_snapshot=ClusterResourceSnapshot(
+                2, {}, [active], [], model_catalogs={}, hardware_catalog={}
+            ),
+        )
     )
 
     assert runner._health_state["job-1"]["last_swap_tick"] == 2
@@ -336,7 +364,7 @@ def test_active_health_requires_repeat_or_critical_signal_for_rehabilitation():
         "job_id": "job-1",
         "job_features": {"target_p99_ttft_ms": 100.0, "target_p99_tpot_ms": 20.0},
     }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [])
+    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
     samples = {
         "job-1": [
             {
@@ -372,7 +400,7 @@ def test_sparse_telemetry_does_not_trigger_rehabilitation():
         "job_id": "job-1",
         "job_features": {"target_p99_ttft_ms": 100.0, "target_p99_tpot_ms": 20.0},
     }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [])
+    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
 
     result = runner._update_active_health(
         TickContext(tick=1, cluster_snapshot=snapshot),
@@ -404,7 +432,7 @@ def test_incomplete_telemetry_with_zero_throughput_is_critical():
             "target_p99_tpot_ms": 20.0,
         },
     }
-    snapshot = ClusterResourceSnapshot(40, {}, [job], [])
+    snapshot = ClusterResourceSnapshot(40, {}, [job], [], model_catalogs={}, hardware_catalog={})
 
     result = runner._update_active_health(
         TickContext(tick=40, cluster_snapshot=snapshot),
@@ -440,7 +468,7 @@ def test_incomplete_telemetry_with_deep_queue_is_critical():
             "target_p99_tpot_ms": 20.0,
         },
     }
-    snapshot = ClusterResourceSnapshot(5, {}, [job], [])
+    snapshot = ClusterResourceSnapshot(5, {}, [job], [], model_catalogs={}, hardware_catalog={})
 
     result = runner._update_active_health(
         TickContext(tick=5, cluster_snapshot=snapshot),
@@ -474,7 +502,7 @@ def test_online_empty_queue_does_not_treat_low_throughput_as_capacity_failure():
             "target_p99_tpot_ms": 20.0,
         },
     }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [])
+    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
 
     result = runner._update_active_health(
         TickContext(tick=1, cluster_snapshot=snapshot),
@@ -509,7 +537,7 @@ def test_batch_health_uses_deadline_pace_and_ignores_latency_queue():
             "target_p99_tpot_ms": 1.0,
         },
     }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [])
+    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
 
     result = runner._update_active_health(
         TickContext(tick=1, cluster_snapshot=snapshot),

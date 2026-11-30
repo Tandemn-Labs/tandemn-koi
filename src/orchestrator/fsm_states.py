@@ -372,7 +372,7 @@ class TickRunner:
     def S1(self, ctx: TickContext) -> FSMState:
         """Pull telemetry and build deploy-time X for the [t-1, t] window.
 
-        Telemetry owns runtime V/Y. Store/catalog snapshots own deployment X.
+        Telemetry owns runtime V/Y. The S0 snapshot owns deployment X inputs.
         """
         ctx.telemetry = self.telemetry.collect_telemetry(
             tick_start=ctx.tick - 1,
@@ -1565,23 +1565,11 @@ class TickRunner:
     # ------------------------------------------------------------------
 
     def _build_deployment_x_index(self, ctx: TickContext):
-        """Rank-level deployment X, built from Store/catalog state once per tick."""
+        """Build rank-level deployment X from the inputs captured in S0."""
         x_fields = getattr(self.candidate_graph, "x", None)
         if not x_fields:
             raise ValueError("candidate graph X fields are required for deployment X")
-        if not self._has_active_chains(ctx):
-            return build_deployment_x_index(
-                ctx.cluster_snapshot,
-                hardware_catalog={},
-                model_catalogs={},
-                x_fields=x_fields,
-            )
-        index = build_deployment_x_index(
-            ctx.cluster_snapshot,
-            hardware_catalog=self._hardware_catalog(),
-            model_catalogs=self._model_catalogs(ctx),
-            x_fields=x_fields,
-        )
+        index = build_deployment_x_index(ctx.cluster_snapshot, x_fields=x_fields)
         observed_shapes: dict[tuple[str, str], tuple] = {}
         for job in ctx.cluster_snapshot.active_jobs_summary() or []:
             jid = str(job.get("job_id", job.get("id")))
@@ -1608,18 +1596,6 @@ class TickRunner:
                 **deployment.v_predicted,
             }
         return index
-
-    @staticmethod
-    def _has_active_chains(ctx: TickContext) -> bool:
-        snapshot = ctx.cluster_snapshot
-        if snapshot is None:
-            return False
-        jobs = (
-            snapshot.active_jobs_summary()
-            if hasattr(snapshot, "active_jobs_summary")
-            else getattr(snapshot, "active_jobs", [])
-        )
-        return any(job.get("active_chains") for job in jobs or [])
 
     def _telemetry_diagnostics(self, ctx: TickContext) -> dict[str, Any]:
         """Summarize S1 coverage without embedding raw telemetry rows."""
@@ -1656,39 +1632,6 @@ class TickRunner:
                 for (job_id, rank_id), rank in sorted(observed_by_rank.items())
             ],
         }
-
-    def _hardware_catalog(self) -> dict[str, Any]:
-        getter = getattr(self.resource_map, "hardware_catalog", None)
-        if not callable(getter):
-            raise ValueError("resource_map must expose hardware_catalog()")
-        catalog = dict(getter() or {})
-        if not catalog:
-            raise ValueError("hardware catalog is required to build deployment X")
-        return catalog
-
-    def _model_catalogs(self, ctx: TickContext) -> dict[str, Any]:
-        getter = getattr(self.resource_map, "model_catalog", None)
-        if not callable(getter):
-            raise ValueError("resource_map must expose model_catalog(model_id)")
-        snapshot = ctx.cluster_snapshot
-        if snapshot is None:
-            return {}
-        jobs = (
-            snapshot.active_jobs_summary()
-            if hasattr(snapshot, "active_jobs_summary")
-            else getattr(snapshot, "active_jobs", [])
-        )
-        model_ids: set[str] = set()
-        for job in jobs or []:
-            spec = dict(job.get("spec_json") or {})
-            features = dict(job.get("job_features") or {})
-            job_model = spec.get("model_id") or features.get("model_id")
-            for chain in job.get("active_chains") or []:
-                shape = dict(chain.get("shape_json") or {})
-                model_id = shape.get("model_id") or job_model
-                if model_id:
-                    model_ids.add(str(model_id))
-        return {model_id: dict(getter(model_id) or {}) for model_id in model_ids}
 
     @staticmethod
     def _residuals(observed: dict[str, Any], predicted: dict[str, Any]) -> dict[str, np.ndarray]:
