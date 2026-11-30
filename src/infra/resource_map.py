@@ -1068,8 +1068,8 @@ class ResourceMapManager:
                 pricing[env] = {"by_instance_type": by_instance, "default": max(prices)}
         return pricing
 
-    def check_resource_feasibility(self, plan):
-        future = self.simulate_future_resources(plan)
+    def check_resource_feasibility(self, plan, snapshot: ClusterResourceSnapshot):
+        future = self.simulate_future_resources(plan, snapshot)
         violations = []
         pool_failed_envs = set()
         for env, info in future.items():
@@ -1090,8 +1090,8 @@ class ResourceMapManager:
         )
         return len(violations) == 0, violations
 
-    def simulate_future_resources(self, plan):
-        resources = self.resources_summary()
+    def simulate_future_resources(self, plan, snapshot: ClusterResourceSnapshot):
+        resources = snapshot.resources_summary()
         requested, requested_by_pool = self.requested_capacity(plan, resources)
         pool_capacity = self.pool_capacity(resources)
         out = {}
@@ -1121,8 +1121,8 @@ class ResourceMapManager:
                 out[env] = {"free_now": 0, "free_after": -delta, "delta": -delta}
         return out
 
-    def simulate_resource_state_after(self, plan):
-        return self.simulate_future_resources(plan)
+    def simulate_resource_state_after(self, plan, snapshot: ClusterResourceSnapshot):
+        return self.simulate_future_resources(plan, snapshot)
 
     def _requested_gpus_by_env(
         self,
@@ -1278,17 +1278,17 @@ def _run_smoke(manager: ResourceMapManager, label: str) -> dict[str, Any]:
             }
         ]
     }
-    simulated = manager.simulate_future_resources(plan)
+    snapshot = manager.snapshot_cluster_state(tick=0)
+    simulated = manager.simulate_future_resources(plan, snapshot)
     footprint = manager._requested_gpus_by_env(plan, resources)[env_key]
     if simulated[env_key]["free_after"] != free - footprint:
         raise AssertionError(
             f"{label}: expected free_after={free - footprint}, got {simulated[env_key]}"
         )
-    ok, violations = manager.check_resource_feasibility(plan)
+    ok, violations = manager.check_resource_feasibility(plan, snapshot)
     if not ok:
         raise AssertionError(f"{label}: feasible smoke plan failed: {violations}")
 
-    snapshot = manager.snapshot_cluster_state(tick=0)
     dynamic = manager.dynamic_view()
     result = {
         "label": label,

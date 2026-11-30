@@ -449,6 +449,7 @@ _PLANNING_DEPENDENCIES = (
     "surrogate",
     "resource_map",
     "specialist_runner",
+    "cluster_snapshot",
 )
 
 
@@ -618,6 +619,7 @@ def reset_tick_caches() -> None:
     global _partial_online_safe_probes, _partial_online_searches
     global _partial_online_truncated_searches
     global _placement_decision_sequence
+    _CTX.cluster_snapshot = None
     _CTX.user_envelopes = None
     _CTX.validated_budget_book = None
     with _SURROGATE_EXECUTION_LOCK:
@@ -725,8 +727,8 @@ def _env_key(env) -> str:
 
 
 def _snapshot():
-    _require("resource_map")
-    return _CTX.cluster_snapshot or _CTX.resource_map.snapshot()
+    _require("cluster_snapshot")
+    return _CTX.cluster_snapshot
 
 
 def _as_plan(plan, tick: int = 0) -> Plan:
@@ -816,8 +818,10 @@ def _rank_prediction_payload(
     job_features: dict[str, Any] | None = None,
     *,
     arrival_rate_rps: float | None = None,
+    snapshot=None,
 ) -> dict:
     """Build a fixed-frame Direct payload without synthetic offered-load overrides."""
+    snapshot = snapshot if snapshot is not None else _snapshot()
     features = _sanitize_agent_features(dict(job_features or {}))
     rank.validate_chain_bounds(_job_mode(features))
     # Kept in the signature for compatibility with older callers. Direct is a point
@@ -848,7 +852,7 @@ def _rank_prediction_payload(
         try:
             count = rank.gpus_per_chain()
             shape = {**config, "env": list(env), "count": count, "gpu_count": count}
-            resources = resource_map.resources_summary()
+            resources = snapshot.resources_summary()
             model_catalog = resource_map.model_catalog(str(model_id))
             compiled_x = build_rank_x(
                 job_values=features,
@@ -872,9 +876,11 @@ def _rank_prediction_payload(
     return {"job_config": config, "job_features": features}
 
 
-def _rank_mechanism_context(rank: RankSpec, job_features: dict[str, Any]) -> dict[str, Any]:
+def _rank_mechanism_context(
+    rank: RankSpec, job_features: dict[str, Any], *, snapshot=None
+) -> dict[str, Any]:
     """Return the same enriched rank context used for prediction."""
-    payload = _rank_prediction_payload(rank, job_features)
+    payload = _rank_prediction_payload(rank, job_features, snapshot=snapshot)
     return {**payload["job_features"], **payload["job_config"], "dp": rank.max_chains}
 
 
@@ -1768,7 +1774,7 @@ def simulate_allocation(plan) -> dict[str, Any]:
         Dict env_key -> {"free_now", "free_after", "delta"}.
     """
     _require("resource_map")
-    return _CTX.resource_map.simulate_resource_state_after(_as_plan(plan))
+    return _CTX.resource_map.simulate_resource_state_after(_as_plan(plan), _snapshot())
 
 
 def simulate_resource_free(job_id: str) -> dict[str, int]:
@@ -1844,7 +1850,7 @@ def _feature_value(features: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
-def _rank_allocation_summary(rank, resources=None) -> dict[str, Any]:
+def _rank_allocation_summary(rank, resources) -> dict[str, Any]:
     resource_map = getattr(_CTX, "resource_map", None)
     if resource_map is not None and hasattr(resource_map, "rank_allocation_summary"):
         return resource_map.rank_allocation_summary(rank, resources)
@@ -2039,6 +2045,7 @@ def size_ladder(
          "marginal_value": {env_key: extra_gpus_to_meet_target}}.
     """
     _require("resource_map", "surrogate", "candidate_graph", "dro")
+    resources = get_resource_map()
     job_features = _sanitize_agent_features(dict(job_features or {}))
     regime = _job_mode(job_features)
     is_online = regime == "online"
@@ -2236,12 +2243,6 @@ def size_ladder(
     point_capacity_total = 0.0
     prediction_bases: set[str] = set()
     remaining_by_pool: dict[tuple[str, str | None], int] = {}
-    resources = (
-        _CTX.resource_map.resources_summary()
-        if hasattr(_CTX.resource_map, "resources_summary")
-        else None
-    )
-
     hard_issue: dict[str, Any] | None = None
     soft_issue: dict[str, Any] | None = None
     for raw in ranks:
@@ -2277,11 +2278,8 @@ def size_ladder(
         gpus_per_chain = rank.gpus_per_chain()
         gpu_type = env_gpu_type(rank.env)
         env_key = _env_key(rank.env)
-        if resources is not None:
-            info = resources.get(env_key)
-            env_free = int(info.get("free", 0)) if info and info.get("gpu_type") == gpu_type else 0
-        else:
-            env_free = _CTX.resource_map.get_avail_capacity(rank.env, gpu_type) if gpu_type else 0
+        info = resources.get(env_key)
+        env_free = int(info.get("free", 0)) if info and info.get("gpu_type") == gpu_type else 0
         allocation_error: str | None = None
         try:
             allocation = _rank_allocation_summary(rank, resources)
@@ -3107,7 +3105,7 @@ def stamp_plan_predictions(plan, cluster_snapshot=None):
             }
         stamped_queue_states: list[str] = []
         for rank in action.ladder:
-            payload = _rank_prediction_payload(rank, job_features)
+            payload = _rank_prediction_payload(rank, job_features, snapshot=snapshot)
             try:
                 pred = _predict_outcome_core(
                     payload["job_config"],
@@ -3442,7 +3440,7 @@ def compute_eig(candidate_ladder: dict[str, Any]) -> float:
 def _switch_pricing_map() -> dict:
     resource_map = getattr(_CTX, "resource_map", None)
     if resource_map is not None and hasattr(resource_map, "switch_pricing_map"):
-        return resource_map.switch_pricing_map()
+        return resource_map.switch_pricing_map(get_resource_map())
     return {}
 
 

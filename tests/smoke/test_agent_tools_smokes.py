@@ -1,6 +1,7 @@
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 
 from src.agent.tools import agent_tools
 from src.core.candidate_graph import CandidateGraph
@@ -154,50 +155,80 @@ class _RecordingSurrogate:
 
 
 class AgentToolsSmokeTests(unittest.TestCase):
+    def setUp(self):
+        binding = patch.object(agent_tools._CTX, "cluster_snapshot", _Snapshot())
+        binding.start()
+        self.addCleanup(binding.stop)
+
     def test_rank_prediction_payload_attaches_allocation_price(self):
-        class PricedResourceMap(_ResourceMap):
-            def resources_summary(self):
-                resources = super().resources_summary()
-                resources["reserved|aws|us-east-1|use1-az1|H100"]["pools"][0][
-                    "price_per_instance_hour"
-                ] = 55.04
-                return resources
-
-            def rank_allocation_summary(self, rank, resources=None):
-                summary = super().rank_allocation_summary(rank, resources)
-                summary["price_per_unit_hour"] = 55.04
-                return summary
-
-        saved = agent_tools._CTX.resource_map
-        try:
-            agent_tools._CTX.resource_map = PricedResourceMap()
-            rank = RankSpec.from_dict(
-                {
-                    "role": "aggregate",
-                    "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                    "config": {
-                        "instance_type": "p5.48xlarge",
-                        "gpu_count": 8,
-                        "tp": 8,
-                        "pp": 1,
-                    },
-                    "max_chains": 3,
-                }
+        manager = ResourceMapManager()
+        catalogs = _ResourceMap()
+        resources = catalogs.resources_summary()
+        env = "reserved|aws|us-east-1|use1-az1|H100"
+        resources[env]["pools"][0].update(price_per_instance_hour=55.04, free=8)
+        snapshot = _Snapshot(resources)
+        rank = RankSpec.from_dict(
+            {
+                "role": "aggregate",
+                "env": env.split("|"),
+                "config": {"instance_type": "p5.48xlarge", "gpu_count": 8, "tp": 8, "pp": 1},
+                "max_chains": 1,
+            }
+        )
+        features = {
+            "model_id": "Qwen/Qwen2.5-72B-Instruct",
+            "request_arrival_rate": 1.0,
+            "isl_token_avg": 100,
+            "osl_token_avg": 100,
+        }
+        with (
+            patch.multiple(
+                agent_tools._CTX,
+                resource_map=manager,
+                cluster_snapshot=snapshot,
+                surrogate=_RecordingSurrogate(),
+                candidate_graph=object(),
+                dro=_DRO(),
+            ),
+            patch.object(
+                manager, "resources_summary", side_effect=AssertionError("fresh resource read")
+            ) as read,
+            patch.object(
+                manager, "snapshot", side_effect=AssertionError("snapshot refresh")
+            ) as refresh,
+            patch.object(manager, "model_catalog", side_effect=catalogs.model_catalog),
+            patch.object(manager, "hardware_catalog", side_effect=catalogs.hardware_catalog),
+        ):
+            payload = agent_tools._rank_prediction_payload(rank, features)
+            sized = agent_tools.size_ladder([rank.to_dict()], features, target_tps=100)
+            pricing = agent_tools._switch_pricing_map()
+            simulation = agent_tools.simulate_allocation(
+                {"actions": [{"job_id": "job_1", "type": "place", "ladder": [rank.to_dict()]}]}
             )
-
-            payload = agent_tools._rank_prediction_payload(
-                rank,
-                {
-                    "model_id": "Qwen/Qwen2.5-72B-Instruct",
-                    "request_arrival_rate": 1.0,
-                    "isl_token_avg": 100,
-                    "osl_token_avg": 100,
-                },
-            )
-        finally:
-            agent_tools._CTX.resource_map = saved
-
+            read.assert_not_called()
+            refresh.assert_not_called()
         self.assertEqual(payload["job_config"]["price_per_hour"], 55.04)
+        self.assertEqual(len(sized["ranks"]), 1)
+        self.assertEqual(pricing[env]["by_instance_type"]["p5.48xlarge"], 55.04)
+        self.assertEqual(simulation[env]["free_after"], 0)
+        self.assertEqual(resources[env]["free"], 8)
+        self.assertEqual(resources[env]["pools"][0]["free"], 8)
+
+    def test_resource_tools_require_a_snapshot_each_tick(self):
+        manager = Mock()
+        with patch.object(agent_tools._CTX, "resource_map", manager):
+            agent_tools._CTX.cluster_snapshot = None
+            with self.assertRaisesRegex(RuntimeError, "cluster_snapshot"):
+                agent_tools.get_resource_map()
+            snapshot = _Snapshot({})
+            agent_tools.bind_tools(cluster_snapshot=snapshot)
+            self.assertIs(agent_tools._snapshot(), snapshot)
+            self.assertEqual(agent_tools.get_resource_map(), {})
+            agent_tools.reset_tick_caches()
+            with self.assertRaisesRegex(RuntimeError, "cluster_snapshot"):
+                agent_tools.get_resource_map()
+            manager.snapshot.assert_not_called()
+            manager.resources_summary.assert_not_called()
 
     def test_set_new_mechanisms_uses_canonical_validation(self):
         xv = Edge("tp->kv_cache_util", "tp", "kv_cache_util", "X", "V")
@@ -537,6 +568,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools.bind_tools(
                 resource_map=MixedResourceMap(),
+                cluster_snapshot=_Snapshot(MixedResourceMap().resources_summary()),
                 surrogate=object(),
                 candidate_graph=object(),
                 dro=_DRO(),
@@ -665,6 +697,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools.bind_tools(
                 resource_map=ResourceMap(),
+                cluster_snapshot=_Snapshot(ResourceMap().resources_summary()),
                 surrogate=FailingSurrogate(),
                 candidate_graph=object(),
                 dro=_DRO(),
@@ -872,6 +905,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools.bind_tools(
                 resource_map=EmptyResourceMap(),
+                cluster_snapshot=_Snapshot(EmptyResourceMap().resources_summary()),
                 surrogate=UnusedSurrogate(),
                 candidate_graph=object(),
                 dro=_DRO(),
@@ -1635,6 +1669,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 dro=_DRO(),
             )
             snapshot = _Snapshot()
+            agent_tools._CTX.cluster_snapshot = None
             plan = agent_tools.stamp_plan_predictions(
                 {
                     "actions": [
@@ -1668,6 +1703,12 @@ class AgentToolsSmokeTests(unittest.TestCase):
 
 
 class _Snapshot:
+    def __init__(self, resources=None):
+        self.resources = resources if resources is not None else _ResourceMap().resources_summary()
+
+    def resources_summary(self):
+        return self.resources
+
     def pending_jobs_summary(self):
         return [
             {
