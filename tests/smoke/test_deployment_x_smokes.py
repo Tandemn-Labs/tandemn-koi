@@ -131,6 +131,8 @@ def _snapshot():
             }
         ],
         pending_jobs=[],
+        model_catalogs=_model_catalogs(),
+        hardware_catalog=_hardware_catalog(),
     )
 
 
@@ -317,12 +319,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
                 "enforced": False,
             }
 
-        index = build_deployment_x_index(
-            snapshot,
-            hardware_catalog=_hardware_catalog(),
-            model_catalogs=_model_catalogs(),
-            x_fields=_x_fields(),
-        )
+        index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
         self.assertEqual(index.resolve("job_1", "rank_a").x["request_arrival_rate"], 40.0)
         self.assertEqual(index.resolve("job_1", "rank_b").x["request_arrival_rate"], 60.0)
@@ -332,12 +329,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
         for chain in snapshot.active_jobs[0]["active_chains"]:
             chain["shape_json"]["rank_traffic_share"] = 0.4
 
-        index = build_deployment_x_index(
-            snapshot,
-            hardware_catalog=_hardware_catalog(),
-            model_catalogs=_model_catalogs(),
-            x_fields=_x_fields(),
-        )
+        index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
         self.assertEqual(index.resolve("job_1", "rank_a").x["request_arrival_rate"], 40.0)
 
@@ -354,12 +346,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
             chain["shape_json"]["rank_traffic_share"] = 0.4
             chain["shape_json"]["prediction_lineage"]["partial_admission"] = evidence
 
-        index = build_deployment_x_index(
-            snapshot,
-            hardware_catalog=_hardware_catalog(),
-            model_catalogs=_model_catalogs(),
-            x_fields=_x_fields(),
-        )
+        index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
         self.assertEqual(index.resolve("job_1", "rank_a").x["request_arrival_rate"], 100.0)
 
@@ -373,8 +360,6 @@ class DeploymentXSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "finite and in"):
                     build_deployment_x_index(
                         snapshot,
-                        hardware_catalog=_hardware_catalog(),
-                        model_catalogs=_model_catalogs(),
                         x_fields=_x_fields(),
                     )
 
@@ -384,14 +369,11 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resources={},
             active_jobs=[],
             pending_jobs=[],
+            model_catalogs={},
+            hardware_catalog={},
         )
 
-        index = build_deployment_x_index(
-            snapshot,
-            hardware_catalog={},
-            model_catalogs={},
-            x_fields=["model_id"],
-        )
+        index = build_deployment_x_index(snapshot, x_fields=["model_id"])
 
         self.assertEqual(index.by_rank, {})
 
@@ -401,6 +383,8 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resources={},
             active_jobs=[],
             pending_jobs=[],
+            model_catalogs={},
+            hardware_catalog={},
         )
         runner = TickRunner(
             evidence_store=object(),
@@ -425,12 +409,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
         self.assertEqual(ctx.deployment_x.by_rank, {})
 
     def test_builds_rank_x_from_snapshot_and_catalog(self):
-        index = build_deployment_x_index(
-            _snapshot(),
-            hardware_catalog=_hardware_catalog(),
-            model_catalogs=_model_catalogs(),
-            x_fields=_x_fields(),
-        )
+        index = build_deployment_x_index(_snapshot(), x_fields=_x_fields())
 
         deployment = index.resolve("job_1", "rank_a")
         self.assertIsNotNone(deployment)
@@ -490,21 +469,13 @@ class DeploymentXSmokeTests(unittest.TestCase):
         shape.pop("rank_id")
 
         with self.assertRaises(ValueError):
-            build_deployment_x_index(
-                snapshot,
-                hardware_catalog=_hardware_catalog(),
-                model_catalogs=_model_catalogs(),
-                x_fields=_x_fields(),
-            )
+            build_deployment_x_index(snapshot, x_fields=_x_fields())
 
     def test_missing_hardware_catalog_is_contract_error(self):
+        snapshot = _snapshot()
+        snapshot.hardware_catalog = {}
         with self.assertRaises(ValueError):
-            build_deployment_x_index(
-                _snapshot(),
-                hardware_catalog={},
-                model_catalogs=_model_catalogs(),
-                x_fields=_x_fields(),
-            )
+            build_deployment_x_index(snapshot, x_fields=_x_fields())
 
     def test_s2_writes_deployment_x_without_telemetry_x(self):
         evidence_store = _EvidenceStore()
@@ -1096,10 +1067,10 @@ class _MechanismRegistry:
 
 class _ResourceMap:
     def hardware_catalog(self):
-        return _hardware_catalog()
+        raise AssertionError("S1 must use the captured hardware catalog")
 
     def model_catalog(self, model_id):
-        return _model_catalogs()[model_id]
+        raise AssertionError("S1 must use the captured model catalogs")
 
 
 class _IdleResourceMap:

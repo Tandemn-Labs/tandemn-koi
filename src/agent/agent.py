@@ -1131,7 +1131,7 @@ class KoiAgentHarness:
             model_id = job_features.get("model_id")
             if not model_id:
                 raise PlanMaterializationError(f"job {action.job_id}: model_id is required")
-            catalog = self.resource_map.model_catalog(str(model_id))
+            catalog = cluster_snapshot.model_catalogs[str(model_id)]
             for rank in action.ladder:
                 if rank.env is None or len(rank.env) != 5:
                     continue
@@ -1359,7 +1359,10 @@ class KoiAgentHarness:
                     f"job {jid} rank {i}: unknown mechanism_id {rank.mechanism_id!r}"
                 ) from None
             runnable, policy_reason = agent_tools.config_runnable(
-                dict(rank.config), job_features, gpu_type=env_gpu_type(rank.env)
+                dict(rank.config),
+                job_features,
+                gpu_type=env_gpu_type(rank.env),
+                snapshot=cluster_snapshot,
             )
             if not runnable:
                 raise PlanMaterializationError(f"job {jid} rank {i}: {policy_reason}")

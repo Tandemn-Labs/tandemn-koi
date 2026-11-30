@@ -4,7 +4,7 @@ import argparse
 import json
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -66,6 +66,8 @@ class ClusterResourceSnapshot:
     resources: dict[str, Any]
     active_jobs: list[dict[str, Any]]
     pending_jobs: list[dict[str, Any]]
+    model_catalogs: dict[str, dict[str, Any]] = field(kw_only=True)
+    hardware_catalog: dict[str, Any] = field(kw_only=True)
 
     def resources_summary(self) -> dict[str, Any]:
         return self.resources
@@ -661,11 +663,29 @@ class ResourceMapManager:
 
     def snapshot_cluster_state(self, tick) -> ClusterResourceSnapshot:
         failure_since = self._failure_since()
+        resources = self.resources_summary()
+        active_jobs = self.get_running_jobs(failure_since=failure_since)
+        pending_jobs = self.get_waiting_jobs(failure_since=failure_since)
+        model_ids: set[str] = set()
+        for job in active_jobs + pending_jobs:
+            spec = job.get("spec_json") or {}
+            features = job.get("job_features") or {}
+            model_id = spec.get("model_id") or features.get("model_id")
+            if model_id:
+                model_ids.add(str(model_id))
+            for chain in job.get("active_chains") or []:
+                model_id = (chain.get("shape_json") or {}).get("model_id")
+                if model_id:
+                    model_ids.add(str(model_id))
         return ClusterResourceSnapshot(
             tick=tick,
-            resources=self.resources_summary(),
-            active_jobs=self.get_running_jobs(failure_since=failure_since),
-            pending_jobs=self.get_waiting_jobs(failure_since=failure_since),
+            resources=resources,
+            active_jobs=active_jobs,
+            pending_jobs=pending_jobs,
+            model_catalogs={
+                model_id: deepcopy(self.model_catalog(model_id)) for model_id in sorted(model_ids)
+            },
+            hardware_catalog=deepcopy(self.hardware_catalog()) if model_ids else {},
         )
 
     def resources_summary(self, user_id: str | None = None) -> dict[str, Any]:

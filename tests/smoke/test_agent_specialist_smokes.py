@@ -1,11 +1,12 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.agent.agent import KoiAgentHarness, PlanMaterializationError, SpecialistRunner
 from src.agent.tools import agent_tools
 from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import Mechanism, Plan, PlanAction, RankSpec
+from src.infra.resource_map import ClusterResourceSnapshot
 
 ENV = "reserved|aws|us-east-1|us-east-1b|L40S"
 
@@ -184,34 +185,28 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
         )
 
     def test_catalog_launch_config_is_added_after_parsing(self):
-        class ResourceMap:
-            def model_catalog(self, model_id):
-                return {
+        model_id = "Qwen/Qwen2.5-7B-Instruct"
+        snapshot = ClusterResourceSnapshot(
+            1,
+            {},
+            [],
+            [{"job_id": "job_1", "job_features": {"model_id": model_id}}],
+            model_catalogs={
+                model_id: {
                     "model_id": model_id,
                     "max_num_seq": [{"gpu_type": "L40S", "value": 128}],
                     "max_num_batched_tokens": [{"gpu_type": "L40S", "value": 4096}],
                     "block_size": [{"gpu_type": "L40S", "value": 16}],
                     "gpu_mem_util": 0.9,
                 }
-
+            },
+            hardware_catalog={},
+        )
         plan = Plan.from_raw({"actions": [_valid_place()]}, tick=1)
         harness = KoiAgentHarness.__new__(KoiAgentHarness)
-        harness.resource_map = ResourceMap()
-        harness._materialize_launch_configs(
-            plan,
-            type(
-                "Snapshot",
-                (),
-                {
-                    "pending_jobs_summary": lambda self: [
-                        {
-                            "job_id": "job_1",
-                            "job_features": {"model_id": "Qwen/Qwen2.5-7B-Instruct"},
-                        }
-                    ]
-                },
-            )(),
-        )
+        harness.resource_map = Mock()
+        harness._materialize_launch_configs(plan, snapshot)
+        harness.resource_map.model_catalog.assert_not_called()
 
         config = plan.actions[0].ladder[0].config
         self.assertEqual(config["max_num_seq"], 128)
@@ -246,15 +241,14 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             )
         )
 
-        class Snapshot:
-            @staticmethod
-            def pending_jobs_summary():
-                return [
-                    {
-                        "job_id": "job_1",
-                        "job_features": {"type": "online", "peak_to_mean_ratio": 2},
-                    }
-                ]
+        snapshot = ClusterResourceSnapshot(
+            1,
+            {},
+            [],
+            [{"job_id": "job_1", "job_features": {"type": "online", "peak_to_mean_ratio": 2}}],
+            model_catalogs={},
+            hardware_catalog={},
+        )
 
         saved = (agent_tools._CTX.mechanism_registry, agent_tools._CTX.resource_map)
         harness = KoiAgentHarness.__new__(KoiAgentHarness)
@@ -265,11 +259,11 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             false_scope = _valid_place()
             false_scope["ladder"][0]["mechanism_id"] = burst_id
             with self.assertRaisesRegex(PlanMaterializationError, "does not apply"):
-                harness._validate_ladder(PlanAction.from_dict(false_scope), None, Snapshot())
+                harness._validate_ladder(PlanAction.from_dict(false_scope), None, snapshot)
 
             partial = _valid_place()
             partial["ladder"][0]["mechanism_id"] = partial_id
-            harness._validate_ladder(PlanAction.from_dict(partial), None, Snapshot())
+            harness._validate_ladder(PlanAction.from_dict(partial), None, snapshot)
         finally:
             agent_tools._CTX.mechanism_registry, agent_tools._CTX.resource_map = saved
 

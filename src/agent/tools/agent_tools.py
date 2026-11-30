@@ -846,20 +846,19 @@ def _rank_prediction_payload(
     config = _sanitize_agent_config(dict(rank.config))
     if "model_id" not in config and features.get("model_id") is not None:
         config["model_id"] = features["model_id"]
-    resource_map = getattr(_CTX, "resource_map", None)
     model_id = config.get("model_id") or features.get("model_id")
-    if env and model_id and resource_map is not None:
+    if env and model_id:
         try:
             count = rank.gpus_per_chain()
             shape = {**config, "env": list(env), "count": count, "gpu_count": count}
             resources = snapshot.resources_summary()
-            model_catalog = resource_map.model_catalog(str(model_id))
+            model_catalog = snapshot.model_catalogs[str(model_id)]
             compiled_x = build_rank_x(
                 job_values=features,
                 shape=shape,
                 env=(str(env[0]), str(env[1]), str(env[2]), str(env[3]), str(env[4])),
                 resources=resources,
-                hardware_catalog=resource_map.hardware_catalog(),
+                hardware_catalog=snapshot.hardware_catalog,
                 model_catalog=model_catalog,
                 replica_count=max(1, int(rank.max_chains or 1)),
             )
@@ -1333,9 +1332,7 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
         features.setdefault("kind", descriptor["kind"])
     spec = dict((descriptor or {}).get("spec_json") or {})
     model_id = features.get("model_id") or spec.get("model_id")
-    model_catalog = {}
-    if model_id and hasattr(_CTX.resource_map, "model_catalog"):
-        model_catalog = dict(_CTX.resource_map.model_catalog(str(model_id)) or {})
+    model_catalog = _model_catalog_for(model_id)
     mechanism_context = {**model_catalog, **features}
     mechanism_context["workload_type"] = (
         features.get("workload_type") or features.get("type") or (descriptor or {}).get("kind")
@@ -1865,7 +1862,9 @@ def _rank_allocation_summary(rank, resources) -> dict[str, Any]:
     }
 
 
-def _model_num_heads(config: dict[str, Any], job_features: dict[str, Any] | None) -> int | None:
+def _model_num_heads(
+    config: dict[str, Any], job_features: dict[str, Any] | None, *, snapshot=None
+) -> int | None:
     """Best-effort attention-head count for the rank's model, from the rank
     config, the job features, or the model catalog. None when unknown (then
     head-divisibility is not enforced here and the surrogate stays the backstop).
@@ -1882,12 +1881,8 @@ def _model_num_heads(config: dict[str, Any], job_features: dict[str, Any] | None
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 return value
     model_id = (config or {}).get("model_id") or (job_features or {}).get("model_id")
-    resource_map = getattr(_CTX, "resource_map", None)
-    if model_id and resource_map is not None and hasattr(resource_map, "model_catalog"):
-        try:
-            catalog = dict(resource_map.model_catalog(str(model_id)) or {})
-        except Exception:
-            return None
+    if model_id:
+        catalog = _model_catalog_for(model_id, snapshot=snapshot)
         for key in (
             "num_attn_heads",
             "num_attention_heads",
@@ -1901,15 +1896,12 @@ def _model_num_heads(config: dict[str, Any], job_features: dict[str, Any] | None
     return None
 
 
-def _model_catalog_for(model_id: Any) -> dict[str, Any]:
-    """Return the Store model catalog row for a model, or {} when unavailable."""
-    resource_map = getattr(_CTX, "resource_map", None)
-    if not model_id or resource_map is None or not hasattr(resource_map, "model_catalog"):
+def _model_catalog_for(model_id: Any, *, snapshot=None) -> dict[str, Any]:
+    """Return captured model facts, or {} when the model is absent from this tick."""
+    if not model_id:
         return {}
-    try:
-        return dict(resource_map.model_catalog(str(model_id)) or {})
-    except Exception:
-        return {}
+    snapshot = snapshot if snapshot is not None else _snapshot()
+    return copy.deepcopy(snapshot.model_catalogs.get(str(model_id), {}))
 
 
 def _model_num_layers(catalog: dict[str, Any], job_features: dict[str, Any] | None) -> int | None:
@@ -1957,6 +1949,8 @@ def config_runnable(
     config: dict[str, Any],
     job_features: dict[str, Any] | None = None,
     gpu_type: str | None = None,
+    *,
+    snapshot=None,
 ) -> tuple[bool, str]:
     """Deterministic physical-validity pre-check for a rank config.
 
@@ -1984,7 +1978,7 @@ def config_runnable(
         return False, f"gpu_count must be a positive integer (got {gpu_count!r})"
     if gpu_count != tp * pp:
         return False, f"gpu_count must equal tp*pp={tp * pp} (got {gpu_count})"
-    heads = _model_num_heads(config, job_features)
+    heads = _model_num_heads(config, job_features, snapshot=snapshot)
     if heads and heads % tp != 0:
         return False, f"tp={tp} does not divide the model's {heads} attention heads (cannot shard)"
     model_id = str(config.get("model_id") or (job_features or {}).get("model_id") or "")
@@ -5317,12 +5311,7 @@ def build_scored_candidates(
             growth_jobs.append(job)
             growth_ids.add(str(job.get("job_id", job.get("id") or "")))
     pending_ids = {str(job.get("job_id", job.get("id"))) for job in pending_jobs}
-    # Read once per tick: per-GPU memory for the generated PP gate comes from the
-    # same catalog deployment X uses, so the pre-rank check and the X check agree.
-    try:
-        hardware_catalog = _CTX.resource_map.hardware_catalog()
-    except Exception:
-        hardware_catalog = None
+    hardware_catalog = snapshot.hardware_catalog
 
     def job_order(job: dict[str, Any]) -> tuple[float, str]:
         job_id = str(job.get("job_id", job.get("id", "")))

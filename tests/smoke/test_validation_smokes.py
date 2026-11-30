@@ -366,6 +366,8 @@ class ValidationSmokeTests(unittest.TestCase):
             resources={"|".join(rank["env"]): {"free": 8, "total": 8}},
             active_jobs=[],
             pending_jobs=[{"job_id": "job_1", "kind": "batch", "status": "waiting"}],
+            model_catalogs={},
+            hardware_catalog={},
         )
         for minimum, feasible in ((None, True), (3, True), (1, False)):
             with self.subTest(minimum=minimum):

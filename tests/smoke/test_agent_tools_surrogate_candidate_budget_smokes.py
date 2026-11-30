@@ -137,7 +137,12 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         agent_tools.configure_partial_online_admission("off")
         agent_tools.reset_tick_caches()
         agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
-            tick=1, resources={}, active_jobs=[], pending_jobs=[]
+            tick=1,
+            resources={},
+            active_jobs=[],
+            pending_jobs=[],
+            model_catalogs={},
+            hardware_catalog={},
         )
 
     def tearDown(self):
@@ -207,7 +212,12 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             features["target_p99_tpot_ms"] = 10.0
         agent_tools._CTX.resource_map = ResourceMap()
         agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
-            tick=1, resources=ResourceMap.resources_summary(), active_jobs=[], pending_jobs=[]
+            tick=1,
+            resources=ResourceMap.resources_summary(),
+            active_jobs=[],
+            pending_jobs=[],
+            model_catalogs={},
+            hardware_catalog={},
         )
         agent_tools._CTX.surrogate = object()
         agent_tools._CTX.candidate_graph = object()
@@ -1464,7 +1474,10 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         stack.enter_context(patch.object(agent_tools, "get_resource_map", return_value=resources))
         stack.enter_context(patch.object(agent_tools, "instance_catalog", return_value=specs))
         stack.enter_context(patch.object(agent_tools, "get_pending_jobs", return_value=pending))
-        stack.enter_context(patch.object(agent_tools, "_snapshot", return_value=object()))
+        snapshot = ClusterResourceSnapshot(
+            1, resources, [], pending, model_catalogs={}, hardware_catalog={}
+        )
+        stack.enter_context(patch.object(agent_tools, "_snapshot", return_value=snapshot))
         stack.enter_context(
             patch.object(
                 agent_tools,
@@ -2772,7 +2785,12 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
 
         agent_tools._CTX.resource_map = ResourceMap()
         agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
-            tick=1, resources=ResourceMap.resources_summary(), active_jobs=[], pending_jobs=[]
+            tick=1,
+            resources=ResourceMap.resources_summary(),
+            active_jobs=[],
+            pending_jobs=[],
+            model_catalogs={},
+            hardware_catalog={},
         )
         agent_tools._CTX.surrogate = object()
         agent_tools._CTX.candidate_graph = object()
@@ -2844,7 +2862,12 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
 
         agent_tools._CTX.resource_map = ResourceMap()
         agent_tools._CTX.cluster_snapshot = ClusterResourceSnapshot(
-            tick=1, resources=ResourceMap.resources_summary(), active_jobs=[], pending_jobs=[]
+            tick=1,
+            resources=ResourceMap.resources_summary(),
+            active_jobs=[],
+            pending_jobs=[],
+            model_catalogs={},
+            hardware_catalog={},
         )
         agent_tools._CTX.surrogate = object()
         agent_tools._CTX.candidate_graph = object()
