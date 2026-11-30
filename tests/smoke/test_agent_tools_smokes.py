@@ -181,7 +181,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                         "tp": 8,
                         "pp": 1,
                     },
-                    "n_replicas": 3,
+                    "max_chains": 3,
                 }
             )
 
@@ -391,7 +391,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                         "H100",
                     ],
                     "config": {"tp": 1, "pp": 1, "gpu_count": 1},
-                    "n_replicas": 4,
+                    "max_chains": 4,
                 },
                 {
                     "type": "online",
@@ -588,7 +588,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(
                 [rank["max_replicas_by_capacity"] for rank in result["per_rank"]], [4, 3]
             )
-            self.assertEqual([rank["n_replicas"] for rank in result["ranks"]], [1, 1])
+            self.assertEqual([rank["max_chains"] for rank in result["ranks"]], [1, 1])
             self.assertAlmostEqual(
                 sum(rank["rank_traffic_share"] for rank in result["ranks"]),
                 1.0,
@@ -614,7 +614,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(
                 [rank["max_replicas_by_capacity"] for rank in shared["per_rank"]], [3, 2]
             )
-            self.assertEqual([rank["n_replicas"] for rank in shared["ranks"]], [1, 1])
+            self.assertEqual([rank["max_chains"] for rank in shared["ranks"]], [1, 1])
         finally:
             agent_tools._rank_prediction_payload = saved_payload
             agent_tools._predict_outcome_core = saved_predict
@@ -698,7 +698,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         self.assertEqual(result["ranks"], [])
         self.assertEqual(result["candidate_kind"], "rejected")
         self.assertEqual(result["failure_status"], "physical_no_fit")
-        self.assertEqual(result["per_rank"][0]["n_replicas"], 0)
+        self.assertEqual(result["per_rank"][0]["max_chains"], 0)
         self.assertEqual(result["per_rank"][0]["failure_status"], "physical_no_fit")
         self.assertIn(
             "AIC memory preflight no-fit", result["per_rank"][0]["physical_violations"][0]
@@ -815,7 +815,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 setattr(agent_tools._CTX, name, value)
 
         self.assertEqual(len(result["ranks"]), 1)
-        self.assertEqual(result["ranks"][0]["n_replicas"], 1)
+        self.assertEqual(result["ranks"][0]["max_chains"], 1)
         self.assertEqual(result["candidate_kind"], "exploratory")
         self.assertEqual(result["failure_status"], "unsupported_prediction")
         self.assertEqual(result["per_rank"][0]["failure_status"], "unsupported_prediction")
@@ -1231,7 +1231,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                                 "tp": 2,
                                 "pp": 1,
                             },
-                            "n_replicas": 4,
+                            "max_chains": 4,
                         }
                     ],
                 }
@@ -1262,6 +1262,8 @@ class AgentToolsSmokeTests(unittest.TestCase):
                     {
                         "role": "aggregate",
                         "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
+                        "min_chains": 1,
+                        "max_chains": 2,
                         "config": {
                             "instance_type": "p5.48xlarge",
                             "gpu_count": 1,
@@ -1295,7 +1297,10 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(job_config["gpu_mem_gb"], 80)
             self.assertEqual(job_config["gpu_bandwidth_gbps"], 3350)
             self.assertEqual(job_config["interconnect_type"], "efa")
-            self.assertEqual(job_config["dp"], 1)
+            self.assertEqual(job_config["dp"], 2)
+            self.assertEqual(job_config["gpu_count"], 1)
+            self.assertEqual(result["ranks"][0]["min_chains"], 1)
+            self.assertEqual(result["ranks"][0]["max_chains"], 2)
             self.assertEqual(job_features["gpu_type"], "H100")
             self.assertEqual(job_features["market"], "reserved")
             self.assertEqual(job_features["cloud"], "aws")
@@ -1470,7 +1475,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                         "role": "aggregate",
                         "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                         "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                        "n_replicas": 1,
+                        "max_chains": 1,
                     }
                 ],
             }
@@ -1603,6 +1608,21 @@ class AgentToolsSmokeTests(unittest.TestCase):
             for name, value in saved.items():
                 setattr(agent_tools._CTX, name, value)
 
+    def test_switch_cost_adapter_uses_maximum_chain_count(self):
+        rank = RankSpec(
+            role="aggregate",
+            env=("reserved", "aws", "r1", "z1", "H100"),
+            config={"tp": 1, "pp": 1},
+            min_chains=1,
+            max_chains=3,
+            chain_id="rank-shape",
+        )
+        for value in (rank, rank.to_dict()):
+            chain = agent_tools._materialize_chain_list([value])[0]
+            self.assertEqual(chain.n_replicas, 3)
+            self.assertEqual(chain.chain_id, "rank-shape")
+            self.assertIs(agent_tools._materialize_chain_list([chain])[0], chain)
+
     def test_stamp_plan_predictions_writes_raw_rank_predictions(self):
         saved = {
             name: getattr(agent_tools._CTX, name)
@@ -1627,7 +1647,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                                     "role": "aggregate",
                                     "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                                     "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                                    "n_replicas": 1,
+                                    "max_chains": 1,
                                 }
                             ],
                         }

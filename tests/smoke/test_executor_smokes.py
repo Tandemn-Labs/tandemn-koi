@@ -132,7 +132,7 @@ def _raw_place_plan():
                         "role": "aggregate",
                         "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                         "config": {"gpu_count": 1},
-                        "n_replicas": 1,
+                        "max_chains": 1,
                         "predicted_y": {"p99_ttft_ms": 120.0},
                         "predicted_v": {"kv_cache_util": 0.4},
                         "prediction_lineage": {

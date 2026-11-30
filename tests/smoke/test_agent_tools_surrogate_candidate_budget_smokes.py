@@ -101,7 +101,7 @@ class _SwitchCost:
         return type("Bundle", (), {"total": 0.0})()
 
 
-def _rank(env, instance_type, *, n_replicas=1):
+def _rank(env, instance_type, *, max_chains=1):
     return {
         "role": "aggregate",
         "env": env.split("|") if isinstance(env, str) else list(env),
@@ -111,7 +111,7 @@ def _rank(env, instance_type, *, n_replicas=1):
             "tp": 1,
             "pp": 1,
         },
-        "n_replicas": n_replicas,
+        "max_chains": max_chains,
     }
 
 
@@ -147,7 +147,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         assessment = agent_tools._prediction_assessment(
             {
                 "point_capacity_tps": 1000.0,
-                "per_rank": [{"n_replicas": 2, "base_p99_ttft_ms": 20.0}],
+                "per_rank": [{"max_chains": 2, "base_p99_ttft_ms": 20.0}],
             },
             {
                 "type": "online",
@@ -210,7 +210,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 agent_tools,
                 "_rank_prediction_payload",
                 side_effect=lambda rank, rank_features, **_kwargs: {
-                    "job_config": {"dp": rank.n_replicas},
+                    "job_config": {"dp": rank.max_chains},
                     "job_features": dict(rank_features),
                 },
             ),
@@ -1020,7 +1020,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             "achieved_tps": 100.0,
             "per_rank": [
                 {
-                    "n_replicas": 1,
+                    "max_chains": 1,
                     "prediction_received": True,
                     "prediction_complete": True,
                     "slo_ok": False,
@@ -1077,7 +1077,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             "base_latency_within_target": False,
             "per_rank": [
                 {
-                    "n_replicas": 1,
+                    "max_chains": 1,
                     "prediction_received": True,
                     "prediction_complete": True,
                     "base_p99_ttft_ms": 150.0,
@@ -1129,7 +1129,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         def sized(scored_ranks, _features, capacity_credit=None):
             per_rank = [
                 {
-                    "n_replicas": rank.get("n_replicas", 1),
+                    "max_chains": rank.get("max_chains", 1),
                     "served_tps": 50.0 / len(scored_ranks),
                     "prediction_received": True,
                     "prediction_complete": True,
@@ -1193,7 +1193,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             "partial_online_admission": True,
             "per_rank": [
                 {
-                    "n_replicas": 1,
+                    "max_chains": 1,
                     "served_tps": 50.0,
                     "prediction_received": True,
                     "prediction_complete": True,
@@ -1275,7 +1275,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             "achieved_tps": 50.0,
             "per_rank": [
                 {
-                    "n_replicas": 1,
+                    "max_chains": 1,
                     "prediction_received": True,
                     "prediction_complete": True,
                     "slo_ok": True,
@@ -1619,9 +1619,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         replicas = []
 
         def score(jid, _slice_id, rank, _features):
-            replicas.append(rank["n_replicas"])
+            replicas.append(rank["max_chains"])
             return {
-                "candidate": {"job_id": jid, "marker": rank["n_replicas"]},
+                "candidate": {"job_id": jid, "marker": rank["max_chains"]},
                 "meets_target": True,
                 "diag": {"status": "ok", "reason": None},
             }
@@ -1657,7 +1657,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         frames = []
 
         def score(jid, _slice_id, rank, _features):
-            marker = (rank["config"]["instance_type"], rank["n_replicas"])
+            marker = (rank["config"]["instance_type"], rank["max_chains"])
             frames.append(marker)
             return {
                 "candidate": {"job_id": jid, "marker": marker},
@@ -1698,7 +1698,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                     "gpu_count": 4,
                     "tp": 4,
                     "pp": 1,
-                    "n_replicas": 2,
+                    "max_chains": 2,
                 }
             ],
         }
@@ -1728,7 +1728,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                     "gpu_count": 4,
                     "tp": 4,
                     "pp": 1,
-                    "n_replicas": 1,
+                    "max_chains": 1,
                 }
             ],
         }
@@ -1766,7 +1766,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                         "tp": 1,
                         "pp": 1,
                         "ep": 1,
-                        "n_replicas": 1,
+                        "max_chains": 1,
                     }
                 }
             ],
@@ -2308,7 +2308,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
     def test_solver_charges_whole_instance_gpu_footprint(self):
         env = "reserved|aws|r1|z1|H100"
         cost = agent_tools._ladder_capacity_cost(
-            [_rank(env, "p5.48xlarge", n_replicas=2)],
+            [_rank(env, "p5.48xlarge", max_chains=2)],
             {
                 env: {
                     "p5.48xlarge": {
@@ -2427,7 +2427,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             {
                 "job_id": "job",
                 "type": "place",
-                "ladder": [_rank(env, "p5", n_replicas=replicas)],
+                "ladder": [_rank(env, "p5", max_chains=replicas)],
                 "target_tps": 100.0,
                 "achieved_tps": 100.0,
                 "served_fraction": 1.0,
@@ -2668,7 +2668,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 self.assertNotIn("achieved_tps", scored["candidate"])
 
     def test_every_soft_prediction_status_reaches_candidate_selection(self):
-        rank = _rank("reserved|aws|r1|z1|H100", "p5", n_replicas=3)
+        rank = _rank("reserved|aws|r1|z1|H100", "p5", max_chains=3)
         features = {
             "type": "online",
             "target_p99_ttft_ms": 100.0,
@@ -2704,7 +2704,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
 
                 candidate = result["candidate"]
                 self.assertIsNotNone(candidate)
-                self.assertEqual(candidate["ladder"][0]["n_replicas"], 3)
+                self.assertEqual(candidate["ladder"][0]["max_chains"], 3)
                 self.assertEqual(candidate["prediction_assessment"]["status"], status)
                 self.assertEqual(result["diag"]["status"], status)
                 compute_sigma.assert_not_called()
@@ -2730,8 +2730,8 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
     def test_size_ladder_tries_specialist_replica_count_first(self):
         env = "reserved|aws|r1|z1|H100"
         self.assertNotEqual(
-            agent_tools._rank_shape_key(_rank(env, "p5", n_replicas=1)),
-            agent_tools._rank_shape_key(_rank(env, "p5", n_replicas=3)),
+            agent_tools._rank_shape_key(_rank(env, "p5", max_chains=1)),
+            agent_tools._rank_shape_key(_rank(env, "p5", max_chains=3)),
         )
 
         class ResourceMap:
@@ -2772,14 +2772,14 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 agent_tools,
                 "_rank_prediction_payload",
                 side_effect=lambda rank, features, **_kwargs: {
-                    "job_config": {"dp": rank.n_replicas},
+                    "job_config": {"dp": rank.max_chains},
                     "job_features": features,
                 },
             ),
             patch.object(agent_tools, "_predict_outcome_core", side_effect=predict),
         ):
             result = agent_tools.size_ladder(
-                [_rank(env, "p5", n_replicas=3)],
+                [_rank(env, "p5", max_chains=3)],
                 {
                     "type": "online",
                     "output_len_tokens_avg": 100.0,
@@ -2841,14 +2841,14 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 agent_tools,
                 "_rank_prediction_payload",
                 side_effect=lambda rank, features, **_kwargs: {
-                    "job_config": {"dp": rank.n_replicas},
+                    "job_config": {"dp": rank.max_chains},
                     "job_features": features,
                 },
             ),
             patch.object(agent_tools, "_predict_outcome_core", side_effect=predict),
         ):
             result = agent_tools.size_ladder(
-                [_rank(env, "p5", n_replicas=3)],
+                [_rank(env, "p5", max_chains=3)],
                 {
                     "type": "online",
                     "output_len_tokens_avg": 100.0,
@@ -2859,7 +2859,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             )
 
         self.assertFalse(result["meets_target"])
-        self.assertEqual(result["ranks"][0]["n_replicas"], 3)
+        self.assertEqual(result["ranks"][0]["max_chains"], 3)
         self.assertEqual(
             calls,
             [
@@ -3020,8 +3020,8 @@ class GeneratedPipelineParallelSmokeTests(unittest.TestCase):
         keys = agent_tools._dead_shape_keys(job)
         self.assertEqual(keys, {("L40S", 1, 4), ("L40S", 1, 8)})
         env = ["reserved", "aws", "r1", "z1", "L40S"]
-        dead_more_replicas = {"env": env, "config": {"tp": 1, "pp": 4}, "n_replicas": 3}
-        alive_pp2 = {"env": env, "config": {"tp": 1, "pp": 2}, "n_replicas": 1}
+        dead_more_replicas = {"env": env, "config": {"tp": 1, "pp": 4}, "max_chains": 3}
+        alive_pp2 = {"env": env, "config": {"tp": 1, "pp": 2}, "max_chains": 1}
         other_gpu = {"env": [*env[:4], "A100_80GB"], "config": {"tp": 1, "pp": 4}}
         self.assertIn(agent_tools._frame_shape_key(dead_more_replicas), keys)
         self.assertNotIn(agent_tools._frame_shape_key(alive_pp2), keys)

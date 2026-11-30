@@ -330,7 +330,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                         "tp": 1,
                         "pp": 1,
                     },
-                    "n_replicas": 1,
+                    "max_chains": 1,
                 }
             ],
             "fitness": "happy",
@@ -403,7 +403,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                                 "tp": 1,
                                 "pp": 1,
                             },
-                            "n_replicas": 1,
+                            "max_chains": 1,
                             "mechanism_id": "M_test",
                         }
                     ],
@@ -444,7 +444,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                         "tp": 1,
                         "pp": 1,
                     },
-                    "n_replicas": 1,
+                    "max_chains": 1,
                     "mechanism_id": "M_test",
                 }
             ],

@@ -2,7 +2,6 @@
 work-conserving floor (at most one per tick), never displace real gains, and
 the joint solver's stranded-slot tie-break prefers tighter packing."""
 
-import math
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +10,7 @@ import src.agent.tools.agent_tools as agent_tools
 ENV = "reserved|aws|r1|z1|H100"
 
 
-def _rank(instance_type: str, gpu_count: int = 1, n_replicas: int = 1) -> dict:
+def _rank(instance_type: str, gpu_count: int = 1, max_chains: int = 1) -> dict:
     return {
         "role": "aggregate",
         "env": ENV.split("|"),
@@ -21,7 +20,7 @@ def _rank(instance_type: str, gpu_count: int = 1, n_replicas: int = 1) -> dict:
             "tp": gpu_count,
             "pp": 1,
         },
-        "n_replicas": n_replicas,
+        "max_chains": max_chains,
     }
 
 
@@ -55,9 +54,7 @@ def _reclaim(job_id: str, gain: float) -> dict:
 def _joint(candidates, free_instances=8, free_gpus=8, swap_budget=2):
     resources = {ENV: {"free": free_gpus, "gpu_type": "H100"}}
     specs = {ENV: {"p5": {"gpus_per_instance": 8, "free_instances": free_instances}}}
-    slow_loop = type(
-        "SlowLoop", (), {"get_sss_swap_budget_t": lambda self: swap_budget}
-    )()
+    slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: swap_budget})()
     with (
         patch.object(agent_tools._CTX, "resource_map", object()),
         patch.object(agent_tools._CTX, "slow_loop", slow_loop),
@@ -113,9 +110,9 @@ class CapacityReclaimJointSmokeTests(unittest.TestCase):
 class StrandedSlotSmokeTests(unittest.TestCase):
     def test_ladder_stranded_gpus_counts_unused_box_slots(self):
         specs = {ENV: {"p5": {"gpus_per_instance": 8, "free_instances": 4}}}
-        ladder = [_rank("p5", gpu_count=1, n_replicas=2)]
+        ladder = [_rank("p5", gpu_count=1, max_chains=2)]
         self.assertEqual(agent_tools._ladder_stranded_gpus(ladder, specs), 14)
-        full = [_rank("p5", gpu_count=8, n_replicas=3)]
+        full = [_rank("p5", gpu_count=8, max_chains=3)]
         self.assertEqual(agent_tools._ladder_stranded_gpus(full, specs), 0)
         self.assertEqual(agent_tools._ladder_stranded_gpus(None, specs), 0)
 
@@ -151,9 +148,7 @@ class ReclaimFullFleetSmokeTests(unittest.TestCase):
         self.assertTrue(chosen[0].get("capacity_reclaim"))
 
     def test_reclaim_swap_is_exempt_from_the_churn_swap_budget(self):
-        result = _joint(
-            [_reclaim("busy", -2.0)], free_instances=0, free_gpus=0, swap_budget=0
-        )
+        result = _joint([_reclaim("busy", -2.0)], free_instances=0, free_gpus=0, swap_budget=0)
         self.assertEqual(
             [c.get("job_id") for c in result["chosen"] if c.get("capacity_reclaim")],
             ["busy"],
@@ -162,10 +157,11 @@ class ReclaimFullFleetSmokeTests(unittest.TestCase):
 
 class ReclaimRankReconstructionSmokeTests(unittest.TestCase):
     """_reclaim_current_rank must invert both ladder encodings: the real
-    executor's one-chain-per-replica rows and sim-style n_replicas ranks."""
+    executor's one-chain-per-replica rows and sim-style max_chains ranks."""
 
-    def _chain(self, rank_id: str = "r1", status: str = "running",
-               instance: str = "p5", tp: int = 8) -> dict:
+    def _chain(
+        self, rank_id: str = "r1", status: str = "running", instance: str = "p5", tp: int = 8
+    ) -> dict:
         return {
             "chain_id": f"{rank_id}_chain_x",
             "chain_status": status,
@@ -183,20 +179,18 @@ class ReclaimRankReconstructionSmokeTests(unittest.TestCase):
     def test_chain_rows_reconstruct_dp_from_multiplicity(self):
         current = agent_tools._reclaim_current_rank([self._chain(), self._chain()])
         self.assertIsNotNone(current)
-        self.assertEqual(current["n_replicas"], 2)
+        self.assertEqual(current["max_chains"], 2)
         self.assertEqual(current["config"]["instance_type"], "p5")
         self.assertEqual(current["config"]["tp"], 8)
 
-    def test_rank_style_ladder_keeps_explicit_n_replicas(self):
-        current = agent_tools._reclaim_current_rank(
-            [_rank("p5", gpu_count=8, n_replicas=3)]
-        )
+    def test_rank_style_ladder_keeps_explicit_max_chains(self):
+        current = agent_tools._reclaim_current_rank([_rank("p5", gpu_count=8, max_chains=3)])
         self.assertIsNotNone(current)
-        self.assertEqual(current["n_replicas"], 3)
+        self.assertEqual(current["max_chains"], 3)
 
     def test_single_replica_multi_rank_and_launching_are_not_subjects(self):
         single = agent_tools._reclaim_current_rank([self._chain()])
-        self.assertEqual(single["n_replicas"], 1)  # caller rejects < 2
+        self.assertEqual(single["max_chains"], 1)  # caller rejects < 2
         two_ranks = [self._chain("r1"), self._chain("r2", instance="p4", tp=4)]
         self.assertIsNone(agent_tools._reclaim_current_rank(two_ranks))
         launching = [self._chain(), self._chain(status="launching")]

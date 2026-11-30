@@ -582,7 +582,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
                     "pp": 1,
                     "engine_version": "store-enriched",
                 },
-                "n_replicas": 2,
+                "max_chains": 2,
             }
         )
         runner._prediction_ledger[("job_1", "rank_a")] = {
