@@ -69,7 +69,7 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -81,6 +81,7 @@ from src.core.models import (
     EvidenceRow,
     Plan,
     PlanAction,
+    RankPlanningView,
     deployment_ladder_identity,
     deployment_rank_identity,
     env_gpu_type,
@@ -88,6 +89,7 @@ from src.core.models import (
 from src.infra.deployment_x import build_deployment_x_index
 from src.validation.cusum import CusumResult
 from src.validation.icp import ICPResult
+from tdcp import resource_map_pb2
 
 log = logging.getLogger("koi.fsm")
 
@@ -178,7 +180,7 @@ class _MechanismBundle:
 
 
 class TickRunner:
-    """One TickRunner per cluster; run_tick(tick_id) drives one full tick.
+    """One global TickRunner; run_tick(tick_id) drives one full tick.
 
     should_stop ends the terminal wait without interrupting active states.
 
@@ -200,7 +202,7 @@ class TickRunner:
         dro: DRO instance.
         mechanism_registry: MechanismRegistry.
         resource_map: Cluster state service with
-            snapshot_cluster_state(tick) and build_keep_all_plan(snapshot).
+            snapshot_resource_map(tick), snapshot_resource_state(tick), and build_keep_all_plan(snapshot).
         agent: KoiAgentHarness (run_agent_loop / receive_validator_feedback).
         plan_validator: Validator with val_plan(plan, cluster_snapshot,
             slow_state) -> result(.feasible, .violations).
@@ -272,7 +274,7 @@ class TickRunner:
         self._last_swap_count: int = 0
         self._last_active_count: int = 0
         self._deployment_ledger: dict[str, dict[str, Any]] = {}
-        self._prediction_ledger: dict[tuple[str, str], dict[str, Any]] = {}
+        self._prediction_ledger: dict[tuple[str, str], RankPlanningView] = {}
         self._health_state: dict[str, dict[str, Any]] = {}
         # Run-lifetime memory of shapes that launched and served nothing under
         # load, keyed (model_id, gpu_type, tp, pp). Surfaced on job descriptors
@@ -396,22 +398,15 @@ class TickRunner:
         No Beta updates here - S2 writes evidence, S3 reads it. The
         separation keeps S2 idempotent for replay.
         """
+        self.resource_map.reconcile_job_statuses(ctx.cluster_snapshot)
+        # TODO(evidence PR): persist all RM rank statuses; learn only from rows with evidence.
         w_t_snapshot = self.slow_loop.get_sss_wt()
         z_star_snapshot = self.slow_loop.get_sss_z_star_t()
         cached_v_params = self.slow_loop.get_sss_cusum_params_v()
         cached_y_params = self.slow_loop.get_sss_cusum_params_y()
         snapshot = ctx.cluster_snapshot
-        jobs: list[dict[str, Any]] = []
-        if snapshot is not None:
-            jobs = (
-                snapshot.active_jobs_summary()
-                if hasattr(snapshot, "active_jobs_summary")
-                else getattr(snapshot, "active_jobs", [])
-            )
-        job_features = {
-            str(job.get("job_id", job.get("id"))): dict(job.get("job_features") or {})
-            for job in jobs or []
-        }
+        jobs = snapshot.active_jobs() if snapshot is not None else []
+        job_features = {view.job["job_id"]: view.job for view in jobs}
         health_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
         seen_streak_keys: set[tuple[str, str]] = set()
         tick_icp_details: dict[str, dict[str, Any]] = {}
@@ -433,7 +428,7 @@ class TickRunner:
 
             residuals_per_v = self._residuals(v_obs, v_pred)
             comparable_y_obs = dict(y_obs)
-            mode = str(job_features.get(job_id, {}).get("type") or "online").lower()
+            mode = ctx.cluster_snapshot.job_intents[job_id].job["kind"]
             queue_depth = max(
                 (float(value) for value in v_obs.get("depth_req_q", [])),
                 default=0.0,
@@ -476,7 +471,7 @@ class TickRunner:
             health_samples[job_id].append(health_sample)
 
             committed = self._committed_mechanism_id(rank_telem) or (
-                self._prediction_ledger.get((job_id, rank_id), {}).get("mechanism_id")
+                snapshot.get_job_detail(job_id).ranks[rank_id].planning.mechanism_id
             )
             mechanism_context = {
                 key: value
@@ -916,16 +911,7 @@ class TickRunner:
     def _reconcile_deployments(self, ctx: TickContext) -> list[dict[str, Any]]:
         """Compare prior PLACE/SWAP requests with the next frozen active snapshot."""
         snapshot = ctx.cluster_snapshot
-        active_jobs = (
-            list(snapshot.active_jobs_summary() or [])
-            if snapshot is not None and hasattr(snapshot, "active_jobs_summary")
-            else []
-        )
-        pending_jobs = (
-            list(snapshot.pending_jobs_summary() or [])
-            if snapshot is not None and hasattr(snapshot, "pending_jobs_summary")
-            else []
-        )
+        active_jobs = snapshot.active_jobs() if snapshot is not None else []
         active_ranks: dict[str, set[str]] = defaultdict(set)
         active_chains: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
             lambda: defaultdict(list)
@@ -1014,7 +1000,7 @@ class TickRunner:
                 "observed_rank_ids": sorted(active_ranks.get(jid, set())),
             }
             reconciled.append(row)
-            descriptor = pending_by_id.get(jid) or active_by_id.get(jid)
+            descriptor = snapshot.job_intents[jid].job if jid in snapshot.job_intents else None
             if descriptor is not None:
                 descriptor["deployment_status"] = status
                 descriptor["deployment_attempts"] = request.get("attempts", 1)
@@ -1141,8 +1127,8 @@ class TickRunner:
                 attempt["retry_after_tick"] = tick + _DEPLOYMENT_RETRY_BACKOFF_TICKS
 
     @staticmethod
-    def _deployment_shape_signature(raw: dict[str, Any], replicas: int | None = None) -> tuple:
-        return deployment_rank_identity(raw, replicas=replicas)
+    def _deployment_shape_signature(raw: dict[str, Any]) -> tuple:
+        return deployment_rank_identity(raw)
 
     @staticmethod
     def _deployment_attempt_active(
@@ -1267,19 +1253,16 @@ class TickRunner:
         """Attach observed_dead_shapes to every job descriptor for its model.
 
         Two sources: ranks S2 saw serve nothing under load this run, and rank
-        launch failures the Store reports with a deterministic reason. Keyed on
+        launch failures the RM reports with a deterministic reason. Keyed on
         (gpu_type, tp, pp) - never replicas - so a dead shape is not retried
         wider.
         """
         snapshot = ctx.cluster_snapshot
         if snapshot is None:
             return
-        descriptors: list[dict[str, Any]] = []
-        for accessor in ("active_jobs_summary", "pending_jobs_summary"):
-            if hasattr(snapshot, accessor):
-                descriptors.extend(job for job in (getattr(snapshot, accessor)() or []) if job)
-        for job in descriptors:
-            model_id = str((job.get("job_features") or {}).get("model_id") or "")
+        for view in snapshot.active_jobs() + snapshot.pending_jobs():
+            job = view.job
+            model_id = job["model_id"]
             dead: dict[tuple[str, int, int], dict[str, Any]] = {}
             for entry in self._dead_shapes.values():
                 if entry.get("model_id") != model_id:
@@ -1310,8 +1293,8 @@ class TickRunner:
                         "gpu_type": str(gpu_type),
                         "tp": tp,
                         "pp": pp,
-                        "reason": str(failure.get("reason_code")),
-                        "rank_id": failure.get("rank_id"),
+                        "reason": state.status.reason,
+                        "rank_id": rank_id,
                     },
                 )
             if dead:
@@ -1326,14 +1309,15 @@ class TickRunner:
         samples: dict[str, list[dict[str, Any]]],
     ) -> dict[str, dict[str, Any]]:
         health: dict[str, dict[str, Any]] = {}
-        active_jobs = list(ctx.cluster_snapshot.active_jobs_summary() or [])
+        active_jobs = ctx.cluster_snapshot.active_jobs()
         incomplete_jobs = {
             str(item.get("job_id"))
             for item in (ctx.telemetry_diagnostics.get("missing_ranks") or [])
             if item.get("job_id")
         }
-        for job in active_jobs:
-            jid = str(job.get("job_id", job.get("id")))
+        for view in active_jobs:
+            job = view.job
+            jid = job["job_id"]
             rows = samples.get(jid, [])
             features = job_features.get(jid, {})
             observed = {
@@ -1510,7 +1494,7 @@ class TickRunner:
 
     def _handle_s7(self, ctx: TickContext) -> None:
         """Wait the tick remainder unless shutdown is requested."""
-        self._last_abort_signature = None
+        self._last_abort_signature: tuple[str | None, str, Any] | None = None
         self._sleep_tick_remainder(ctx)
 
     def _sleep_tick_remainder(self, ctx: TickContext) -> None:

@@ -44,11 +44,13 @@ class StorePlanExecutor(Executor):
                 and not isinstance(action.served_fraction, bool)
                 and action.served_fraction < 1.0
             ):
-                shares = [float(rank.get("rank_traffic_share") or 0.0) for rank in ladder]
+                shares = [
+                    float(rank["placement"].get("rank_traffic_share") or 0.0) for rank in ladder
+                ]
                 total_share = sum(shares)
                 if total_share > 0:
                     for rank, share in zip(ladder, shares, strict=True):
-                        rank["rank_traffic_share"] = share / total_share
+                        rank["placement"]["rank_traffic_share"] = share / total_share
             actions.append(
                 store_models.PlanAction(
                     job_id=action.job_id,

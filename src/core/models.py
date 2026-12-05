@@ -1,7 +1,9 @@
-from dataclasses import asdict, dataclass, field
+import json
+from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
 
 import numpy as np
+from tdcp import resource_map_pb2
 
 EnvLabel = tuple[str, str, str, str, str]
 ENV_MARKET_INDEX = 0
@@ -181,20 +183,9 @@ REQUIRED_JOB_STATE = {
 # online PD. To re-enable, restore the full set on the commented line below.
 # KNOWN_ROLES = frozenset({"prefill", "decode", "aggregate"})  # full PD set
 KNOWN_ROLES = frozenset({"aggregate"})
-_V0_DISABLED_ROLES = frozenset({"prefill", "decode"})  # rejected until PD lands
-_ENGINE_AUTOTUNED_CONFIG_KEYS = frozenset({"max_num_seq", "max_num_batched_tokens", "block_size"})
 ALLOWED_SERVICE_CLASSES = frozenset(
     {"supported", "partial", "exploratory", "idle_capacity_fallback"}
 )
-
-
-def _strip_engine_knobs(config) -> dict:
-    """Remove engine-owned values from an agent-supplied rank config."""
-    return {
-        key: value
-        for key, value in dict(config or {}).items()
-        if key not in _ENGINE_AUTOTUNED_CONFIG_KEYS
-    }
 
 
 def _as_env_tuple(env) -> tuple | None:
@@ -209,42 +200,20 @@ def _as_env_tuple(env) -> tuple | None:
     return (text,)
 
 
-def deployment_rank_identity(raw, *, replicas: int | None = None) -> tuple:
-    """Return the normalized physical identity used for deployment reconciliation."""
-    outer = dict(raw or {})
-    shape = dict(outer.get("shape_json") or outer)
-    config = dict(shape.get("config") or shape)
-    env = _as_env_tuple(shape.get("env") or outer.get("target_node")) or ()
-
-    def positive_int(name: str, default: int = 1, alias: str | None = None) -> int:
-        value = config.get(name)
-        if value is None and alias is not None:
-            value = config.get(alias)
-        value = default if value is None else value
-        if isinstance(value, bool):
-            raise ValueError(f"deployment {name} must be a positive integer")
-        parsed = int(value)
-        if parsed <= 0:
-            raise ValueError(f"deployment {name} must be a positive integer")
-        return parsed
-
-    replica_count = _positive_chain_count(
-        replicas if replicas is not None else shape.get("max_chains", 1)
-    )
-    minimum = shape.get("min_chains")
-    min_chains = _positive_chain_count(1 if minimum is None else minimum, "min_chains")
+def deployment_rank_identity(raw) -> tuple:
+    """Physical identity is the placement, independent of observed chain count."""
+    if isinstance(raw, Placement):
+        placement = raw
+    else:
+        rank = raw if isinstance(raw, RankPlanningView) else RankPlanningView.from_dict(raw)
+        placement = rank.placement
     return (
-        tuple(str(part) for part in env),
-        str(config.get("instance_type") or ""),
-        positive_int("gpu_count", alias="count"),
-        positive_int("tp"),
-        positive_int("pp"),
-        positive_int("sp"),
-        positive_int("ep"),
-        positive_int("cp"),
-        positive_int("num_nodes_per_chain"),
-        min_chains,
-        replica_count,
+        *placement.target,
+        placement.tensor_parallelism,
+        placement.pipeline_parallelism,
+        placement.min_chains,
+        placement.max_chains,
+        placement.role,
     )
 
 
@@ -261,25 +230,9 @@ def env_gpu_type(env) -> str | None:
     return str(env_tuple[ENV_GPU_TYPE_INDEX])
 
 
-def _positive_chain_count(value, name: str = "max_chains") -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"rank {name} must be a positive integer")
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"rank {name} must be a positive integer") from exc
-    try:
-        exact = float(value) == parsed
-    except (TypeError, ValueError, OverflowError):
-        exact = False
-    if parsed < 1 or not exact:
-        raise ValueError(f"rank {name} must be a positive integer")
-    return parsed
-
-
 @dataclass(frozen=True)
 class Placement:
-    """Resource target and homogeneous chain geometry for one rank."""
+    """Deployment intent: target, chain geometry, routing, and resolved launch settings."""
 
     cluster_id: str
     pool_id: str
@@ -288,8 +241,62 @@ class Placement:
     pipeline_parallelism: int
     max_chains: int
     min_chains: int = 1
+    rank_id: str | None = None
+    role: str = "aggregate"
+    rank_traffic_share: float | None = None
+    engine_name: str | None = None
+    engine_version: str | None = None
+    inference_framework: str | None = None
+    moe_expert_parallelism: int | None = None
+    moe_tensor_parallelism: int | None = None
+    max_model_len: int | None = None
+    gpu_mem_util: float | None = None
+    max_num_seq: int | None = None
+    max_num_batched_tokens: int | None = None
+    block_size: int | None = None
+    kv_cache_dtype: str | None = None
+    attn_backend: str | None = None
+    activation_quantization_method: str | None = None
+    activation_dtype: str | None = None
+    prefix_cache_enabled: bool | None = None
+    chunked_prefill_enabled: bool | None = None
+    lmcache_enabled: bool | None = None
+    spec_decoding_enabled: bool | None = None
+    draft_model_id: str | None = None
+    spec_decoding_method: str | None = None
+    num_speculative_tokens: int | None = None
+    spec_acceptance_threshold: float | None = None
+    cuda_graph_enabled: bool | None = None
+    torch_compile_enabled: bool | None = None
+    preemption_policy: str | None = None
+    pd_enabled: bool | None = None
+    kv_transfer_method: str | None = None
+    chunk_size: int | None = None
+    max_chunked_steps_per_request: int | None = None
+    extra_args: list[str] | None = None
+    misc_kubernetes_labels: list[str] | None = None
+    weight_dtype: str | None = None
+    weight_quantization_method: str | None = None
+    weight_quantization_bits: int | None = None
+    scheduling_policy: str | None = None
+    router_policy: str | None = None
+
+    @property
+    def target(self) -> tuple[str, str, str]:
+        return self.cluster_id, self.pool_id, self.node_type_id
 
     def __post_init__(self) -> None:
+        # Business Logic- 
+        # positive chain counts and min_chains ≤ max_chains
+        if self.role not in KNOWN_ROLES:
+            raise ValueError("only aggregate ranks are supported")
+        if self.pd_enabled or (
+            self.moe_expert_parallelism is not None
+            and (type(self.moe_expert_parallelism) is not int or self.moe_expert_parallelism != 1)
+        ):
+            raise ValueError(
+                "unsupported pod layout: only TP accelerators per PP pod are supported"
+            )
         for name in ("cluster_id", "pool_id", "node_type_id"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
@@ -302,9 +309,9 @@ class Placement:
             raise ValueError("placement min_chains must not exceed max_chains")
 
     @classmethod
-    def from_dict(cls, raw: dict, *, job_kind: str) -> "Placement":
+    def from_dict(cls, raw: dict, *, job_kind: str | None = None) -> "Placement":
         """Resolve chain bounds using the authoritative job kind."""
-        if job_kind not in ("online", "batch"):
+        if job_kind is not None and job_kind not in ("online", "batch"):
             raise ValueError("job kind must be 'online' or 'batch'")
         if not isinstance(raw, dict):
             raise ValueError("placement must be a dict")
@@ -312,182 +319,113 @@ class Placement:
         if values.get("min_chains") is None:
             values["min_chains"] = values.get("max_chains") if job_kind == "batch" else 1
         placement = cls(**values)
-        if job_kind == "batch" and placement.min_chains != placement.max_chains:
-            raise ValueError("batch placements require min_chains = max_chains")
+        if job_kind is not None:
+            placement.validate_job_kind(job_kind)
         return placement
 
+    def validate_job_kind(self, job_kind: str) -> None:
+        """Check the job-dependent bound that construction alone cannot establish."""
+        # Business Logic: batch requires min_chains == max_chains
+        if job_kind == "batch" and self.min_chains != self.max_chains:
+            raise ValueError("batch placements require min_chains = max_chains")
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {key: value for key, value in asdict(self).items() if value is not None}
+
+    def launch_config(self) -> dict:
+        return {
+            name: getattr(self, name)
+            for name in PLACEMENT_LAUNCH_FIELDS
+            if getattr(self, name) is not None
+        }
+
+    def gpus_per_chain(self) -> int:
+        """Each chain has PP pods requesting TP accelerators apiece."""
+        return self.tensor_parallelism * self.pipeline_parallelism
+
+    def total_gpus(self) -> int:
+        return self.max_chains * self.gpus_per_chain()
+
+
+# TODO(hetarth): very messy MAGIC VARIABLE, need a more graceful solution for this
+PLACEMENT_LAUNCH_FIELDS = tuple(
+    item.name
+    for item in fields(Placement)
+    if item.name
+    not in {
+        "cluster_id",
+        "pool_id",
+        "node_type_id",
+        "tensor_parallelism",
+        "pipeline_parallelism",
+        "max_chains",
+        "min_chains",
+        "rank_id",
+        "role",
+        "rank_traffic_share",
+    }
+)
+
+
+def target_key(target) -> str:
+    """Encode opaque target IDs without delimiter collisions in JSON tool results."""
+    if isinstance(target, Placement):
+        target = target.target
+    elif isinstance(target, dict):
+        target = [target[name] for name in ("cluster_id", "pool_id", "node_type_id")]
+    elif isinstance(target, str):
+        target = json.loads(target)
+    if (
+        not isinstance(target, (list, tuple))
+        or len(target) != 3
+        or any(not isinstance(part, str) or not part for part in target)
+    ):
+        raise ValueError("target requires cluster_id, pool_id, node_type_id")
+    return json.dumps(target, separators=(",", ":"))
 
 
 @dataclass
-class RankSpec:
-    """One rank in a ladder: a role-tagged chain config in one environment.
+class RankPlanningMetadata:
+    """In-memory planning and evidence annotations; never deployment settings."""
+    # TODO (hetarth): this replaces RankSpec so we need to document it well
 
-    v0 is AGGREGATE-ONLY: role is always "aggregate" (one engine serves
-    prefill+decode). The role-keyed shorthand {"aggregate": {"gpu": ...,
-    "max_chains": ...}} is accepted by from_dict, but the canonical stored form
-    is explicit. env and mechanism_id are NOT in the illustrative shorthand
-    yet both are required by the system: env is the ICP environment AND the
-    launch target (gpu_type alone cannot be launched - which cloud/region?),
-    and mechanism_id is the committed mechanism the evidence loop attributes
-    each rank's CUSUM/Q to. (Prefill/decode disaggregation is disabled this
-    version; see KNOWN_ROLES.)
-    """
-
-    role: str  # v0: "aggregate" only ("prefill"/"decode" disabled, see KNOWN_ROLES)
-    env: tuple | None  # (market, cloud, region, zone, gpu_type)
-    config: dict  # X decision variables for this chain
-    max_chains: int = 1
-    min_chains: int | None = None  # Resolved once the job's online/batch kind is known.
-    rank_id: str | None = None  # globally unique Store rank id
     mechanism_id: str | None = None
     chain_id: str | None = None  # stable fingerprint for switch-cost delta matching
-    rank_traffic_share: float | None = None
     predicted_y: dict | None = None
     predicted_v: dict | None = None
     prediction_lineage: dict | None = None
     rationale: str | None = None
+    proposal_source: str | None = None
+    # TODO (hetarth): document this well, the proposal source is coming
+    # from the agent, specialist, fallback or composite.
 
-    def __post_init__(self) -> None:
-        # Automatically runs when RankSpec is constructed
-        # It checks that counts are positive integers and any
-        # supplied minimum does not exceed the maximum.
-        self.validate_chain_bounds()
 
-    def validate_chain_bounds(self, job_kind: str | None = None) -> None:
-        """Resolve omitted minima and enforce online bounds or a fixed batch count."""
-        self.max_chains = _positive_chain_count(self.max_chains)
-        if self.min_chains is None:
-            if job_kind is None:
-                return
-            self.min_chains = self.max_chains if job_kind == "batch" else 1
-        else:
-            self.min_chains = _positive_chain_count(self.min_chains, "min_chains")
-        if self.min_chains > self.max_chains:
-            raise ValueError("rank min_chains must not exceed max_chains")
-        if job_kind == "batch" and self.min_chains != self.max_chains:
-            raise ValueError("batch ranks require min_chains = max_chains")
+@dataclass
+class RankPlanningView:
+    placement: Placement
+    resource_state: resource_map_pb2.RankState | None = None
+    planning: RankPlanningMetadata = field(default_factory=RankPlanningMetadata)
 
     @classmethod
-    def from_dict(cls, raw) -> "RankSpec":
-        """Parse a rank from the explicit form or the role-keyed shorthand.
-
-        Explicit: {"role", "rank_id", "env", "config", "min_chains", "max_chains", "mechanism_id"}.
-        Shorthand: {"aggregate": {"gpu":..., "count":..., "tp":..., "pp":...,
-                    "min_chains":..., "max_chains":..., "env":..., "mechanism_id":...}}.
-
-        v0 is aggregate-only; a prefill/decode rank (either form) is
-        rejected with a clear error until disaggregation lands.
-
-        Raises:
-            ValueError: If raw is not a dict, the role is unknown, or the
-                role is a v0-disabled (prefill/decode) role.
-        """
+    def from_dict(cls, raw, *, job_kind: str | None = None) -> "RankPlanningView":
+        """Parse proposal intent and metadata; observations come only from the RM."""
         if not isinstance(raw, dict):
             raise ValueError(f"rank must be a dict, got {type(raw).__name__}")
 
-        count_source = raw
-        if len(raw) == 1 and isinstance(raw.get("aggregate"), dict):
-            count_source = raw["aggregate"]
-        if "n_replicas" in count_source or "chains" in count_source:
-            raise ValueError("rank chain bounds must use min_chains/max_chains")
-
-        requested = next(iter(raw)) if len(raw) == 1 else raw.get("role")
-        if requested in _V0_DISABLED_ROLES:
-            raise ValueError(
-                f"role {requested!r} is disabled in v0 (aggregate-only); emit a "
-                "single 'aggregate' rank - prefill/decode disaggregation is not "
-                "supported this version"
-            )
-
-        if len(raw) == 1:
-            only_key = next(iter(raw))
-            if only_key in KNOWN_ROLES and isinstance(raw[only_key], dict):
-                inner = dict(raw[only_key])
-                env = inner.pop("env", None)
-                rank_id = inner.pop("rank_id", None)
-                mech = inner.pop("mechanism_id", None)
-                chain_id = inner.pop("chain_id", None)
-                traffic_share = inner.pop("rank_traffic_share", None)
-                if traffic_share is None:
-                    traffic_share = inner.pop("traffic_share", None)
-                predicted_y = inner.pop("predicted_y", None)
-                predicted_v = inner.pop("predicted_v", None)
-                prediction_lineage = inner.pop("prediction_lineage", None)
-                rationale = inner.pop("rationale", None)
-                max_chains = inner.pop("max_chains", 1)
-                min_chains = inner.pop("min_chains", None)
-                return cls(
-                    role=only_key,
-                    env=_as_env_tuple(env),
-                    config=_strip_engine_knobs(inner),
-                    max_chains=max_chains,
-                    min_chains=min_chains,
-                    rank_id=rank_id,
-                    mechanism_id=mech,
-                    chain_id=chain_id,
-                    rank_traffic_share=traffic_share,
-                    predicted_y=predicted_y,
-                    predicted_v=predicted_v,
-                    prediction_lineage=prediction_lineage,
-                    rationale=rationale,
-                )
-
-        role = raw.get("role")
-        if role not in KNOWN_ROLES:
-            raise ValueError(f"rank role must be one of {sorted(KNOWN_ROLES)}, got {role!r}")
+        if set(raw) - {"placement", "planning"}:
+            raise ValueError("rank proposal fields must be placement and planning")
         return cls(
-            role=role,
-            env=_as_env_tuple(raw.get("env")),
-            config=_strip_engine_knobs(raw.get("config", {})),
-            max_chains=raw.get("max_chains", 1),
-            min_chains=raw.get("min_chains"),
-            rank_id=raw.get("rank_id"),
-            mechanism_id=raw.get("mechanism_id"),
-            chain_id=raw.get("chain_id"),
-            rank_traffic_share=raw.get("rank_traffic_share", raw.get("traffic_share")),
-            predicted_y=raw.get("predicted_y"),
-            predicted_v=raw.get("predicted_v"),
-            prediction_lineage=raw.get("prediction_lineage"),
-            rationale=raw.get("rationale"),
+            placement=Placement.from_dict(raw.get("placement", {}), job_kind=job_kind),
+            planning=RankPlanningMetadata(**raw.get("planning", {})),
         )
 
     def to_dict(self) -> dict:
         return {
-            "role": self.role,
-            "env": list(self.env) if self.env else None,
-            "config": dict(self.config),
-            "max_chains": self.max_chains,
-            "min_chains": self.min_chains,
-            "rank_id": self.rank_id,
-            "mechanism_id": self.mechanism_id,
-            "chain_id": self.chain_id,
-            "rank_traffic_share": self.rank_traffic_share,
-            "predicted_y": self.predicted_y,
-            "predicted_v": self.predicted_v,
-            "prediction_lineage": self.prediction_lineage,
-            "rationale": self.rationale,
+            "placement": self.placement.to_dict(),
+            "planning": {
+                key: value for key, value in asdict(self.planning).items() if value is not None
+            },
         }
-
-    def gpus_per_chain(self) -> int:
-        """GPUs one replica of this rank occupies.
-
-        Prefers an explicit gpu_count/count in the config (the user's
-        ladder shorthand uses 'count'); otherwise tp * pp - one model
-        replica spans the tensor x pipeline grid. Expert parallelism (ep)
-        is framework-specific and not folded in here; set gpu_count
-        explicitly for MoE layouts that need it.
-        """
-        cfg = self.config
-        explicit = cfg.get("gpu_count", cfg.get("count"))
-        if explicit is not None:
-            return max(1, int(explicit))
-        return max(1, int(cfg.get("tp", 1)) * int(cfg.get("pp", 1)))
-
-    def total_gpus(self) -> int:
-        """Total GPUs this rank consumes: max_chains * gpus_per_chain."""
-        return self.max_chains * self.gpus_per_chain()
 
 
 @dataclass
@@ -496,7 +434,7 @@ class PlanAction:
 
     job_id: str
     type: ActionType
-    ladder: list[RankSpec] | None = None
+    ladder: list[RankPlanningView] | None = None
     target_tps: float | None = None
     target_p99_ttft_ms: float | None = None
     target_p99_tpot_ms: float | None = None
@@ -538,7 +476,9 @@ class PlanAction:
             )
 
     @classmethod
-    def from_dict(cls, raw, job_id: str | None = None) -> "PlanAction":
+    def from_dict(
+        cls, raw, job_id: str | None = None, *, job_kind: str | None = None
+    ) -> "PlanAction":
         """Parse a PlanAction from a dict.
 
         Requires the canonical "type" key, case-insensitively. job_id may
@@ -570,7 +510,9 @@ class PlanAction:
 
         ladder_raw = raw.get("ladder")
         ladder = (
-            [RankSpec.from_dict(r) for r in ladder_raw] if isinstance(ladder_raw, list) else None
+            [RankPlanningView.from_dict(r, job_kind=job_kind) for r in ladder_raw]
+            if isinstance(ladder_raw, list)
+            else None
         )
         cls.assign_rank_ids(str(jid), ladder)
         return cls(
@@ -605,7 +547,7 @@ class PlanAction:
         )
 
     @staticmethod
-    def assign_rank_ids(job_id: str, ladder: list[RankSpec] | None) -> None:
+    def assign_rank_ids(job_id: str, ladder: list[RankPlanningView] | None) -> None:
         """Fill missing rank ids and reject duplicates within one job action."""
         if not ladder:
             return
@@ -613,10 +555,11 @@ class PlanAction:
         from tandemn_system_data.ids import new_rank_id  # type: ignore[import-untyped]
 
         for rank in ladder:
-            rank.rank_id = rank.rank_id or new_rank_id()
-            if rank.rank_id in seen:
-                raise ValueError(f"job {job_id}: duplicate rank_id {rank.rank_id!r}")
-            seen.add(rank.rank_id)
+            rank_id = rank.placement.rank_id or new_rank_id()
+            rank.placement = replace(rank.placement, rank_id=rank_id)
+            if rank_id in seen:
+                raise ValueError(f"job {job_id}: duplicate rank_id {rank_id!r}")
+            seen.add(rank_id)
 
     def to_dict(self) -> dict:
         raw = {
@@ -676,7 +619,7 @@ class Plan:
         return {a.job_id for a in self.actions}
 
     @classmethod
-    def from_raw(cls, raw, tick: int) -> "Plan":
+    def from_raw(cls, raw, tick: int, *, job_kinds: dict[str, str] | None = None) -> "Plan":
         """Normalize whatever the LLM committed into a typed Plan.
 
         Accepts: an already-typed Plan; a dict with an "actions" list
@@ -686,6 +629,11 @@ class Plan:
         (state legality, env presence, coverage) is the caller's job.
         """
         if isinstance(raw, Plan):
+            if job_kinds is not None:
+                for action in raw.actions:
+                    if action.job_id in job_kinds:
+                        for rank in action.ladder or []:
+                            rank.placement.validate_job_kind(job_kinds[action.job_id])
             return raw
 
         meta = {}
@@ -698,14 +646,24 @@ class Plan:
         actions: list[PlanAction] = []
         if isinstance(raw_actions, list):
             for entry in raw_actions:
-                actions.append(PlanAction.from_dict(entry))
+                if not isinstance(entry, dict):
+                    raise ValueError("plan actions must be dictionaries")
+                actions.append(
+                    PlanAction.from_dict(
+                        entry, job_kind=(job_kinds or {}).get(entry.get("job_id", ""))
+                    )
+                )
         elif isinstance(raw_actions, dict):
             for job_id, entry in raw_actions.items():
-                actions.append(PlanAction.from_dict(entry, job_id=job_id))
+                actions.append(
+                    PlanAction.from_dict(
+                        entry, job_id=job_id, job_kind=(job_kinds or {}).get(job_id)
+                    )
+                )
         else:
             raise ValueError("plan must be a Plan, an actions list, or a job_id->action dict")
 
-        rank_ids = [rank.rank_id for action in actions for rank in action.ladder or []]
+        rank_ids = [rank.placement.rank_id for action in actions for rank in action.ladder or []]
         if len(rank_ids) != len(set(rank_ids)):
             raise ValueError("plan contains duplicate rank_id values")
 

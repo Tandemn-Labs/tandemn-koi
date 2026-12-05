@@ -20,8 +20,8 @@ Design rules (from realactualopencodeagentic.md):
       LLM works in a REPL, so tuples are fine; nothing opaque crosses the
       boundary.
 
-v0 market scope: reserved instances only. Resource summaries carry
-market|cloud|region|zone|gpu_type env keys.
+Resource summaries cover all visible targets, keyed by JSON-encoded
+[cluster_id, pool_id, node_type_id].
 
 Tool catalog:
 
@@ -93,7 +93,8 @@ from functools import wraps
 from threading import Lock
 from typing import Any
 
-from src.config.hyperparameters import GAMMA_SLO
+from google.protobuf.json_format import MessageToDict
+from src.config.hyperparameters import FOOTPRINT_FLEET_FRACTION, GAMMA_SLO
 from src.config.policy import MODEL_MAX_TP, SUPPORTED_EP, VALID_TP_DEGREES, load_config_policy
 from src.core.models import (
     LADDER_ACTIONS,
@@ -101,10 +102,11 @@ from src.core.models import (
     ActionType,
     Plan,
     PlanAction,
-    RankSpec,
+    RankPlanningView,
     deployment_ladder_identity,
     deployment_rank_identity,
     env_gpu_type,
+    target_key,
 )
 from src.infra.deployment_x import (
     build_rank_x,
@@ -251,7 +253,6 @@ _RECLAIM_MAX_PER_TICK = 1
 # the whole fleet (koi_debug_run_v4: one job took 80 of 104 GPUs, a second took
 # 16, and the fourth arrival was deferred into a wall). Growth swaps let a
 # capped job expand later, when the queue drains.
-_FOOTPRINT_FLEET_FRACTION = 0.35
 _GROWTH_MAX_PER_TICK = 2
 # Reclaim will not shrink a live replica of a bursty online job: sizing was
 # deliberate headroom for the peak. Batch and low-peak online jobs are fair game.
@@ -876,11 +877,11 @@ def _rank_prediction_payload(
 
 
 def _rank_mechanism_context(
-    rank: RankSpec, job_features: dict[str, Any], *, snapshot=None
+    rank: RankPlanningView, job_features: dict[str, Any], *, snapshot=None
 ) -> dict[str, Any]:
     """Return the same enriched rank context used for prediction."""
     payload = _rank_prediction_payload(rank, job_features, snapshot=snapshot)
-    return {**payload["job_features"], **payload["job_config"], "dp": rank.max_chains}
+    return {**payload["job_features"], **payload["job_config"], "dp": rank.placement.max_chains}
 
 
 def _prev_ladder_for(snapshot, job_id: str) -> list:
@@ -983,7 +984,7 @@ def _compose_job_y_hat(
             raise
         if not y:
             return {}
-        samples.append((max(1, int(rank.max_chains or 1)), y))
+        samples.append((rank.placement.max_chains, y))
     if not samples:
         return {}
     # Always roll up (even a single rank) so DP is applied: a lone rank with
@@ -1288,7 +1289,7 @@ def get_gpu_capacity(gpu_type: str) -> dict[str, int]:
     return {
         env: info.get("free", 0)
         for env, info in resources.items()
-        if info.get("gpu_type") == gpu_type
+        if info["accelerator_model"] == gpu_type
     }
 
 
@@ -1308,11 +1309,9 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
         mechanism_candidates.
     """
     _require("evidence_store", "mechanism_registry", "confidence_service")
-    descriptor = None
-    for j in list(get_active_jobs()) + list(get_pending_jobs()):
-        if j.get("job_id", j.get("id")) == job_id:
-            descriptor = j
-            break
+    snapshot = _snapshot()
+    view = snapshot.get_job_detail(job_id)
+    descriptor = view.job
 
     rows = _CTX.evidence_store.get_rows_for_job(job_id)
     recent_rows = rows[-5:]
@@ -1549,8 +1548,7 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
         1. Each job budget uses environments allowed by the shared envelope.
         2. Each job's per-env budget stays within the shared quota.
         3. Each job's per-env budget stays within free capacity minus reserves.
-        4. Pool budgets stay within available units.
-        5. Implied active-job swaps stay within the swap budget B_t.
+        4. Implied active-job swaps stay within the swap budget B_t.
 
     Budgets are PERMISSIVE upper bounds that overlap across jobs (see
     allocate_budget_book), so each is validated as a per-job cap, NOT a
@@ -1565,7 +1563,6 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
             "reserves": {env_key: int}, "rationale": str}. Each slice is
             {"job_id", "env_budget": {env_key: gpus},
             "pool_budget": {env_key: {instance_type: units}},
-            "allowed_actions", "strategy_hint", "canary_cap",
             "priority_score", "notes"}.
 
     Returns:
@@ -1813,7 +1810,7 @@ def required_throughput_enumerator(job_features: dict[str, Any]) -> float:
     Returns:
         Required throughput in tokens/sec.
     """
-    job_type = _job_mode(job_features)
+    job_type = job_features["kind"]
     headroom = float(job_features.get("headroom_factor", 1.5))
     if job_type == "batch":
         budget = float(job_features.get("total_token_budget", 0.0))
@@ -2104,7 +2101,7 @@ def size_ladder(
     prediction_rejections: list[dict[str, str]] = []
 
     def _predict_fixed_rank(
-        rank: RankSpec,
+        rank: RankPlanningView,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
         payload = _rank_prediction_payload(rank, job_features)
         memory_fit = target_memory_fit({**payload["job_features"], **payload["job_config"]})
@@ -2119,10 +2116,10 @@ def size_ladder(
                 "instance=%s tp=%s pp=%s dp=%d error=%s",
                 payload["job_config"].get("model_id") or payload["job_features"].get("model_id"),
                 payload["job_features"].get("gpu_type") or payload["job_config"].get("gpu_type"),
-                rank.config.get("instance_type"),
-                rank.config.get("tp"),
-                rank.config.get("pp"),
-                rank.max_chains,
+                payload["job_config"].get("instance_type"),
+                rank.placement.tensor_parallelism,
+                rank.placement.pipeline_parallelism,
+                rank.placement.max_chains,
                 reason,
             )
             physical_rejections.append(reason)
@@ -3432,10 +3429,11 @@ def compute_eig(candidate_ladder: dict[str, Any]) -> float:
 
 
 def _switch_pricing_map() -> dict:
-    resource_map = getattr(_CTX, "resource_map", None)
-    if resource_map is not None and hasattr(resource_map, "switch_pricing_map"):
-        return resource_map.switch_pricing_map(get_resource_map())
-    return {}
+    return {
+        key: {"by_instance_type": {info["instance_type"]: float(info["price_per_node_hour"])}}
+        for key, info in get_resource_map().items()
+        if info["price_per_node_hour"]
+    }
 
 
 def compute_switching_cost(
@@ -3573,7 +3571,7 @@ def _keep_baseline_sigma(
     under_service_floor = 0.0
     demand_visible = (
         predicted_basis
-        or _job_mode(job_features) != "online"
+        or job_features["kind"] != "online"
         or float(observed.get("depth_req_q") or 0.0) > 0.0
     )
     if observed_tps is not None and demand_visible:
@@ -3584,7 +3582,7 @@ def _keep_baseline_sigma(
         if required > 0:
             shortfall = min(1.0, max(0.0, 1.0 - float(observed_tps) / required))
             under_service_floor = -UNSERVED_PENALTY * max(1.0, float(priority)) * shortfall
-    if _job_mode(job_features) == "online" and float(observed.get("depth_req_q") or 0.0) <= 0:
+    if job_features["kind"] == "online" and float(observed.get("depth_req_q") or 0.0) <= 0:
         # At an empty queue, achieved throughput is offered load rather than capacity.
         observed.pop(_THROUGHPUT_OBJ, None)
     target_ref = _target_reference(job_features)
@@ -3618,13 +3616,6 @@ def _keep_baseline_sigma(
 # always optimized separately (the cost term), for both modes.
 _BATCH_OPTIMIZE_AXES: tuple[str, ...] = (_THROUGHPUT_OBJ,)
 _ONLINE_OPTIMIZE_AXES: tuple[str, ...] = ("p99_ttft_ms", "p99_tpot_ms")
-
-
-def _job_mode(job_features: dict[str, Any] | None) -> str:
-    """Normalized workload mode: 'batch' or 'online' (default)."""
-    jf = job_features or {}
-    mode = jf.get("type") or jf.get("workload_type") or jf.get("kind") or "online"
-    return "batch" if str(mode).lower() == "batch" else "online"
 
 
 def _optimize_axes_for_mode(job_mode: str) -> tuple[str, ...]:
@@ -3736,7 +3727,7 @@ def _compute_sigma(plan, finalization: bool) -> dict[str, Any]:
         job_features = _job_features_for(snapshot, job_id)
         # Per-workload-mode objective weights: batch favors throughput+cost, online
         # favors latency (get_sss_wt honors the mode; falls back to global if unset).
-        job_mode = _job_mode(job_features)
+        job_mode = job_features["kind"]
         w_t = _CTX.slow_loop.get_sss_wt(job_type=job_mode)
         w_cost = float((w_t or {}).get("cost_per_token", 0.0) or 0.0)
         assessment = action.prediction_assessment
@@ -4247,11 +4238,11 @@ def _per_job_gpu_cap(free_gpus: int, waiting_count: int, total_gpus: int) -> int
     """Footprint cap in GPUs for one job this tick.
 
     Divide free capacity among the waiting jobs, and never hand one job more
-    than _FOOTPRINT_FLEET_FRACTION of the fleet even when it waits alone.
+    than FOOTPRINT_FLEET_FRACTION of the fleet even when it waits alone.
     Generation still guarantees at least one replica of any valid geometry, so
     the cap shapes candidates without ever zeroing a job out.
     """
-    ceiling = max(1, math.ceil(_FOOTPRINT_FLEET_FRACTION * max(0, total_gpus)))
+    ceiling = max(1, math.ceil(FOOTPRINT_FLEET_FRACTION * max(0, total_gpus)))
     if free_gpus <= 0:
         return ceiling
     share = math.ceil(free_gpus / max(1, waiting_count))
@@ -5797,13 +5788,14 @@ def build_scored_candidates(
     )
     # actives/active_ids are needed by both the zero-candidate filter and the
     # Layer 3 lost-the-race widening below, so compute them unconditionally.
-    actives = [job for job in (get_active_jobs() or []) if isinstance(job, dict)]
-    active_ids = {str(job.get("job_id", job.get("id") or "")) for job in actives}
+    actives = snapshot.active_jobs()
+    active_ids = {view.job["job_id"] for view in actives}
     if blocked_by_capacity:
         # Actives land in the blocked set too when the fleet is full - their
         # ALTERNATE frames are trivially pool-vetoed - but reclaim exists for
         # starved WAITING jobs, so drop actives from the trigger list.
         blocked_by_capacity = [jid for jid in blocked_by_capacity if str(jid) not in active_ids]
+
     # Layer 3: also treat as capacity-blocked any WAITING job that DID produce
     # candidates but whose every candidate footprint exceeds current free pool
     # capacity (the lost-the-race face reclaim previously missed). Free counts
@@ -5816,11 +5808,7 @@ def build_scored_candidates(
             )
 
     def _candidate_fits(cand: dict[str, Any]) -> bool:
-        cost = _ladder_capacity_cost(cand.get("ladder") or [], specs)
-        pool_needs = {k: v for k, v in cost.items() if isinstance(k, tuple) and k[:1] == ("pool",)}
-        if not pool_needs:
-            return True
-        return all(free_by_pool.get((k[1], k[2]), 0) >= v for k, v in pool_needs.items())
+        return _CTX.resource_map.simulate_plan_resources({"actions": [cand]}, snapshot).feasible
 
     candidates_by_waiting: dict[str, list[dict[str, Any]]] = {}
     for cand in candidates:
@@ -6166,7 +6154,7 @@ def jointly_select_placements(
         eligible_candidates.append(reclaim_entry)
 
     def footprint(candidate: dict[str, Any]) -> int:
-        return sum(_ladder_capacity_cost(candidate.get("ladder") or [], specs).values())
+        return sum(_ladder_capacity_cost(candidate.get("ladder") or []).values())
 
     def dominates(left: dict[str, Any], right: dict[str, Any]) -> bool:
         left_cost = _ladder_capacity_cost(left.get("ladder") or [], specs)
@@ -6331,16 +6319,13 @@ def jointly_select_placements(
         return fraction
 
     current_deployment_cost: dict[str, dict[tuple, int]] = {}
-    if any(isinstance(c, dict) and c.get("growth_swap") for c in candidates or []):
-        for active_job in get_active_jobs() or []:
-            if not isinstance(active_job, dict):
-                continue
-            active_jid = str(active_job.get("job_id", active_job.get("id") or ""))
-            current = _reclaim_current_rank(
-                list(active_job.get("current_ladder") or active_job.get("active_chains") or [])
-            )
-            if active_jid and current is not None:
-                current_deployment_cost[active_jid] = _ladder_capacity_cost([current], specs)
+    if any(str(c.get("type", "")).lower() == "swap" for c in candidates or []):
+        for view in snapshot.active_jobs():
+            active_jid = view.job["job_id"]
+            released = _job_capacity(active_jid)
+            current_deployment_cost[active_jid] = {
+                ("gpu", key): released[key] - info["free"] for key, info in resources.items()
+            }
 
     # Group scored candidates by job, attaching each frame's per-env GPU cost and
     # its GAIN over deferring that job. Under-target frames only avoid the defer
@@ -6352,13 +6337,8 @@ def jointly_select_placements(
         candidate_job_id = str(cand.get("job_id") or "")
         if not candidate_job_id:
             continue
-        cost = _ladder_capacity_cost(cand.get("ladder") or [], specs)
-        if cand.get("capacity_reclaim"):
-            # A reclaim shrink occupies a strict subset of the GPUs its job
-            # already holds: it consumes no free capacity this tick, and the
-            # one-per-tick reclaim cap replaces the churn swap budget B_t.
-            cost = {}
-        elif cand.get("growth_swap"):
+        cost = _ladder_capacity_cost(cand.get("ladder") or [])
+        if str(cand.get("type", "")).lower() == "swap":
             # A growth swap replaces the job's current deployment; charge only
             # the delta above what it already holds (steady-state accounting -
             # the executor owns the transition).
@@ -6703,13 +6683,13 @@ def check_feasibility(plan) -> dict[str, Any]:
     # planner defers everything because it can never establish a baseline sigma.
     typed = _as_plan(plan)
     covered = {a.job_id for a in typed.actions}
-    for job in list(get_active_jobs()):
-        jid = job.get("job_id", job.get("id"))
+    for view in _snapshot().active_jobs():
+        jid = view.job["job_id"]
         if jid and jid not in covered:
             typed.actions.append(PlanAction(job_id=str(jid), type=ActionType.KEEP))
             covered.add(jid)
-    for job in list(get_pending_jobs()):
-        jid = job.get("job_id", job.get("id"))
+    for view in _snapshot().pending_jobs():
+        jid = view.job["job_id"]
         if jid and jid not in covered:
             typed.actions.append(PlanAction(job_id=str(jid), type=ActionType.DEFER))
             covered.add(jid)
@@ -6718,52 +6698,13 @@ def check_feasibility(plan) -> dict[str, Any]:
         cluster_snapshot=_snapshot(),
         slow_state=_CTX.slow_loop.state,
     )
-    feasible = bool(getattr(result, "feasible", False))
-    violations = list(getattr(result, "violations", []))
-    # Physical-validity of each proposed config (tp*pp vs GPUs, model sharding),
-    # enforced in CODE not the prompt: a config the model cannot shard is
-    # infeasible regardless of what the C0-C7 validator checked.
-    snapshot = _snapshot()
-    for action in typed.actions:
-        if action.type in LADDER_ACTIONS and action.ladder:
-            for i, rank in enumerate(action.ladder):
-                ok_cfg, reason = config_runnable(
-                    dict(getattr(rank, "config", {}) or {}),
-                    _job_features_for(snapshot, action.job_id),
-                    gpu_type=env_gpu_type(getattr(rank, "env", None)),
-                )
-                if not ok_cfg:
-                    feasible = False
-                    violations.append(f"job {action.job_id} rank {i}: {reason}")
-    # Footprint ceiling, PLACE only: no single placement may hold more than
-    # _FOOTPRINT_FLEET_FRACTION of the fleet (koi_debug_run_v4: an 80-of-104-GPU
-    # single-job ladder validated cleanly). Swaps are exempt so an oversize
-    # legacy deployment can still be shrunk.
-    _free_gpus, fleet_total_gpus = _fleet_gpu_capacity(get_resource_map())
-    if fleet_total_gpus > 0:
-        ceiling = max(1, math.ceil(_FOOTPRINT_FLEET_FRACTION * fleet_total_gpus))
-        for action in typed.actions:
-            if action.type != ActionType.PLACE or not action.ladder:
-                continue
-            try:
-                ladder_gpus = sum(int(rank.total_gpus()) for rank in action.ladder)
-            except (TypeError, ValueError, AttributeError):
-                continue
-            if ladder_gpus > ceiling:
-                feasible = False
-                violations.append(
-                    f"job {action.job_id}: ladder holds {ladder_gpus} GPUs, above "
-                    f"the per-job footprint ceiling of {ceiling} "
-                    f"({int(_FOOTPRINT_FLEET_FRACTION * 100)}% of the "
-                    f"{fleet_total_gpus}-GPU fleet)"
-                )
     # Return BOTH keys (ok + feasible) so either planner convention reads it
     # right - check_feasibility historically used "feasible" while every other
     # validation tool uses "ok"; exposing both removes that footgun.
     return {
-        "feasible": feasible,
-        "ok": feasible,
-        "violations": violations,
+        "feasible": result.feasible,
+        "ok": result.feasible,
+        "violations": list(result.violations),
     }
 
 
@@ -6938,13 +6879,13 @@ def check_past_failure(plan, window: int = 20) -> dict[str, Any]:
                     {
                         "job_id": action.job_id,
                         "mechanism_id": mech_id,
-                        "env": list(rank.env) if rank.env else None,
+                        "placement": rank.placement.to_dict(),
                         "n": bad,
                     }
                 )
                 warnings.append(
                     f"job {action.job_id}: {bad} recent Q3/Q4 rows for "
-                    f"mechanism {mech_id} in {rank.env}"
+                    f"mechanism {mech_id} at {rank.placement.target}"
                 )
     return {"matched_failures": failures, "warnings": warnings}
 
@@ -7085,7 +7026,7 @@ def _materialize_chain_list(chain_list):
                 chain_id=chain_id,
                 config=config,
                 env=env,
-                n_replicas=int(c.get("max_chains") or 1),
+                n_replicas=rank.placement.max_chains,
             )
         )
     return out
