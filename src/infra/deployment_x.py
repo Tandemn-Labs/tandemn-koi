@@ -281,7 +281,7 @@ def materialize_launch_config(catalog: dict, gpu_type: str) -> dict:
         config["weight_dtype"] = "bfloat16"
     return config
 
-# TODO (hetarth): these helper functions were added due to the old GPU names and 
+# TODO (hetarth): these helper functions were added due to the old GPU names and
 # dictionaries. Revisit after db is fully migrated
 def _per_gpu_model_value(value, gpu_type, field):
     if not isinstance(value, list):
@@ -317,7 +317,6 @@ def _hardware_x(hardware, gpu_type):
     gpu = _gpu(hardware, gpu_type)
     out = {key: gpu[key] for key in _GPU_FIELDS if key in gpu and not _is_missing_x_value(gpu[key])}
     out["gpu_mem_gb"] = float(gpu["memory_mib_each"]) / 1024
-    out["gpu_per_node"] = gpu["count"]
     cards = hardware.get("network", {}).get("network_cards", [])
     if cards:
         out["internode_bandwidth_gbps"] = max(float(card["peak_bandwidth_gbps"]) for card in cards)
