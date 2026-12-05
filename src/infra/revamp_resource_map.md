@@ -818,7 +818,7 @@ I need some changes to be done here
 - Removing PlanAction.user_id, there is no user_id here.
 - Replace physical placement through env with something that creates a Placement Object that is similar to the Placement Table in the schema
 - The n_replicas is not something we should continue with - we must specify min/max replicas and go ahead from there.
-- Keep planning/evidence metadata in memory on RankSpec during this PR. The evidence-row PR will separate placement and evidence metadata and align their field names, types, and ownership with placement and master_table.
+- Replace RankSpec directly with RankPlanningView: Placement owns deployment intent (including named launch settings and routing), resource_state holds the TDCP observation, and RankPlanningMetadata holds predictions and annotations. SQL loading maps intent fields explicitly. Evidence persistence remains in the evidence-row PR.
 
 For agent and agent tools, everywhere there is a RED, there should be a BLUE emoji i.e. the frozen snapshot should be the one that is referred and not re-called to fetch the latest resource map again.
 

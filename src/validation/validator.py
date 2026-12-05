@@ -30,13 +30,15 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.config.policy import MODEL_MAX_TP, SUPPORTED_EP, load_config_policy
+from src.config.hyperparameters import FOOTPRINT_FLEET_FRACTION
+from src.config.policy import MODEL_MAX_TP, load_config_policy
 from src.core.models import (
     LADDER_ACTIONS,
     REQUIRED_JOB_STATE,
     SWAP_BUDGET_ACTIONS,
     ActionType,
     Mechanism,
+    Placement,
     Plan,
 )
 from src.infra.deployment_x import materialize_launch_config
@@ -149,13 +151,15 @@ class Validator:
         by: dict[str, list[str]] = {}
 
         # C0 - structure. Must hold before anything else can be trusted.
-        typed, c0 = self._check_structure(plan)
+        typed, c0 = self._check_structure(plan, cluster_snapshot)
         if c0:
             by["C0"] = c0
             return self._result(by)
         assert typed is not None
 
-        states = self._job_states(cluster_snapshot)
+        states = (
+            cluster_snapshot.get_canonical_job_states() if cluster_snapshot is not None else None
+        )
 
         self._record(by, "C1", self._check_state(typed, states))
         self._record(by, "C2", self._check_coverage(typed, states))
@@ -172,10 +176,12 @@ class Validator:
     # ----- C0 structure -----
 
     @staticmethod
-    def _check_structure(plan) -> tuple[Plan | None, list[str]]:
+    def _check_structure(plan, snapshot=None) -> tuple[Plan | None, list[str]]:
         """Coerce to a typed Plan and reject duplicate job actions."""
         try:
-            typed = plan if isinstance(plan, Plan) else Plan.from_raw(plan, tick=0)
+            typed = Plan.from_raw(
+                plan, tick=0, job_kinds=snapshot.job_kinds() if snapshot is not None else None
+            )
         except (ValueError, TypeError) as exc:
             return None, [f"C0 structure: plan does not parse ({exc})"]
 
@@ -627,7 +633,7 @@ class Validator:
         ranks = list(action.ladder or [])
         if not ranks:
             return []
-        explicit_share = any(rank.rank_traffic_share is not None for rank in ranks)
+        explicit_share = any(rank.placement.rank_traffic_share is not None for rank in ranks)
         assessment = getattr(action, "prediction_assessment", None) or {}
         if assessment.get("kind") == "exploratory" and not explicit_share and len(ranks) == 1:
             return []
@@ -642,7 +648,7 @@ class Validator:
         violations: list[str] = []
         shares: list[float] = []
         for index, rank in enumerate(ranks):
-            share = cls._finite_number(rank.rank_traffic_share)
+            share = cls._finite_number(rank.placement.rank_traffic_share)
             if share is None or share <= 0.0 or share > 1.0:
                 violations.append(
                     f"{prefix} rank {index} rank_traffic_share must be finite and in (0, 1]"
@@ -941,119 +947,7 @@ class Validator:
         )
 
     @staticmethod
-    def _job_states(snapshot) -> dict[str, str] | None:
-        """Map job_id -> semantic state from the snapshot, or None.
-
-        Prefers an explicit job_states() accessor; otherwise infers active
-        jobs as 'running' and pending jobs as 'waiting'. None means the
-        snapshot exposes no inventory, so existence/state/coverage are skipped.
-        """
-        if snapshot is None:
-            return None
-        if hasattr(snapshot, "job_states"):
-            return dict(snapshot.job_states())
-        states: dict[str, str] = {}
-        has_any = False
-        if hasattr(snapshot, "active_jobs_summary"):
-            has_any = True
-            for j in snapshot.active_jobs_summary():
-                states[j.get("job_id", j.get("id"))] = j.get("state", "running")
-        if hasattr(snapshot, "pending_jobs_summary"):
-            has_any = True
-            for j in snapshot.pending_jobs_summary():
-                states[j.get("job_id", j.get("id"))] = j.get("state", "waiting")
-        return states if has_any else None
-
-    @staticmethod
     def _active_job_ids(snapshot) -> set[str]:
-        if snapshot is None or not hasattr(snapshot, "active_jobs_summary"):
-            return set()
-        return {j.get("job_id", j.get("id")) for j in snapshot.active_jobs_summary()}
-
-    @staticmethod
-    def _resources(snapshot) -> dict[str, Any] | None:
-        """The snapshot's per-env capacity table (env_key -> {free, total, ...})."""
         if snapshot is None:
-            return None
-        if hasattr(snapshot, "resources_summary"):
-            return snapshot.resources_summary()
-        return getattr(snapshot, "resources", None)
-
-    def _requested_gpus_by_env(
-        self,
-        typed: Plan,
-        resources: dict[str, Any] | None = None,
-    ) -> dict[str, int]:
-        """Reserved GPU footprint per env for ladder-bearing actions."""
-        requested: dict[str, int] = {}
-        for action in typed.actions:
-            if action.type not in LADDER_ACTIONS:
-                continue
-            for rank in action.ladder or []:
-                env_key = self._env_key(rank.env)
-                requested[env_key] = requested.get(env_key, 0) + self._rank_footprint(
-                    rank, resources
-                )
-        return requested
-
-    def _requested_capacity(
-        self,
-        typed: Plan,
-        resources: dict[str, Any],
-    ) -> tuple[dict[str, int], dict[tuple[str, str], dict[str, int]]]:
-        resource_map = self.resource_map
-        if resource_map is not None and hasattr(resource_map, "requested_capacity"):
-            return resource_map.requested_capacity(typed, resources)
-        return self._requested_gpus_by_env(typed, resources), {}
-
-    def _rank_footprint(self, rank, resources: dict[str, Any] | None) -> int:
-        engine_gpus, _ = self._rank_engine_gpus(rank)
-        if engine_gpus is None:
-            return 0
-        resource_map = self.resource_map
-        if resource_map is not None and hasattr(resource_map, "rank_capacity_footprint"):
-            try:
-                return int(resource_map.rank_capacity_footprint(rank, resources))
-            except (TypeError, ValueError):
-                pass
-        return int(rank.max_chains) * engine_gpus
-
-    def _rank_allocation_summary(
-        self,
-        rank,
-        resources: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any], str | None]:
-        resource_map = self.resource_map
-        if resource_map is not None and hasattr(resource_map, "rank_allocation_summary"):
-            try:
-                return dict(resource_map.rank_allocation_summary(rank, resources)), None
-            except (TypeError, ValueError) as exc:
-                return {}, str(exc)
-        engine_gpus, error = self._rank_engine_gpus(rank)
-        if error or engine_gpus is None:
-            return {}, error
-        return {
-            "allocation_kind": "gpu",
-            "instance_type": None,
-            "gpus_per_unit": engine_gpus,
-            "capacity_per_replica": engine_gpus,
-            "engine_gpus": engine_gpus,
-        }, None
-
-    @staticmethod
-    def _rank_engine_gpus(rank) -> tuple[int | None, str | None]:
-        try:
-            return rank.gpus_per_chain(), None
-        except (TypeError, ValueError):
-            cfg = rank.config or {}
-            if cfg.get("gpu_count") is not None:
-                return None, "gpu_count must be a positive integer"
-            if cfg.get("count") is not None:
-                return None, "count must be a positive integer"
-            return None, "tp and pp must be positive integers"
-
-    @staticmethod
-    def _env_key(env) -> str:
-        if isinstance(env, (tuple, list)):
-            return "|".join(str(part) for part in env)
-        return str(env)
+            return set()
+        return {view.job["job_id"] for view in snapshot.active_jobs()}
