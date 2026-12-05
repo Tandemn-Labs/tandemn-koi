@@ -286,7 +286,7 @@ class Placement:
         return self.cluster_id, self.pool_id, self.node_type_id
 
     def __post_init__(self) -> None:
-        # Business Logic- 
+        # Business Logic-
         # positive chain counts and min_chains ≤ max_chains
         if self.role not in KNOWN_ROLES:
             raise ValueError("only aggregate ranks are supported")

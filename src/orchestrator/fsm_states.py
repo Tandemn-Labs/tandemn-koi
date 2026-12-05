@@ -1436,7 +1436,8 @@ class TickRunner:
                     "last_queue_depth": float(previous.get("last_queue_depth") or 0.0),
                 }
                 self._health_state[jid] = copy.deepcopy(entry)
-                job["health"] = copy.deepcopy(entry)
+                # TODO (hetarth): why is this deepcopy needed?
+                ctx.cluster_snapshot.job_intents[jid].job["health"] = copy.deepcopy(entry)
                 job["recent_failures"] = entry["unhealthy_ticks"]
                 health[jid] = copy.deepcopy(entry)
                 continue
@@ -1483,7 +1484,8 @@ class TickRunner:
                 "last_queue_depth": current_depth,
             }
             self._health_state[jid] = copy.deepcopy(entry)
-            job["health"] = copy.deepcopy(entry)
+            # TODO (hetarth): why is deepcopy needeD?
+            ctx.cluster_snapshot.job_intents[jid].job["health"] = copy.deepcopy(entry)
             job["recent_failures"] = streak
             health[jid] = copy.deepcopy(entry)
         return health
@@ -2046,9 +2048,9 @@ class TickRunner:
 
     def _active_job_ids(self, ctx: TickContext) -> set:
         snapshot = ctx.cluster_snapshot
-        if snapshot is None or not hasattr(snapshot, "active_jobs_summary"):
+        if snapshot is None:
             return set()
-        return {j.get("job_id", j.get("id")) for j in snapshot.active_jobs_summary()}
+        return {view.job["job_id"] for view in snapshot.active_jobs()}
 
     def _active_job_count(self, ctx: TickContext) -> int:
         return len(self._active_job_ids(ctx))
@@ -2071,14 +2073,10 @@ class TickRunner:
 
         actions: list[PlanAction] = []
         if snapshot is not None:
-            for j in getattr(snapshot, "active_jobs_summary", list)() or []:
-                actions.append(
-                    PlanAction(job_id=j.get("job_id", j.get("id")), type=ActionType.KEEP)
-                )
-            for j in getattr(snapshot, "pending_jobs_summary", list)() or []:
-                actions.append(
-                    PlanAction(job_id=j.get("job_id", j.get("id")), type=ActionType.DEFER)
-                )
+            for view in snapshot.active_jobs():
+                actions.append(PlanAction(job_id=view.job["job_id"], type=ActionType.KEEP))
+            for view in snapshot.pending_jobs():
+                actions.append(PlanAction(job_id=view.job["job_id"], type=ActionType.DEFER))
         return Plan(tick=ctx.tick, actions=actions, tick_rationale="safe keep-all fallback")
 
 

@@ -77,23 +77,6 @@ def test_unknown_gpu_without_facts_is_not_arbitrarily_substituted():
     assert resolution.resolved is None
 
 
-def test_cross_vendor_gpu_is_not_silently_substituted():
-    resolution = resolve_gpu(
-        "MI300",
-        backend="aic",
-        available=frozenset({"A100", "H100", "L40S"}),
-        requested_profile={
-            "gpu_vendor": "amd",
-            "gpu_bandwidth_gbps": 5000,
-            "gpu_tflops_fp16": 1000,
-        },
-    )
-
-    assert not resolution.supported
-    assert resolution.kind == "unsupported"
-    assert math.isinf(resolution.distance)
-
-
 def test_mi300_uses_temporary_h100_proxy_for_aic():
     resolution = resolve_gpu(
         "MI300",

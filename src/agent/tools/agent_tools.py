@@ -1484,16 +1484,15 @@ def allocate_budget_book() -> dict[str, Any]:
     _require("slow_loop")
     resources = get_resource_map()
     envelope = get_user_envelopes()
-    pending = list(get_pending_jobs())
-    active = list(get_active_jobs())
-    pending_ids = {j.get("job_id", j.get("id")) for j in pending}
-    active_ids = {j.get("job_id", j.get("id")) for j in active}
-    by_id = {j.get("job_id", j.get("id")): j for j in pending + active}
-    free_env = {_env_key(env): int(info.get("free", 0)) for env, info in resources.items()}
-    free_pools = {env: dict(pools) for env, pools in _pool_budget_by_env(resources).items()}
-    allowed = {_env_key(env) for env in envelope.get("allowed_envs", free_env.keys())}
-    denied = {_env_key(env) for env in envelope.get("denied_envs", [])}
-    quota = {_env_key(e): int(n) for e, n in envelope.get("hard_quota", {}).items()}
+    pending = _snapshot().pending_jobs()
+    active = _snapshot().active_jobs()
+    pending_ids = {view.job["job_id"] for view in pending}
+    active_ids = {view.job["job_id"] for view in active}
+    by_id = {view.job["job_id"]: view for view in pending + active}
+    free_env = {target_key(env): int(info.get("free", 0)) for env, info in resources.items()}
+    allowed = {target_key(env) for env in envelope.get("allowed_envs", free_env.keys())}
+    denied = {target_key(env) for env in envelope.get("denied_envs", [])}
+    quota = {target_key(e): int(n) for e, n in envelope.get("hard_quota", {}).items()}
     priorities = get_priority()
     job_budgets: dict[str, dict[str, Any]] = {}
 
@@ -1511,11 +1510,7 @@ def allocate_budget_book() -> dict[str, Any]:
                 cap = min(cap, quota[env])
             if cap > 0:
                 env_budget[env] = cap
-        pool_budget = {
-            env: dict(free_pools.get(env, {})) for env in env_budget if free_pools.get(env)
-        }
-
-        is_pending = job_id in pending_ids or job.get("status") == "waiting"
+        is_pending = job_id in pending_ids or job.get("status") == "queued"
         is_active = job_id in active_ids or job.get("status") == "running"
         job_budgets[job_id] = {
             "slice_id": job_id,
@@ -1898,7 +1893,7 @@ def _model_catalog_for(model_id: Any, *, snapshot=None) -> dict[str, Any]:
     if not model_id:
         return {}
     snapshot = snapshot if snapshot is not None else _snapshot()
-    return copy.deepcopy(snapshot.model_catalogs.get(str(model_id), {}))
+    return snapshot.model_catalog(str(model_id))
 
 
 def _model_num_layers(catalog: dict[str, Any], job_features: dict[str, Any] | None) -> int | None:
@@ -2655,7 +2650,7 @@ def get_applicable_mechanisms(
 ) -> list[dict[str, Any]]:
     """Return exact and partial mechanisms for one concrete candidate rank."""
     _require("mechanism_registry", "confidence_service")
-    typed_rank = RankSpec.from_dict(rank)
+    typed_rank = RankPlanningView.from_dict(rank)
     context = _rank_mechanism_context(typed_rank, job_features)
     return _mechanism_briefs(_CTX.mechanism_registry.find_applicable(context))
 
@@ -3028,7 +3023,7 @@ def _attach_peak_multiturn_stress(action: dict[str, Any], job_features: dict[str
         samples: list[tuple[int, dict]] = []
         completed_requests = 0
         for raw_rank in action.get("ladder") or []:
-            rank = RankSpec.from_dict(raw_rank)
+            rank = RankPlanningView.from_dict(raw_rank)
             payload = _rank_prediction_payload(rank, job_features)
             pred = _predict_outcome_core(
                 payload["job_config"],
