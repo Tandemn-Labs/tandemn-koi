@@ -49,25 +49,27 @@ class FleetGpuCapacitySmokeTests(unittest.TestCase):
 
 class CapCompositeRanksSmokeTests(unittest.TestCase):
     def _rank(self, gpus: int, replicas: int) -> dict:
-        return {"config": {"gpu_count": gpus}, "n_replicas": replicas}
+        return {"config": {"gpu_count": gpus}, "min_chains": replicas, "max_chains": replicas}
 
     def test_first_rank_is_shrunk_to_fit_the_cap(self):
         ranks = [self._rank(8, 5), self._rank(8, 2), self._rank(4, 2)]
         capped = agent_tools._cap_composite_ranks(ranks, 32)
-        self.assertEqual([(r["config"]["gpu_count"], r["n_replicas"]) for r in capped], [(8, 4)])
+        self.assertEqual([(r["config"]["gpu_count"], r["max_chains"]) for r in capped], [(8, 4)])
+        self.assertEqual(capped[0]["min_chains"], 4)
 
     def test_later_ranks_fill_remaining_room(self):
         ranks = [self._rank(8, 5), self._rank(8, 2), self._rank(4, 2)]
         capped = agent_tools._cap_composite_ranks(ranks, 48)
         self.assertEqual(
-            [(r["config"]["gpu_count"], r["n_replicas"]) for r in capped],
+            [(r["config"]["gpu_count"], r["max_chains"]) for r in capped],
             [(8, 5), (8, 1)],
         )
 
     def test_inputs_are_not_mutated(self):
         ranks = [self._rank(8, 5)]
         agent_tools._cap_composite_ranks(ranks, 16)
-        self.assertEqual(ranks[0]["n_replicas"], 5)
+        self.assertEqual(ranks[0]["max_chains"], 5)
+        self.assertEqual(ranks[0]["min_chains"], 5)
 
 
 class RankTrafficShareFallbackSmokeTests(unittest.TestCase):
@@ -140,7 +142,7 @@ def _growth_swap(job_id: str, replicas: int, tagged: bool = True) -> dict:
                 "role": "aggregate",
                 "env": ENV.split("|"),
                 "config": {"instance_type": "p5", "gpu_count": 8, "tp": 8, "pp": 1},
-                "n_replicas": replicas,
+                "max_chains": replicas,
             }
         ],
         "target_tps": 100.0,

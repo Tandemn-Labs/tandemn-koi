@@ -1,6 +1,7 @@
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 
 from src.agent.tools import agent_tools
 from src.core.candidate_graph import CandidateGraph
@@ -154,50 +155,88 @@ class _RecordingSurrogate:
 
 
 class AgentToolsSmokeTests(unittest.TestCase):
+    def setUp(self):
+        binding = patch.object(agent_tools._CTX, "cluster_snapshot", _Snapshot())
+        binding.start()
+        self.addCleanup(binding.stop)
+
     def test_rank_prediction_payload_attaches_allocation_price(self):
-        class PricedResourceMap(_ResourceMap):
-            def resources_summary(self):
-                resources = super().resources_summary()
-                resources["reserved|aws|us-east-1|use1-az1|H100"]["pools"][0][
-                    "price_per_instance_hour"
-                ] = 55.04
-                return resources
-
-            def rank_allocation_summary(self, rank, resources=None):
-                summary = super().rank_allocation_summary(rank, resources)
-                summary["price_per_unit_hour"] = 55.04
-                return summary
-
-        saved = agent_tools._CTX.resource_map
-        try:
-            agent_tools._CTX.resource_map = PricedResourceMap()
-            rank = RankSpec.from_dict(
-                {
-                    "role": "aggregate",
-                    "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                    "config": {
-                        "instance_type": "p5.48xlarge",
-                        "gpu_count": 8,
-                        "tp": 8,
-                        "pp": 1,
-                    },
-                    "n_replicas": 3,
-                }
+        manager = ResourceMapManager()
+        catalogs = _ResourceMap()
+        resources = catalogs.resources_summary()
+        env = "reserved|aws|us-east-1|use1-az1|H100"
+        resources[env]["pools"][0].update(price_per_instance_hour=55.04, free=8)
+        snapshot = _Snapshot(resources)
+        rank = RankSpec.from_dict(
+            {
+                "role": "aggregate",
+                "env": env.split("|"),
+                "config": {"instance_type": "p5.48xlarge", "gpu_count": 8, "tp": 8, "pp": 1},
+                "max_chains": 1,
+            }
+        )
+        features = {
+            "model_id": "Qwen/Qwen2.5-72B-Instruct",
+            "request_arrival_rate": 1.0,
+            "isl_token_avg": 100,
+            "osl_token_avg": 100,
+        }
+        with (
+            patch.multiple(
+                agent_tools._CTX,
+                resource_map=manager,
+                cluster_snapshot=snapshot,
+                surrogate=_RecordingSurrogate(),
+                candidate_graph=object(),
+                dro=_DRO(),
+            ),
+            patch.object(
+                manager, "resources_summary", side_effect=AssertionError("fresh resource read")
+            ) as read,
+            patch.object(
+                manager, "snapshot", side_effect=AssertionError("snapshot refresh")
+            ) as refresh,
+            patch.object(
+                manager, "model_catalog", side_effect=AssertionError("fresh model read")
+            ) as model_read,
+            patch.object(
+                manager, "hardware_catalog", side_effect=AssertionError("fresh hardware read")
+            ) as hardware_read,
+        ):
+            payload = agent_tools._rank_prediction_payload(rank, features)
+            sized = agent_tools.size_ladder([rank.to_dict()], features, target_tps=100)
+            pricing = agent_tools._switch_pricing_map()
+            simulation = agent_tools.simulate_allocation(
+                {"actions": [{"job_id": "job_1", "type": "place", "ladder": [rank.to_dict()]}]}
             )
-
-            payload = agent_tools._rank_prediction_payload(
-                rank,
-                {
-                    "model_id": "Qwen/Qwen2.5-72B-Instruct",
-                    "request_arrival_rate": 1.0,
-                    "isl_token_avg": 100,
-                    "osl_token_avg": 100,
-                },
-            )
-        finally:
-            agent_tools._CTX.resource_map = saved
-
+            read.assert_not_called()
+            refresh.assert_not_called()
+            model_read.assert_not_called()
+            hardware_read.assert_not_called()
         self.assertEqual(payload["job_config"]["price_per_hour"], 55.04)
+        self.assertEqual(payload["job_config"]["gpu_mem_gb"], 80)
+        self.assertEqual(payload["job_config"]["model_params_b"], 70)
+        self.assertEqual(len(sized["ranks"]), 1)
+        self.assertEqual(pricing[env]["by_instance_type"]["p5.48xlarge"], 55.04)
+        self.assertEqual(simulation[env]["free_after"], 0)
+        self.assertEqual(resources[env]["free"], 8)
+        self.assertEqual(resources[env]["pools"][0]["free"], 8)
+
+    def test_resource_tools_require_a_snapshot_each_tick(self):
+        manager = Mock()
+        with patch.object(agent_tools._CTX, "resource_map", manager):
+            agent_tools._CTX.cluster_snapshot = None
+            with self.assertRaisesRegex(RuntimeError, "cluster_snapshot"):
+                agent_tools.get_resource_map()
+            snapshot = _Snapshot({})
+            agent_tools.bind_tools(cluster_snapshot=snapshot)
+            self.assertIs(agent_tools._snapshot(), snapshot)
+            self.assertEqual(agent_tools.get_resource_map(), {})
+            agent_tools.reset_tick_caches()
+            with self.assertRaisesRegex(RuntimeError, "cluster_snapshot"):
+                agent_tools.get_resource_map()
+            manager.snapshot.assert_not_called()
+            manager.resources_summary.assert_not_called()
 
     def test_set_new_mechanisms_uses_canonical_validation(self):
         xv = Edge("tp->kv_cache_util", "tp", "kv_cache_util", "X", "V")
@@ -391,7 +430,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                         "H100",
                     ],
                     "config": {"tp": 1, "pp": 1, "gpu_count": 1},
-                    "n_replicas": 4,
+                    "max_chains": 4,
                 },
                 {
                     "type": "online",
@@ -537,6 +576,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools.bind_tools(
                 resource_map=MixedResourceMap(),
+                cluster_snapshot=_Snapshot(MixedResourceMap().resources_summary()),
                 surrogate=object(),
                 candidate_graph=object(),
                 dro=_DRO(),
@@ -588,7 +628,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(
                 [rank["max_replicas_by_capacity"] for rank in result["per_rank"]], [4, 3]
             )
-            self.assertEqual([rank["n_replicas"] for rank in result["ranks"]], [1, 1])
+            self.assertEqual([rank["max_chains"] for rank in result["ranks"]], [1, 1])
             self.assertAlmostEqual(
                 sum(rank["rank_traffic_share"] for rank in result["ranks"]),
                 1.0,
@@ -614,7 +654,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(
                 [rank["max_replicas_by_capacity"] for rank in shared["per_rank"]], [3, 2]
             )
-            self.assertEqual([rank["n_replicas"] for rank in shared["ranks"]], [1, 1])
+            self.assertEqual([rank["max_chains"] for rank in shared["ranks"]], [1, 1])
         finally:
             agent_tools._rank_prediction_payload = saved_payload
             agent_tools._predict_outcome_core = saved_predict
@@ -665,6 +705,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools.bind_tools(
                 resource_map=ResourceMap(),
+                cluster_snapshot=_Snapshot(ResourceMap().resources_summary()),
                 surrogate=FailingSurrogate(),
                 candidate_graph=object(),
                 dro=_DRO(),
@@ -698,7 +739,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         self.assertEqual(result["ranks"], [])
         self.assertEqual(result["candidate_kind"], "rejected")
         self.assertEqual(result["failure_status"], "physical_no_fit")
-        self.assertEqual(result["per_rank"][0]["n_replicas"], 0)
+        self.assertEqual(result["per_rank"][0]["max_chains"], 0)
         self.assertEqual(result["per_rank"][0]["failure_status"], "physical_no_fit")
         self.assertIn(
             "AIC memory preflight no-fit", result["per_rank"][0]["physical_violations"][0]
@@ -815,7 +856,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 setattr(agent_tools._CTX, name, value)
 
         self.assertEqual(len(result["ranks"]), 1)
-        self.assertEqual(result["ranks"][0]["n_replicas"], 1)
+        self.assertEqual(result["ranks"][0]["max_chains"], 1)
         self.assertEqual(result["candidate_kind"], "exploratory")
         self.assertEqual(result["failure_status"], "unsupported_prediction")
         self.assertEqual(result["per_rank"][0]["failure_status"], "unsupported_prediction")
@@ -834,7 +875,6 @@ class AgentToolsSmokeTests(unittest.TestCase):
     def test_score_one_frame_reports_invalid_config_before_prediction(self):
         result = agent_tools._score_one_frame(
             "job",
-            "user",
             "slice",
             {
                 "role": "aggregate",
@@ -873,6 +913,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools.bind_tools(
                 resource_map=EmptyResourceMap(),
+                cluster_snapshot=_Snapshot(EmptyResourceMap().resources_summary()),
                 surrogate=UnusedSurrogate(),
                 candidate_graph=object(),
                 dro=_DRO(),
@@ -1145,13 +1186,15 @@ class AgentToolsSmokeTests(unittest.TestCase):
             tick=1,
             resources=resources,
             active_jobs=[],
-            pending_jobs=[{"job_id": "job_1", "user_id": "usr_test", "status": "waiting"}],
+            pending_jobs=[
+                {"job_id": "job_1", "status": "waiting"},
+                {"job_id": "job_2", "status": "waiting"},
+            ],
+            model_catalogs={},
+            hardware_catalog={},
         )
 
         class BudgetResourceMap(ResourceMapManager):
-            def __init__(self):
-                super().__init__(user_id="usr_test")
-
             def snapshot(self):
                 return snapshot
 
@@ -1167,7 +1210,6 @@ class AgentToolsSmokeTests(unittest.TestCase):
             for name in (
                 "resource_map",
                 "slow_loop",
-                "user_registry",
                 "user_envelopes",
                 "validated_budget_book",
                 "cluster_snapshot",
@@ -1176,21 +1218,25 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools._CTX.resource_map = BudgetResourceMap()
             agent_tools._CTX.slow_loop = SlowLoop()
-            agent_tools._CTX.user_registry = None
             agent_tools._CTX.user_envelopes = None
             agent_tools._CTX.cluster_snapshot = snapshot
             book = agent_tools.allocate_budget_book()
             slice_ = book["job_budgets"]["job_1"]
 
             self.assertEqual(
+                agent_tools.get_user_envelopes(),
+                {"allowed_envs": [env], "denied_envs": [], "hard_quota": {env: 16}},
+            )
+            for job_budget in book["job_budgets"].values():
+                self.assertNotIn("user_id", job_budget)
+                self.assertEqual(job_budget["env_budget"], {env: 16})
+            self.assertEqual(
                 slice_["pool_budget"][env],
                 {"g6e.xlarge": 4, "g6e.12xlarge": 3},
             )
             self.assertTrue(agent_tools.validate_budget_book(book)["ok"])
 
-            legacy_book = {
-                "job_budgets": {"job_1": {"user_id": "usr_test", "env_budget": {env: 16}}}
-            }
+            legacy_book = {"job_budgets": {"job_1": {"env_budget": {env: 16}}}}
             legacy_result = agent_tools.validate_budget_book(legacy_book)
             self.assertFalse(legacy_result["ok"])
             self.assertTrue(
@@ -1200,7 +1246,6 @@ class AgentToolsSmokeTests(unittest.TestCase):
             split_book = {
                 "job_budgets": {
                     job_id: {
-                        "user_id": "usr_test",
                         "env_budget": {env: 8},
                         "pool_budget": {env: {"g6e.12xlarge": 2}},
                     }
@@ -1209,6 +1254,12 @@ class AgentToolsSmokeTests(unittest.TestCase):
             }
             split_result = agent_tools.validate_budget_book(split_book)
             self.assertTrue(split_result["ok"])
+
+            unknown_target = agent_tools.validate_budget_book(
+                {"job_budgets": {"job_1": {"env_budget": {"missing-env": 0}}}}
+            )
+            self.assertFalse(unknown_target["ok"])
+            self.assertIn("job job_1: env missing-env is not allowed", unknown_target["violations"])
 
             action = PlanAction.from_dict(
                 {
@@ -1224,7 +1275,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                                 "tp": 2,
                                 "pp": 1,
                             },
-                            "n_replicas": 4,
+                            "max_chains": 4,
                         }
                     ],
                 }
@@ -1255,6 +1306,8 @@ class AgentToolsSmokeTests(unittest.TestCase):
                     {
                         "role": "aggregate",
                         "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
+                        "min_chains": 1,
+                        "max_chains": 2,
                         "config": {
                             "instance_type": "p5.48xlarge",
                             "gpu_count": 1,
@@ -1288,7 +1341,10 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(job_config["gpu_mem_gb"], 80)
             self.assertEqual(job_config["gpu_bandwidth_gbps"], 3350)
             self.assertEqual(job_config["interconnect_type"], "efa")
-            self.assertEqual(job_config["dp"], 1)
+            self.assertEqual(job_config["dp"], 2)
+            self.assertEqual(job_config["gpu_count"], 1)
+            self.assertEqual(result["ranks"][0]["min_chains"], 1)
+            self.assertEqual(result["ranks"][0]["max_chains"], 2)
             self.assertEqual(job_features["gpu_type"], "H100")
             self.assertEqual(job_features["market"], "reserved")
             self.assertEqual(job_features["cloud"], "aws")
@@ -1463,7 +1519,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                         "role": "aggregate",
                         "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                         "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                        "n_replicas": 1,
+                        "max_chains": 1,
                     }
                 ],
             }
@@ -1586,6 +1642,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             )
             brief = agent_tools.get_job_brief("job_1")
 
+            self.assertNotIn("user_id", brief)
             self.assertEqual(brief["job_features"]["model_id"], "meta-llama/Llama-3.1-8B-Instruct")
             self.assertEqual(brief["model_catalog"]["model_params_b"], 70.0)
             self.assertNotIn("model_params_b", brief["job_features"])
@@ -1594,6 +1651,21 @@ class AgentToolsSmokeTests(unittest.TestCase):
         finally:
             for name, value in saved.items():
                 setattr(agent_tools._CTX, name, value)
+
+    def test_switch_cost_adapter_uses_maximum_chain_count(self):
+        rank = RankSpec(
+            role="aggregate",
+            env=("reserved", "aws", "r1", "z1", "H100"),
+            config={"tp": 1, "pp": 1},
+            min_chains=1,
+            max_chains=3,
+            chain_id="rank-shape",
+        )
+        for value in (rank, rank.to_dict()):
+            chain = agent_tools._materialize_chain_list([value])[0]
+            self.assertEqual(chain.n_replicas, 3)
+            self.assertEqual(chain.chain_id, "rank-shape")
+            self.assertIs(agent_tools._materialize_chain_list([chain])[0], chain)
 
     def test_stamp_plan_predictions_writes_raw_rank_predictions(self):
         saved = {
@@ -1607,6 +1679,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 dro=_DRO(),
             )
             snapshot = _Snapshot()
+            agent_tools._CTX.cluster_snapshot = None
             plan = agent_tools.stamp_plan_predictions(
                 {
                     "actions": [
@@ -1619,7 +1692,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                                     "role": "aggregate",
                                     "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
                                     "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                                    "n_replicas": 1,
+                                    "max_chains": 1,
                                 }
                             ],
                         }
@@ -1640,6 +1713,18 @@ class AgentToolsSmokeTests(unittest.TestCase):
 
 
 class _Snapshot:
+    def __init__(self, resources=None):
+        self.resources = resources if resources is not None else _ResourceMap().resources_summary()
+        catalogs = _ResourceMap()
+        self.model_catalogs = {
+            model_id: catalogs.model_catalog(model_id)
+            for model_id in ("meta-llama/Llama-3.1-8B-Instruct", "Qwen/Qwen2.5-72B-Instruct")
+        }
+        self.hardware_catalog = catalogs.hardware_catalog()
+
+    def resources_summary(self):
+        return self.resources
+
     def pending_jobs_summary(self):
         return [
             {

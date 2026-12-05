@@ -22,7 +22,6 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         harness = KoiAgentHarness.__new__(KoiAgentHarness)
         harness.llm = types.SimpleNamespace(complete=lambda _history: response)
         harness.resource_map = None
-        harness.user_registry = None
         harness.stdout_limit = 2000
         harness.k_max = 1
         harness.wall_clock_sec = 30.0
@@ -62,7 +61,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         ):
             result = SpecialistRunner(llm).run_one(
                 "job_1",
-                {"user_id": "user_1", "env_budget": {}},
+                {"env_budget": {}},
             )
 
         self.assertEqual(llm.calls, 2)
@@ -75,7 +74,6 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
     def test_specialist_accepts_valid_response_without_prediction_fields(self):
         proposal = {
             "job_id": "job_1",
-            "user_id": "user_1",
             "type": "defer",
             "ladder": [],
             "budget_utilization": {},
@@ -95,7 +93,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         ):
             result = SpecialistRunner(llm).run_one(
                 "job_1",
-                {"user_id": "user_1", "env_budget": {}},
+                {"env_budget": {}},
             )
 
         self.assertEqual(result, proposal)
@@ -103,7 +101,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
             SpecialistRunner._validate(
                 result,
                 "job_1",
-                {"user_id": "user_1", "env_budget": {}},
+                {"env_budget": {}},
             ),
             [],
         )
@@ -208,6 +206,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         }
         response = (
             "```repl\n"
+            "assert 'resource_map' not in globals()\n"
             "joint = jointly_select_placements([])\n"
             f"plan = {explicit!r}\n"
             "FINAL_VAR(plan)\n"
@@ -321,7 +320,6 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
     def test_specialist_backfills_omitted_maps_and_sole_mechanism_id(self):
         proposal = {
             "job_id": "job_1",
-            "user_id": "user_1",
             "type": "place",
             "ladder": [
                 {
@@ -333,7 +331,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                         "tp": 1,
                         "pp": 1,
                     },
-                    "n_replicas": 1,
+                    "max_chains": 1,
                 }
             ],
             "fitness": "happy",
@@ -354,7 +352,6 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         trace = AgentTrace()
         specialist = SpecialistRunner(llm, trace=trace)
         slice_ = {
-            "user_id": "user_1",
             "env_budget": {"reserved|aws|r1|z1|H100": 1},
         }
         with (
@@ -407,7 +404,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                                 "tp": 1,
                                 "pp": 1,
                             },
-                            "n_replicas": 1,
+                            "max_chains": 1,
                             "mechanism_id": "M_test",
                         }
                     ],
@@ -448,7 +445,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                         "tp": 1,
                         "pp": 1,
                     },
-                    "n_replicas": 1,
+                    "max_chains": 1,
                     "mechanism_id": "M_test",
                 }
             ],

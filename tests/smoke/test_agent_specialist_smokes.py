@@ -1,23 +1,23 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.agent.agent import KoiAgentHarness, PlanMaterializationError, SpecialistRunner
 from src.agent.tools import agent_tools
 from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import Mechanism, Plan, PlanAction, RankSpec
+from src.infra.resource_map import ClusterResourceSnapshot
 
 ENV = "reserved|aws|us-east-1|us-east-1b|L40S"
 
 
 def _slice():
-    return {"user_id": "usr_test", "env_budget": {ENV: 4}}
+    return {"env_budget": {ENV: 4}}
 
 
 def _valid_place():
     return {
         "job_id": "job_1",
-        "user_id": "usr_test",
         "type": "place",
         "ladder": [
             {
@@ -32,7 +32,7 @@ def _valid_place():
                     "pp": 1,
                     "engine_name": "vllm",
                 },
-                "n_replicas": 4,
+                "max_chains": 4,
                 "mechanism_id": "M_demo",
             }
         ],
@@ -58,6 +58,8 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
         self.assertIn("deterministic candidate builder owns alternatives and composites", prompt)
         self.assertIn("gpu_count must equal tp*pp exactly", prompt)
         self.assertIn("EP is unsupported in this version; omit it", prompt)
+        self.assertIn("keys: job_id, type, ladder", prompt)
+        self.assertNotIn("user_id", KoiAgentHarness._plan_schema_section())
 
     def test_fallback_preserves_rejected_specialist_proposal(self):
         class LLM:
@@ -78,6 +80,7 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             result = SpecialistRunner(LLM(json.dumps(rejected))).run_one("job_1", _slice())
 
             self.assertEqual(result["type"], "defer")
+            self.assertNotIn("user_id", result)
             self.assertEqual(result["fitness"], "blocked")
             self.assertEqual(result["rejected_ladder"], rejected["ladder"])
             self.assertEqual(result["rejected_proposal"]["ladder"], rejected["ladder"])
@@ -128,6 +131,8 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
         )
         action = plan.actions[0]
 
+        self.assertFalse(hasattr(action, "user_id"))
+        self.assertNotIn("user_id", action.to_dict())
         self.assertEqual(plan.tick_rationale, "Plan rationale.")
         self.assertEqual(action.rationale, "Action rationale.")
         self.assertEqual(
@@ -180,34 +185,28 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
         )
 
     def test_catalog_launch_config_is_added_after_parsing(self):
-        class ResourceMap:
-            def model_catalog(self, model_id):
-                return {
+        model_id = "Qwen/Qwen2.5-7B-Instruct"
+        snapshot = ClusterResourceSnapshot(
+            1,
+            {},
+            [],
+            [{"job_id": "job_1", "job_features": {"model_id": model_id}}],
+            model_catalogs={
+                model_id: {
                     "model_id": model_id,
                     "max_num_seq": [{"gpu_type": "L40S", "value": 128}],
                     "max_num_batched_tokens": [{"gpu_type": "L40S", "value": 4096}],
                     "block_size": [{"gpu_type": "L40S", "value": 16}],
                     "gpu_mem_util": 0.9,
                 }
-
+            },
+            hardware_catalog={},
+        )
         plan = Plan.from_raw({"actions": [_valid_place()]}, tick=1)
         harness = KoiAgentHarness.__new__(KoiAgentHarness)
-        harness.resource_map = ResourceMap()
-        harness._materialize_launch_configs(
-            plan,
-            type(
-                "Snapshot",
-                (),
-                {
-                    "pending_jobs_summary": lambda self: [
-                        {
-                            "job_id": "job_1",
-                            "job_features": {"model_id": "Qwen/Qwen2.5-7B-Instruct"},
-                        }
-                    ]
-                },
-            )(),
-        )
+        harness.resource_map = Mock()
+        harness._materialize_launch_configs(plan, snapshot)
+        harness.resource_map.model_catalog.assert_not_called()
 
         config = plan.actions[0].ladder[0].config
         self.assertEqual(config["max_num_seq"], 128)
@@ -242,15 +241,14 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             )
         )
 
-        class Snapshot:
-            @staticmethod
-            def pending_jobs_summary():
-                return [
-                    {
-                        "job_id": "job_1",
-                        "job_features": {"type": "online", "peak_to_mean_ratio": 2},
-                    }
-                ]
+        snapshot = ClusterResourceSnapshot(
+            1,
+            {},
+            [],
+            [{"job_id": "job_1", "job_features": {"type": "online", "peak_to_mean_ratio": 2}}],
+            model_catalogs={},
+            hardware_catalog={},
+        )
 
         saved = (agent_tools._CTX.mechanism_registry, agent_tools._CTX.resource_map)
         harness = KoiAgentHarness.__new__(KoiAgentHarness)
@@ -261,11 +259,11 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             false_scope = _valid_place()
             false_scope["ladder"][0]["mechanism_id"] = burst_id
             with self.assertRaisesRegex(PlanMaterializationError, "does not apply"):
-                harness._validate_ladder(PlanAction.from_dict(false_scope), None, Snapshot())
+                harness._validate_ladder(PlanAction.from_dict(false_scope), None, snapshot)
 
             partial = _valid_place()
             partial["ladder"][0]["mechanism_id"] = partial_id
-            harness._validate_ladder(PlanAction.from_dict(partial), None, Snapshot())
+            harness._validate_ladder(PlanAction.from_dict(partial), None, snapshot)
         finally:
             agent_tools._CTX.mechanism_registry, agent_tools._CTX.resource_map = saved
 
@@ -343,7 +341,7 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             with self.subTest(action_type=action_type):
                 result = _valid_place()
                 result["type"] = action_type
-                result["ladder"].append({**result["ladder"][0], "n_replicas": 1})
+                result["ladder"].append({**result["ladder"][0], "max_chains": 1})
 
                 violations = SpecialistRunner._validate(result, "job_1", _slice())
 

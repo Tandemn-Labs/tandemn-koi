@@ -36,6 +36,8 @@ def _snapshot():
             }
         ],
         pending_jobs=[],
+        model_catalogs={},
+        hardware_catalog={},
     )
 
 
@@ -79,6 +81,8 @@ class StoreTelemetrySmokeTests(unittest.TestCase):
                 }
             ],
             pending_jobs=[],
+            model_catalogs={},
+            hardware_catalog={},
         )
         first = datetime(2026, 1, 1, 0, 0, 10, tzinfo=UTC)
         second = datetime(2026, 1, 1, 0, 0, 20, tzinfo=UTC)
@@ -268,7 +272,7 @@ class StoreTelemetrySmokeTests(unittest.TestCase):
             candidate_graph=_graph(),
             now_fn=lambda: datetime(2026, 1, 1, 0, 5, 0, tzinfo=UTC),
         )
-        snapshot = ClusterResourceSnapshot(1, {}, [job], [])
+        snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
         rank = next(telemetry.iter_per_rank(telemetry.collect_telemetry(0, 1, snapshot)))
         self.assertEqual(rank.y_observed["throughput_token_per_sec"].tolist(), [30.0])
 
