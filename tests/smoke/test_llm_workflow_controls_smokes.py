@@ -7,9 +7,12 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
+from resource_fixtures import capture_snapshot
+from resource_fixtures import rank as planned_rank
 from src.agent.agent import AgentTrace, KoiAgentHarness, RLMRuntime, SpecialistRunner
 from src.agent.tools import agent_tools
-from src.core.models import ActionType, Plan, PlanAction, RankSpec
+from src.core.models import ActionType, Plan, PlanAction, RankPlanningView
+from src.infra.resource_map import ResourceMapManager
 from src.orchestrator import debug_logging, runner
 from src.orchestrator.debug_logging import DebugLogger
 
@@ -176,10 +179,12 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                     job_id="job_1",
                     type=ActionType.PLACE,
                     ladder=[
-                        RankSpec(
-                            role="aggregate",
-                            env=("reserved", "aws", "r1", "z1", "H100"),
-                            config={"instance_type": "p5", "gpu_count": 1, "tp": 1, "pp": 1},
+                        RankPlanningView.from_dict(
+                            planned_rank(
+                                cluster="reserved|aws|r1|z1|H100",
+                                node="p5",
+                                mechanism_id=None,
+                            ).to_dict()
                         )
                     ],
                 )
@@ -322,17 +327,11 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
             "job_id": "job_1",
             "type": "place",
             "ladder": [
-                {
-                    "role": "aggregate",
-                    "env": ["reserved", "aws", "r1", "z1", "H100"],
-                    "config": {
-                        "instance_type": "p5",
-                        "gpu_count": 1,
-                        "tp": 1,
-                        "pp": 1,
-                    },
-                    "max_chains": 1,
-                }
+                planned_rank(
+                    cluster="reserved|aws|r1|z1|H100",
+                    node="p5",
+                    mechanism_id=None,
+                ).to_dict()
             ],
             "fitness": "happy",
             "mechanism_ids": ["M_only"],
@@ -355,6 +354,11 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
             "env_budget": {"reserved|aws|r1|z1|H100": 1},
         }
         with (
+            patch.multiple(
+                agent_tools._CTX,
+                cluster_snapshot=capture_snapshot(pending=[{"job_id": "job_1"}]),
+                resource_map=ResourceMapManager(),
+            ),
             patch.object(
                 agent_tools,
                 "get_job_brief",
@@ -378,7 +382,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
             "budget_utilization",
         ):
             self.assertEqual(result[field], {})
-        self.assertEqual(result["ladder"][0]["mechanism_id"], "M_only")
+        self.assertEqual(result["ladder"][0]["planning"]["mechanism_id"], "M_only")
         self.assertEqual(violations, [])
         self.assertEqual(trace.events[-1]["violations"], [])
 
@@ -395,18 +399,11 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                     "job_id": "job_1",
                     "type": "place",
                     "ladder": [
-                        {
-                            "role": "aggregate",
-                            "env": ["reserved", "aws", "r1", "z1", "H100"],
-                            "config": {
-                                "instance_type": "p5",
-                                "gpu_count": 1,
-                                "tp": 1,
-                                "pp": 1,
-                            },
-                            "max_chains": 1,
-                            "mechanism_id": "M_test",
-                        }
+                        planned_rank(
+                            cluster="reserved|aws|r1|z1|H100",
+                            node="p5",
+                            mechanism_id="M_test",
+                        ).to_dict()
                     ],
                 }
             ]
@@ -419,7 +416,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                 plan,
                 {"job_1": "waiting"},
                 recommendation,
-                object(),
+                capture_snapshot(),
             )
 
         materialize.assert_called_once()
@@ -436,18 +433,11 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
             "job_id": "job_1",
             "type": "swap",
             "ladder": [
-                {
-                    "role": "aggregate",
-                    "env": ["reserved", "aws", "r1", "z1", "H100"],
-                    "config": {
-                        "instance_type": "p5",
-                        "gpu_count": 1,
-                        "tp": 1,
-                        "pp": 1,
-                    },
-                    "max_chains": 1,
-                    "mechanism_id": "M_test",
-                }
+                planned_rank(
+                    cluster="reserved|aws|r1|z1|H100",
+                    node="p5",
+                    mechanism_id="M_test",
+                ).to_dict()
             ],
         }
         recommendation = {"chosen": [swap]}
@@ -460,7 +450,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                 plan,
                 {"job_1": "running"},
                 recommendation,
-                object(),
+                capture_snapshot(),
             )
 
         self.assertEqual(plan.actions[0].type, ActionType.SWAP)
@@ -656,9 +646,9 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         self.assertNotIn("predicted_y", specialist_prompt)
         self.assertNotIn("predicted_sigma", specialist_prompt)
         self.assertIn("placement_policy is a hard baseline constraint", specialist_prompt)
-        self.assertIn("gpu_count must equal tp*pp exactly", specialist_prompt)
-        self.assertIn("EP is unsupported in this version; omit it", specialist_prompt)
-        self.assertIn("gpu_count MUST equal tp*pp", prompt)
+        self.assertIn("Each chain has PP pods", specialist_prompt)
+        self.assertIn("disaggregated layouts are not proposal knobs", specialist_prompt)
+        self.assertIn("One chain is PP ordered pods of TP accelerators", prompt)
         for field in (
             "achieved_tps",
             "unmet_tps",

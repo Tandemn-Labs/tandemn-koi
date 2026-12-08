@@ -1,5 +1,3 @@
-import contextlib
-import io
 import os
 import shutil
 import subprocess
@@ -7,7 +5,7 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -16,19 +14,12 @@ from db.postgres import postgres_pool
 from grpc import RpcError
 from psycopg import sql
 from psycopg.types.json import Jsonb
-from src.agent.tools import agent_tools
 from src.core.candidate_graph import CandidateGraph
 from src.core.confidence_service import ConfidenceService
 from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node, Placement
 from src.exploration.eig import aggregate_cluster_eig, compute_eig
-from src.infra.resource_map import (
-    ClusterResourceSnapshot,
-    ResourceMapManager,
-    _run_smoke,
-    _run_used_capacity_check,
-    _SmokeResourceMapManager,
-)
+from src.infra.resource_map import ResourceMapManager
 from tdcp import global_resource_map_pb2, resource_map_pb2, resource_map_service_pb2
 
 
@@ -128,17 +119,6 @@ class EigResourceSmokeTests(unittest.TestCase):
         self.assertGreater(alpha, 0.0)
         self.assertGreater(alpha_cluster, 0.0)
 
-    def test_resource_map_in_memory_smokes(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            result = _run_smoke(_SmokeResourceMapManager(), "in-memory")
-            used = _run_used_capacity_check()
-
-        self.assertEqual(result["label"], "in-memory")
-        self.assertEqual(result["active_jobs"], 0)
-        self.assertEqual(result["pending_jobs"], 0)
-        self.assertEqual(used["free"], 72)
-        self.assertEqual(used["total"], 80)
-
     def test_live_resource_map_stays_frozen_until_next_tick(self):
         response = resource_map_service_pb2.GetCurrGlobalRMResponse()
         for cluster_id, counter, accelerators in (("aws", 12, 8), ("gcp", 7, 1)):
@@ -208,46 +188,6 @@ class EigResourceSmokeTests(unittest.TestCase):
         self.assertEqual(manager.get_all_cluster_ids(), [])
         self.assertEqual(stub.GetCurrGlobalRM.call_count, 2)
 
-    def test_s0_captures_catalogs_for_active_and_waiting_jobs(self):
-        manager = ResourceMapManager()
-        active = [
-            {
-                "job_id": "active",
-                "job_features": {"model_id": "shared"},
-                "active_chains": [{"shape_json": {"model_id": "deployed"}}],
-            }
-        ]
-        waiting = [
-            {"job_id": "waiting-1", "job_features": {"model_id": "shared"}},
-            {"job_id": "waiting-2", "spec_json": {"model_id": "waiting-only"}},
-        ]
-        models = {
-            "deployed": {"num_attn_heads": 64},
-            "shared": {"max_num_seq": [{"gpu_type": "H100", "value": 128}]},
-            "waiting-only": {"num_attn_heads": 32},
-        }
-        hardware = {"regions": [{"region": "us-east-1"}]}
-        with (
-            patch.object(manager, "resources_summary", return_value={}),
-            patch.object(manager, "get_running_jobs", return_value=active),
-            patch.object(manager, "get_waiting_jobs", return_value=waiting),
-            patch.object(manager, "model_catalog", side_effect=models.__getitem__) as model_read,
-            patch.object(manager, "hardware_catalog", return_value=hardware) as hardware_read,
-        ):
-            first = manager.snapshot_cluster_state(tick=42)
-            self.assertEqual(
-                model_read.call_args_list, [call("deployed"), call("shared"), call("waiting-only")]
-            )
-            hardware_read.assert_called_once_with()
-            self.assertEqual(first.model_catalogs, models)
-            models["shared"]["max_num_seq"][0]["value"] = 256
-            hardware["regions"][0]["region"] = "changed"
-            self.assertEqual(first.model_catalogs["shared"]["max_num_seq"][0]["value"], 128)
-            self.assertEqual(first.hardware_catalog["regions"][0]["region"], "us-east-1")
-            second = manager.snapshot_cluster_state(tick=43)
-            self.assertEqual(second.model_catalogs["shared"]["max_num_seq"][0]["value"], 256)
-            self.assertEqual(second.hardware_catalog["regions"][0]["region"], "changed")
-
     def test_physical_free_capacity_preserves_shared_node_occupancy(self):
         cases = [
             (3, [[4, 2], [3]], [2, 5, 8]),
@@ -270,7 +210,7 @@ class EigResourceSmokeTests(unittest.TestCase):
                         manager.physical_free_capacity_per_node("aws", "default", "gpu"),
                         expected,
                     )
-                    lookup.assert_called_once_with("aws", "default", "gpu")
+                lookup.assert_called_once_with("aws", "default", "gpu", snapshot=None)
 
     def test_live_resource_map_requires_explicit_acquisition(self):
         stub = Mock()
@@ -635,387 +575,6 @@ class EigResourceSmokeTests(unittest.TestCase):
             resource_map_service_pb2.GetCurrGlobalRMRequest()
         )
 
-    def test_underfilled_cloud_instances_consume_full_instance_capacity(self):
-        env = "reserved|aws|us-east-2|use2-az3|A100"
-
-        class FakeResourceMap:
-            market = ("reserved",)
-
-            def scheduling_summary(self):
-                return {
-                    env: {
-                        "market": "reserved",
-                        "cloud": "aws",
-                        "region": "us-east-2",
-                        "zone": "use2-az3",
-                        "gpu_type": "A100",
-                        "total": 16,
-                        "pools": [
-                            {
-                                "instance_type": "p4d.24xlarge",
-                                "gpu_type": "A100",
-                                "gpus_per_instance": 8,
-                                "total_instances": 2,
-                                "allocation_kind": "instance",
-                            }
-                        ],
-                    }
-                }
-
-        class SmokeManager(ResourceMapManager):
-            def __init__(self):
-                super().__init__(user_id="underfilled_instance_smoke")
-
-            def get_resource_map(self, user_id=None):
-                return FakeResourceMap()
-
-            def get_running_chains(self, user_id=None):
-                shape = {"count": 2, "gpu_count": 2, "instance_type": "p4d.24xlarge"}
-                return [
-                    {"chain_id": "chain_a", "target_node": env, "shape_json": dict(shape)},
-                    {"chain_id": "chain_b", "target_node": env, "shape_json": dict(shape)},
-                ]
-
-            def get_running_jobs(self, user_id=None):
-                return []
-
-            def get_waiting_jobs(self, user_id=None):
-                return []
-
-        manager = SmokeManager()
-        resources = manager.resources_summary()
-        self.assertEqual(resources[env]["free"], 0)
-        self.assertEqual(resources[env]["pools"][0]["free_instances"], 0)
-        self.assertEqual(resources[env]["pools"][0]["free"], 0)
-
-        plan = {
-            "actions": [
-                {
-                    "job_id": "job_new",
-                    "type": "place",
-                    "ladder": [
-                        {
-                            "role": "aggregate",
-                            "env": env.split("|"),
-                            "config": {"gpu_count": 2, "instance_type": "p4d.24xlarge"},
-                            "max_chains": 1,
-                        }
-                    ],
-                }
-            ]
-        }
-        snapshot = ClusterResourceSnapshot(
-            42, resources, [], [], model_catalogs={}, hardware_catalog={}
-        )
-        ok, violations = manager.check_resource_feasibility(plan, snapshot)
-        self.assertFalse(ok)
-        self.assertEqual(
-            violations,
-            [
-                "env reserved|aws|us-east-2|use2-az3|A100 pool p4d.24xlarge: "
-                "requested 1 instances, only 0 free"
-            ],
-        )
-
-    def test_duplicate_p5_pools_aggregate_before_subtracting_running_instances(self):
-        env = "reserved|aws|us-east-1|use1-az1|H100"
-        first_pool = {
-            "instance_type": "p5.48xlarge",
-            "gpu_type": "H100",
-            "gpus_per_instance": 8,
-            "total_instances": 3,
-            "total": 24,
-            "allocation_kind": "instance",
-            "price_per_instance_hour": 98.32,
-            "fabric": "first-fabric",
-        }
-
-        class FakeResourceMap:
-            market = ("reserved",)
-
-            @staticmethod
-            def scheduling_summary():
-                return {
-                    env: {
-                        "gpu_type": "H100",
-                        "total": 48,
-                        "pools": [
-                            first_pool,
-                            {
-                                **first_pool,
-                                "price_per_instance_hour": 99.0,
-                                "fabric": "second-fabric",
-                            },
-                        ],
-                    }
-                }
-
-        class SmokeManager(ResourceMapManager):
-            def __init__(self):
-                super().__init__(user_id="duplicate_p5_pool_smoke")
-
-            def get_resource_map(self, user_id=None):
-                return FakeResourceMap()
-
-            def get_running_chains(self, user_id=None):
-                return [
-                    {
-                        "chain_id": f"chain_{index}",
-                        "target_node": env,
-                        "shape_json": {"count": 1, "instance_type": "p5.48xlarge"},
-                    }
-                    for index in range(3)
-                ]
-
-        manager = SmokeManager()
-        resources = manager.resources_summary()
-        pool = resources[env]["pools"][0]
-
-        self.assertEqual(len(resources[env]["pools"]), 1)
-        self.assertEqual(pool["total_instances"], 6)
-        self.assertEqual(pool["total"], 48)
-        self.assertEqual(pool["free_instances"], 3)
-        self.assertEqual(pool["free"], 24)
-        self.assertEqual(resources[env]["free"], 24)
-        self.assertEqual(pool["price_per_instance_hour"], 98.32)
-        self.assertEqual(pool["fabric"], "first-fabric")
-        self.assertEqual(pool["merged_pool_count"], 2)
-        self.assertEqual(
-            [source["price_per_instance_hour"] for source in pool["merged_pool_sources"]],
-            [98.32, 99.0],
-        )
-
-        capacity = manager.pool_capacity(resources)[(env, "p5.48xlarge")]
-        self.assertEqual(capacity["available_units"], 3)
-        self.assertEqual(capacity["free_gpus"], 24)
-
-        with patch.object(agent_tools, "get_resource_map", return_value=resources):
-            catalog = agent_tools.instance_catalog()
-        self.assertEqual(catalog[env]["p5.48xlarge"]["free_instances"], 3)
-        self.assertEqual(catalog[env]["p5.48xlarge"]["gpus_per_instance"], 8)
-
-    def test_duplicate_a100_nc_and_nd_pools_aggregate_independently(self):
-        env = "reserved|azure|eastus|zone-1|A100"
-        nc_pool = {
-            "instance_type": "Standard_NC24ads_A100_v4",
-            "gpus_per_instance": 1,
-            "total_instances": 2,
-            "total": 2,
-            "allocation_kind": "instance",
-        }
-        nd_pool = {
-            "instance_type": "Standard_ND96amsr_A100_v4",
-            "gpus_per_instance": 8,
-            "total_instances": 3,
-            "total": 24,
-            "allocation_kind": "instance",
-        }
-
-        class FakeResourceMap:
-            market = ("reserved",)
-
-            @staticmethod
-            def scheduling_summary():
-                return {
-                    env: {
-                        "gpu_type": "A100",
-                        "total": 52,
-                        "pools": [nc_pool, nd_pool, dict(nc_pool), dict(nd_pool)],
-                    }
-                }
-
-        resources = ResourceMapManager._normalized_scheduling_summary(FakeResourceMap())[env]
-        pools = {pool["instance_type"]: pool for pool in resources["pools"]}
-
-        self.assertEqual(len(pools), 2)
-        self.assertEqual(pools["Standard_NC24ads_A100_v4"]["total_instances"], 4)
-        self.assertEqual(pools["Standard_NC24ads_A100_v4"]["total"], 4)
-        self.assertEqual(pools["Standard_NC24ads_A100_v4"]["free_instances"], 4)
-        self.assertEqual(pools["Standard_NC24ads_A100_v4"]["free"], 4)
-        self.assertEqual(pools["Standard_NC24ads_A100_v4"]["merged_pool_count"], 2)
-        self.assertEqual(pools["Standard_ND96amsr_A100_v4"]["total_instances"], 6)
-        self.assertEqual(pools["Standard_ND96amsr_A100_v4"]["total"], 48)
-        self.assertEqual(pools["Standard_ND96amsr_A100_v4"]["free_instances"], 6)
-        self.assertEqual(pools["Standard_ND96amsr_A100_v4"]["free"], 48)
-        self.assertEqual(resources["free"], 52)
-
-    def test_duplicate_pool_shape_conflicts_fail_clearly(self):
-        env = "reserved|aws|us-east-1|use1-az1|H100"
-        first_pool = {
-            "instance_type": "p5.48xlarge",
-            "gpus_per_instance": 8,
-            "total_instances": 3,
-            "total": 24,
-            "allocation_kind": "instance",
-        }
-
-        class FakeResourceMap:
-            market = ("reserved",)
-
-            def __init__(self, second_pool):
-                self.second_pool = second_pool
-
-            def scheduling_summary(self):
-                return {
-                    env: {
-                        "gpu_type": "H100",
-                        "total": 48,
-                        "pools": [first_pool, self.second_pool],
-                    }
-                }
-
-        conflicts = [
-            ({**first_pool, "allocation_kind": "gpu"}, "conflicting allocation kind"),
-            ({**first_pool, "gpus_per_instance": 4}, "conflicting gpus_per_instance"),
-        ]
-        for second_pool, message in conflicts:
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                ResourceMapManager._normalized_scheduling_summary(FakeResourceMap(second_pool))
-
-    def test_mixed_instance_pools_expose_free_instances(self):
-        env = "reserved|aws|us-east-1|us-east-1b|L40S"
-
-        class FakeResourceMap:
-            market = ("reserved",)
-
-            def scheduling_summary(self):
-                return {
-                    env: {
-                        "gpu_type": "L40S",
-                        "total": 16,
-                        "total_instances": 7,
-                        "pools": [
-                            {
-                                "instance_type": "g6e.xlarge",
-                                "gpus_per_instance": 1,
-                                "total_instances": 4,
-                            },
-                            {
-                                "instance_type": "g6e.12xlarge",
-                                "gpus_per_instance": 4,
-                                "total_instances": 3,
-                            },
-                        ],
-                    }
-                }
-
-        class SmokeManager(ResourceMapManager):
-            def __init__(self):
-                super().__init__(user_id="mixed_pool_smoke")
-
-            def get_resource_map(self, user_id=None):
-                return FakeResourceMap()
-
-            def get_running_chains(self, user_id=None):
-                return []
-
-        manager = SmokeManager()
-        resources = manager.resources_summary()[env]
-        pools = {pool["instance_type"]: pool for pool in resources["pools"]}
-
-        self.assertEqual(resources["free"], 16)
-        self.assertEqual(pools["g6e.xlarge"]["total_instances"], 4)
-        self.assertEqual(pools["g6e.xlarge"]["total"], 4)
-        self.assertEqual(pools["g6e.xlarge"]["free_instances"], 4)
-        self.assertEqual(pools["g6e.xlarge"]["free"], 4)
-        self.assertEqual(pools["g6e.12xlarge"]["total_instances"], 3)
-        self.assertEqual(pools["g6e.12xlarge"]["total"], 12)
-        self.assertEqual(pools["g6e.12xlarge"]["free_instances"], 3)
-        self.assertEqual(pools["g6e.12xlarge"]["free"], 12)
-
-        plan = {
-            "actions": [
-                {
-                    "job_id": "job_new",
-                    "type": "place",
-                    "ladder": [
-                        {
-                            "role": "aggregate",
-                            "env": env.split("|"),
-                            "config": {
-                                "instance_type": "g6e.12xlarge",
-                                "gpu_count": 2,
-                                "tp": 2,
-                                "pp": 1,
-                            },
-                            "max_chains": 4,
-                        }
-                    ],
-                }
-            ]
-        }
-        snapshot = ClusterResourceSnapshot(
-            42, {env: resources}, [], [], model_catalogs={}, hardware_catalog={}
-        )
-        future = manager.simulate_future_resources(plan, snapshot)[env]
-        large_pool = next(
-            pool for pool in future["pools"] if pool["instance_type"] == "g6e.12xlarge"
-        )
-        ok, violations = manager.check_resource_feasibility(plan, snapshot)
-
-        self.assertEqual(future["free_after"], 0)
-        self.assertEqual(large_pool["free_units_after"], -1)
-        self.assertFalse(ok)
-        self.assertIn("requested 4 instances, only 3 free", violations[0])
-
-        plan["actions"][0]["type"] = "keep"
-        self.assertEqual(manager.requested_capacity(plan)[0], {})
-
-    def test_gpu_pool_subtracts_running_gpu_usage(self):
-        env = "reserved|onprem|local|rack-1|H100"
-
-        class FakeResourceMap:
-            market = ("reserved",)
-
-            @staticmethod
-            def scheduling_summary():
-                return {
-                    env: {
-                        "gpu_type": "H100",
-                        "total": 4,
-                        "pools": [
-                            {
-                                "instance_type": "gpu-pool",
-                                "allocation_unit": "gpu",
-                                "gpus_per_unit": 1,
-                                "total": 2,
-                                "total_instances": 2,
-                            },
-                            {
-                                "instance_type": "gpu-pool",
-                                "allocation_unit": "gpu",
-                                "gpus_per_unit": 1,
-                                "total": 2,
-                                "total_instances": 2,
-                            },
-                        ],
-                    }
-                }
-
-        class SmokeManager(ResourceMapManager):
-            def __init__(self):
-                super().__init__(user_id="gpu_pool_smoke")
-
-            def get_resource_map(self, user_id=None):
-                return FakeResourceMap()
-
-            def get_running_chains(self, user_id=None):
-                return [
-                    {
-                        "chain_id": "chain_1",
-                        "target_node": env,
-                        "shape_json": {"instance_type": "gpu-pool", "count": 2},
-                    }
-                ]
-
-        resources = SmokeManager().resources_summary()[env]
-        pool = resources["pools"][0]
-        self.assertEqual(len(resources["pools"]), 1)
-        self.assertEqual(pool["total_instances"], 4)
-        self.assertEqual(pool["total"], 4)
-        self.assertEqual(pool["free"], 2)
-        self.assertEqual(resources["free"], 2)
-
 
 @unittest.skipUnless(
     os.environ.get("TEST_DATABASE_URL") and shutil.which("dbmate"),
@@ -1151,7 +710,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             for cluster_id, job_id, rank_id, maximum, _ in rank_rows:
                 conn.execute(
                     "INSERT INTO placement (job_id, rank_id, cluster_id, pool_id, node_type_id, "
-                    "tensor_parallelism, pipeline_parallelism, max_replicas) "
+                    "tensor_parallelism, pipeline_parallelism, max_chains) "
                     "VALUES (%s, %s, %s, 'default', 'gpu', 2, 1, %s)",
                     (job_id, rank_id, cluster_id, maximum),
                 )
@@ -1167,12 +726,20 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                     "VALUES (%s, %s, 'prior-rank', 'failed', '')",
                     (tick, job_id),
                 )
+            conn.execute(
+                "ALTER TABLE placement ADD COLUMN unrelated_note TEXT DEFAULT 'not a launch setting'"
+            )
+            conn.execute(
+                "UPDATE placement SET engine_name = 'vllm', engine_version = 'test-version', "
+                "min_chains = 2, max_model_len = 8192, max_num_seq = 64, gpu_mem_util = 0.85, "
+                "extra_args = ARRAY['--enable-prefix-caching'], misc_kubernetes_labels = ARRAY['purpose=test'] "
+                "WHERE rank_id = 'aws-rank'"
+            )
         stub = Mock()
         stub.GetCurrGlobalRM.return_value = response
         manager = ResourceMapManager(pool=self.pool, resource_map_stub=stub)
         resource_map = manager.snapshot_resource_map(tick=42)
-        with patch.object(manager, "_client", side_effect=AssertionError("legacy Store access")):
-            snapshot = manager.snapshot_resource_state(tick=42)
+        snapshot = manager.snapshot_resource_state(tick=42)
         self.assertEqual(snapshot.resource_map, resource_map)
         self.assertEqual(snapshot.tick, 42)
         self.assertIsNotNone(snapshot.captured_at.tzinfo)
@@ -1204,10 +771,22 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                 pipeline_parallelism=1,
                 min_chains=1,
                 max_chains=2,
+                rank_id="gcp-rank",
             ),
         )
         self.assertEqual(manager.get_placement("batch", "batch-gcp").min_chains, 2)
         self.assertEqual(shared.ranks["aws-rank"].resource_state.runtime.parallelism.data, 7)
+        intent = shared.ranks["aws-rank"].placement
+        self.assertEqual((intent.min_chains, intent.max_chains), (2, 3))
+        self.assertEqual(intent.engine_name, "vllm")
+        self.assertEqual(intent.engine_version, "test-version")
+        self.assertEqual(intent.max_model_len, 8192)
+        self.assertEqual(intent.max_num_seq, 64)
+        self.assertEqual(intent.gpu_mem_util, 0.85)
+        self.assertEqual(intent.extra_args, ["--enable-prefix-caching"])
+        self.assertEqual(intent.misc_kubernetes_labels, ["purpose=test"])
+        self.assertNotIn("unrelated_note", intent.to_dict())
+        self.assertIsNone(shared.ranks["aws-rank"].planning.predicted_y)
         self.assertEqual(
             set(snapshot.model_catalogs["model"]["engine_defaults"]), {"vllm", "sglang"}
         )
@@ -1266,6 +845,18 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             256,
         )
         self.assertEqual(stub.GetCurrGlobalRM.call_count, 2)
+        manager.reconcile_job_statuses(completed)
+        with self.pool.connection() as conn:
+            statuses = {
+                row["job_id"]: row["status"]
+                for row in conn.execute("SELECT job_id, status FROM jobs")
+            }
+        self.assertEqual(statuses["shared"], "running")
+        self.assertEqual(statuses["starting"], "pending")
+        self.assertEqual(statuses["batch"], "finished")
+        self.assertEqual(statuses["waiting"], "queued")
+        self.assertEqual(statuses["failed"], "failed")
+        self.assertEqual(statuses["unreported"], "pending")
 
 
 if __name__ == "__main__":

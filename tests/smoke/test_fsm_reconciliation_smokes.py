@@ -1,5 +1,6 @@
+from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
+from resource_fixtures import rank as planned_rank
 from src.core.models import Plan, PlanAction
-from src.infra.resource_map import ClusterResourceSnapshot
 from src.orchestrator.fsm_states import TickContext, TickRunner
 
 
@@ -21,7 +22,7 @@ def test_deployment_reconciliation_marks_repeated_missing_action():
         "rank_ids": ["rank-1"],
         "shapes": [{"tp": 2}],
     }
-    pending = {"job_id": "job-1", "job_features": {}}
+    pending = {"job_id": "job-1"}
     ctx = TickContext(
         tick=3,
         cluster_snapshot=ClusterResourceSnapshot(
@@ -32,6 +33,7 @@ def test_deployment_reconciliation_marks_repeated_missing_action():
     result = runner._reconcile_deployments(ctx)
 
     assert result[0]["status"] == "deployment_not_materialized"
+    pending = ctx.cluster_snapshot.job_intents["job-1"].job
     assert pending["deployment_status"] == "deployment_not_materialized"
     assert pending["recent_failures"] == 1
 
@@ -48,7 +50,16 @@ def test_deployment_reconciliation_observes_expected_rank():
     }
     active = {
         "job_id": "job-1",
-        "active_chains": [{"shape_json": {"rank_id": "rank-1"}}],
+        "ranks": [
+            {
+                "placement": planned_rank(
+                    cluster="reserved|aws|r1|z1|H100",
+                    node="p5",
+                    rank_id="rank-1",
+                    mechanism_id=None,
+                ).placement.to_dict()
+            }
+        ],
     }
     ctx = TickContext(
         tick=2,
@@ -76,7 +87,16 @@ def test_deployment_reconciliation_accepts_any_successful_retry_attempt():
     }
     active = {
         "job_id": "job-1",
-        "active_chains": [{"shape_json": {"rank_id": "rank-old"}}],
+        "ranks": [
+            {
+                "placement": planned_rank(
+                    cluster="reserved|aws|r1|z1|H100",
+                    node="p5",
+                    rank_id="rank-old",
+                    mechanism_id=None,
+                ).placement.to_dict()
+            }
+        ],
     }
     ctx = TickContext(
         tick=3,
@@ -92,16 +112,9 @@ def test_deployment_reconciliation_accepts_any_successful_retry_attempt():
 
 def test_deployment_reconciliation_requires_requested_shape_for_reused_rank_id():
     runner = _runner()
-    requested_shape = {
-        "env": ["reserved", "aws", "r1", "z1", "H100"],
-        "instance_type": "p5",
-        "tp": 2,
-        "pp": 1,
-        "sp": 1,
-        "ep": 1,
-        "cp": 1,
-        "max_chains": 1,
-    }
+    requested_shape = planned_rank(
+        cluster="reserved|aws|r1|z1|H100", node="p5", tp=2, mechanism_id=None
+    ).to_dict()
     runner._deployment_ledger["job-1"] = {
         "request_tick": 1,
         "first_tick": 1,
@@ -119,12 +132,12 @@ def test_deployment_reconciliation_requires_requested_shape_for_reused_rank_id()
     }
     active = {
         "job_id": "job-1",
-        "active_chains": [
+        "ranks": [
             {
-                "shape_json": {
-                    **requested_shape,
+                "placement": {
+                    **requested_shape["placement"],
                     "rank_id": "rank-1",
-                    "tp": 1,
+                    "tensor_parallelism": 1,
                 }
             }
         ],
@@ -143,16 +156,9 @@ def test_deployment_reconciliation_requires_requested_shape_for_reused_rank_id()
 
 def test_deployment_reconciliation_ignores_store_enriched_runtime_fields():
     runner = _runner()
-    requested_shape = {
-        "env": ["reserved", "aws", "r1", "z1", "H100"],
-        "config": {
-            "instance_type": "p5",
-            "gpu_count": 8,
-            "tp": 8,
-            "pp": 1,
-        },
-        "max_chains": 1,
-    }
+    requested_shape = planned_rank(
+        cluster="reserved|aws|r1|z1|H100", node="p5", tp=8, mechanism_id=None
+    ).to_dict()
     signature = runner._deployment_shape_signature(requested_shape)
     runner._deployment_ledger["job-1"] = {
         "request_tick": 0,
@@ -174,16 +180,11 @@ def test_deployment_reconciliation_ignores_store_enriched_runtime_fields():
     }
     active = {
         "job_id": "job-1",
-        "active_chains": [
+        "ranks": [
             {
-                "shape_json": {
+                "placement": {
+                    **requested_shape["placement"],
                     "rank_id": "rank-1",
-                    "env": requested_shape["env"],
-                    "instance_type": "p5",
-                    "count": 8,
-                    "tp": 8,
-                    "pp": 1,
-                    "model_id": "meta-llama/Llama-3.3-70B-Instruct",
                     "engine_name": "vllm",
                     "engine_version": "0.16.0",
                 }
@@ -225,28 +226,18 @@ def test_timed_out_deployment_becomes_retryable_after_backoff():
         ],
         "shapes": [],
     }
-    pending = {"job_id": "job-1", "job_features": {}}
+    pending = {"job_id": "job-1"}
 
-    runner._reconcile_deployments(
-        TickContext(
-            tick=3,
-            cluster_snapshot=ClusterResourceSnapshot(
-                3, {}, [], [pending], model_catalogs={}, hardware_catalog={}
-            ),
-        )
-    )
+    snapshot = ClusterResourceSnapshot(3, {}, [], [pending], model_catalogs={}, hardware_catalog={})
+    runner._reconcile_deployments(TickContext(tick=3, cluster_snapshot=snapshot))
+    pending = snapshot.job_intents["job-1"].job
     assert pending["deployment_status"] == "deployment_not_materialized"
     assert pending["deployment_retry_allowed"] is False
     assert pending["deployment_retry_after_tick"] == 4
 
-    runner._reconcile_deployments(
-        TickContext(
-            tick=4,
-            cluster_snapshot=ClusterResourceSnapshot(
-                4, {}, [], [pending], model_catalogs={}, hardware_catalog={}
-            ),
-        )
-    )
+    snapshot = ClusterResourceSnapshot(4, {}, [], [pending], model_catalogs={}, hardware_catalog={})
+    runner._reconcile_deployments(TickContext(tick=4, cluster_snapshot=snapshot))
+    pending = snapshot.job_intents["job-1"].job
     assert pending["deployment_retry_allowed"] is True
     assert pending["attempted_deployment_identities"] == [(identity,)]
 
@@ -258,12 +249,12 @@ def test_created_ack_is_recorded_without_claiming_materialization():
             "job_id": "job-1",
             "type": "place",
             "ladder": [
-                {
-                    "role": "aggregate",
-                    "env": ["reserved", "aws", "r1", "z1", "H100"],
-                    "config": {"instance_type": "p5", "gpu_count": 8, "tp": 8, "pp": 1},
-                    "max_chains": 1,
-                }
+                planned_rank(
+                    cluster="reserved|aws|r1|z1|H100",
+                    node="p5",
+                    tp=8,
+                    mechanism_id=None,
+                ).to_dict()
             ],
         }
     )
@@ -289,12 +280,9 @@ def test_swap_cooldown_starts_when_swap_materializes():
             "job_id": "job-1",
             "type": "swap",
             "ladder": [
-                {
-                    "role": "aggregate",
-                    "env": ["reserved", "aws", "r1", "z1", "H100"],
-                    "config": {"instance_type": "p5", "gpu_count": 2, "tp": 2, "pp": 1},
-                    "max_chains": 1,
-                }
+                planned_rank(
+                    cluster="reserved|aws|r1|z1|H100", node="p5", tp=2, mechanism_id=None
+                ).to_dict()
             ],
         }
     )
@@ -306,13 +294,10 @@ def test_swap_cooldown_starts_when_swap_materializes():
     rank = action.ladder[0]
     active = {
         "job_id": "job-1",
-        "active_chains": [
+        "ranks": [
             {
-                "shape_json": {
-                    **rank.config,
-                    "env": list(rank.env),
-                    "rank_id": rank.rank_id,
-                }
+                "placement": rank.placement.to_dict(),
+                "planning": rank.to_dict()["planning"],
             }
         ],
     }
@@ -330,23 +315,19 @@ def test_swap_cooldown_starts_when_swap_materializes():
 
 def test_prediction_identity_retains_runtime_configuration():
     runner = _runner()
-    base = {
-        "env": ["reserved", "aws", "r1", "z1", "H100"],
-        "config": {
-            "instance_type": "p5",
-            "gpu_count": 8,
-            "tp": 8,
-            "pp": 1,
-            "engine_name": "vllm",
-            "engine_version": "0.16.0",
-            "kv_cache_dtype": "auto",
-            "chunked_prefill_enabled": True,
-        },
-        "max_chains": 1,
-    }
+    base = planned_rank(
+        cluster="reserved|aws|r1|z1|H100",
+        node="p5",
+        tp=8,
+        engine_name="vllm",
+        engine_version="0.16.0",
+        kv_cache_dtype="auto",
+        chunked_prefill_enabled=True,
+        mechanism_id=None,
+    ).to_dict()
 
     assert runner._deployment_shape_signature(base) == runner._deployment_shape_signature(
-        {**base, "config": {**base["config"], "engine_version": "0.17.0"}}
+        {**base, "placement": {**base["placement"], "engine_version": "0.17.0"}}
     )
     for field, value in (
         ("engine_version", "0.17.0"),
@@ -354,7 +335,7 @@ def test_prediction_identity_retains_runtime_configuration():
         ("chunked_prefill_enabled", False),
     ):
         assert runner._prediction_shape_signature(base) != runner._prediction_shape_signature(
-            {**base, "config": {**base["config"], field: value}}
+            {**base, "placement": {**base["placement"], field: value}}
         )
 
 
@@ -390,7 +371,7 @@ def test_active_health_requires_repeat_or_critical_signal_for_rehabilitation():
 
     assert first["job-1"]["rehabilitation_eligible"] is False
     assert second["job-1"]["rehabilitation_eligible"] is True
-    assert job["health"]["status"] == "degraded"
+    assert snapshot.job_intents["job-1"].job["health"]["status"] == "degraded"
     assert second["job-1"] is not runner._health_state["job-1"]
 
 

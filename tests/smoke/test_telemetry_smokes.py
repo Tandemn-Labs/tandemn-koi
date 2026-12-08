@@ -2,9 +2,11 @@ import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from resource_fixtures import observe, resource_map
+from resource_fixtures import rank as planned_rank
+from resource_fixtures import snapshot as planning_snapshot
 from src.core.candidate_graph import CandidateGraph
 from src.core.models import Node
-from src.infra.resource_map import ClusterResourceSnapshot, ResourceMapManager
 from src.infra.telemetry import StoreTelemetry
 
 
@@ -21,24 +23,12 @@ def _graph():
 
 
 def _snapshot():
-    shape = {"rank_id": "rank_0", "mechanism_id": "mech_1", "model_id": "m"}
-    return ClusterResourceSnapshot(
-        tick=1,
-        resources={},
-        active_jobs=[
-            {
-                "job_id": "job_1",
-                "job_features": {"type": "online"},
-                "active_chains": [
-                    {"chain_id": "rank_0_chain_0", "shape_json": dict(shape)},
-                    {"chain_id": "rank_0_chain_1", "shape_json": dict(shape)},
-                ],
-            }
-        ],
-        pending_jobs=[],
-        model_catalogs={},
-        hardware_catalog={},
+    rm = resource_map(count=2)
+    observed = planned_rank(
+        node="gpu", maximum=2, minimum=2, rank_id="rank_0", mechanism_id="mech_1"
     )
+    observe(rm, "job_1", observed, chains=2, bound=2)
+    return planning_snapshot({"job_1": {"kind": "online", "status": "running"}}, rm=rm)
 
 
 def _row(chain_index, rank_id="rank_0", job_id="job_1", ts=None, **metrics):
@@ -61,29 +51,15 @@ class _Store:
 
 class StoreTelemetrySmokeTests(unittest.TestCase):
     def test_tp2_gpu_rows_form_one_multi_sample_rank_trajectory(self):
-        snapshot = ClusterResourceSnapshot(
-            tick=1,
-            resources={},
-            active_jobs=[
-                {
-                    "job_id": "job_1",
-                    "job_features": {"type": "online"},
-                    "active_chains": [
-                        {
-                            "chain_id": "rank_0_chain_0",
-                            "shape_json": {
-                                "rank_id": "rank_0",
-                                "mechanism_id": "mech_1",
-                                "model_id": "m",
-                            },
-                        }
-                    ],
-                }
-            ],
-            pending_jobs=[],
-            model_catalogs={},
-            hardware_catalog={},
+        rm = resource_map(count=2)
+        observe(
+            rm,
+            "job_1",
+            planned_rank(node="gpu", rank_id="rank_0", mechanism_id="mech_1"),
+            chains=1,
+            bound=1,
         )
+        snapshot = planning_snapshot({"job_1": {"kind": "online", "status": "running"}}, rm=rm)
         first = datetime(2026, 1, 1, 0, 0, 10, tzinfo=UTC)
         second = datetime(2026, 1, 1, 0, 0, 20, tzinfo=UTC)
         telemetry = StoreTelemetry(
@@ -199,67 +175,13 @@ class StoreTelemetrySmokeTests(unittest.TestCase):
             list(telemetry.iter_per_rank(bundle))
 
     def test_rank_replicas_and_metric_indexes_share_chain_ids(self):
-        class Model:
-            def __init__(self, **values):
-                self.values = values
-
-            def model_dump(self, mode="json"):
-                return self.values
-
-        running_job = SimpleNamespace(
-            job=Model(
-                job_id="job_1",
-                user_id="user_1",
-                kind="inference",
-                status="running",
-                created_at=None,
-                finished_at=None,
-                finish_reason=None,
-                spec_json={},
-            ),
-            ranks=[
-                Model(
-                    rank_id="rank_0",
-                    plan_id="plan_1",
-                    role="aggregate",
-                    status="running",
-                    shape_json={"mechanism_id": "mech_1"},
-                    n_replicas=2,
-                )
-            ],
-        )
-
-        failed_rank = Model(
-            rank_id="rank_failed",
-            plan_id="plan_0",
-            role="decode",
-            status="failed",
-            shape_json={"count": 8, "gpu_type": "H100"},
-            n_replicas=1,
-            reason_code="OOM",
-            updated_at="2026-08-23T12:00:00+00:00",
-        )
-        job = ResourceMapManager._running_job_to_summary(running_job, [failed_rank])
+        snapshot = _snapshot()
+        view = snapshot.get_job_detail("job_1")
         self.assertEqual(
-            [chain["chain_id"] for chain in job["active_chains"]],
+            [chain.chain_id for chain in view.ranks["rank_0"].resource_state.chains],
             ["rank_0_chain_0", "rank_0_chain_1"],
         )
-        self.assertTrue(
-            all(chain["shape_json"]["rank_id"] == "rank_0" for chain in job["active_chains"])
-        )
-        self.assertEqual(
-            job["recent_rank_failures"],
-            [
-                {
-                    "rank_id": "rank_failed",
-                    "plan_id": "plan_0",
-                    "role": "decode",
-                    "shape_json": {"count": 8, "gpu_type": "H100"},
-                    "reason_code": "OOM",
-                    "failed_at": "2026-08-23T12:00:00+00:00",
-                }
-            ],
-        )
+        self.assertEqual(view.ranks["rank_0"].placement.rank_id, "rank_0")
 
         telemetry = StoreTelemetry(
             user_id="user_1",
@@ -272,52 +194,8 @@ class StoreTelemetrySmokeTests(unittest.TestCase):
             candidate_graph=_graph(),
             now_fn=lambda: datetime(2026, 1, 1, 0, 5, 0, tzinfo=UTC),
         )
-        snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
         rank = next(telemetry.iter_per_rank(telemetry.collect_telemetry(0, 1, snapshot)))
         self.assertEqual(rank.y_observed["throughput_token_per_sec"].tolist(), [30.0])
-
-    def test_running_jobs_requests_failures_since_snapshot_cutoff(self):
-        cutoff = datetime(2026, 8, 23, 12, 0, tzinfo=UTC)
-        calls = []
-
-        class JobStore:
-            def running_jobs(self, user_id):
-                job = SimpleNamespace(
-                    job_id="job_1",
-                    model_dump=lambda mode="json": {
-                        "job_id": "job_1",
-                        "user_id": user_id,
-                        "spec_json": {},
-                    },
-                )
-                return [
-                    SimpleNamespace(
-                        job=job,
-                        ranks=[],
-                    )
-                ]
-
-            def failed_ranks_since(self, job_id, since):
-                calls.append((job_id, since))
-                return [
-                    {
-                        "rank_id": "rank_failed",
-                        "plan_id": "plan_1",
-                        "role": "decode",
-                        "status": "failed",
-                        "shape_json": {"count": 8},
-                        "reason_code": "OOM",
-                        "updated_at": "2026-08-23T12:00:00+00:00",
-                    }
-                ]
-
-        manager = ResourceMapManager(user_id="user_1")
-        manager._job_store = lambda: JobStore()
-
-        jobs = manager.get_running_jobs(failure_since=cutoff)
-
-        self.assertEqual(calls, [("job_1", cutoff)])
-        self.assertEqual(jobs[0]["recent_rank_failures"][0]["reason_code"], "OOM")
 
 
 if __name__ == "__main__":

@@ -1,15 +1,23 @@
 import unittest
+from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock
 
 import numpy as np
+from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
+from resource_fixtures import rank as planned_rank
 from src.core.candidate_graph import CandidateGraph
 from src.core.confidence_service import ConfidenceService
 from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node
 from src.cost.dro import DRO
-from src.infra.deployment_x import _gpu, build_deployment_x_index, materialize_launch_config
-from src.infra.resource_map import ClusterResourceSnapshot, ResourceMapManager
+from src.infra.deployment_x import (
+    _catalog_by_instance,
+    _gpu,
+    build_deployment_x_index,
+    materialize_launch_config,
+)
 from src.orchestrator.fsm_states import TickContext, TickRunner
 from src.validation.cusum import Cusum, CusumResult
 from src.validation.icp import ICP, ICPResult
@@ -76,26 +84,25 @@ def _snapshot():
         "request_arrival_rate": 100,
         "multi_turn_avg_turns": 2.0,
         "total_token_budget": 1000,
-        "deadline_hours": 2,
+        "deadline_hrs": 2,
         "target_p99_ttft_ms": 200,
         "target_p99_tpot_ms": 40,
         "gpu_mem_util": 0.99,
     }
-    shape = {
-        "rank_id": "rank_a",
-        "env": list(ENV_LABEL),
-        "model_id": "Qwen/Qwen2.5-72B-Instruct",
-        "count": 8,
-        "gpu_count": 8,
-        "instance_type": "p5.48xlarge",
-        "tp": 8,
-        "pp": 1,
-        "target_p99_ttft_ms": 200,
-        "target_p99_tpot_ms": 40,
-        "predicted_y": {"p99_ttft_ms": 90.0},
-        "predicted_v": {"kv_cache_util": 0.1},
-        "prediction_lineage": {"schema_version": 3, "deployment_id": "deploy-a"},
-    }
+    rank = planned_rank(
+        cluster=ENV,
+        node="p5.48xlarge",
+        tp=8,
+        maximum=2,
+        minimum=2,
+        rank_id="rank_a",
+        mechanism_id=None,
+        planning={
+            "predicted_y": {"p99_ttft_ms": 90.0},
+            "predicted_v": {"kv_cache_util": 0.1},
+            "prediction_lineage": {"schema_version": 3, "deployment_id": "deploy-a"},
+        },
+    ).to_dict()
     return ClusterResourceSnapshot(
         tick=1,
         resources={
@@ -121,12 +128,14 @@ def _snapshot():
         active_jobs=[
             {
                 "job_id": "job_1",
-                "user_id": "user_1",
-                "job_features": features,
-                "spec_json": {"job_features": features},
-                "active_chains": [
-                    {"chain_id": "chain_1", "target_node": ENV, "shape_json": dict(shape)},
-                    {"chain_id": "chain_2", "target_node": ENV, "shape_json": dict(shape)},
+                **features,
+                "ranks": [
+                    {
+                        **rank,
+                        "observed_chains": 2,
+                        "bound_chains": 2,
+                        "chain_ids": ["chain_1", "chain_2"],
+                    }
                 ],
             }
         ],
@@ -176,13 +185,16 @@ def _hardware_catalog():
 def _azure_hardware_catalog():
     return {
         "cloud": "azure",
-        "regions": ["eastus"],
-        "instance_types": [
+        "regions": [
             {
-                "instance_type": "Standard_ND96amsr_A100_v4",
-                "accelerators": [],
-                "network": {"network_cards": [{"peak_bandwidth_gbps": 1600}]},
-                "offerings": [{"region": "eastus"}],
+                "region": "eastus",
+                "instance_types": [
+                    {
+                        "instance_type": "Standard_ND96amsr_A100_v4",
+                        "accelerators": [],
+                        "network": {"network_cards": [{"peak_bandwidth_gbps": 1600}]},
+                    }
+                ],
             }
         ],
     }
@@ -269,52 +281,29 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
         self.assertEqual(gpu["name"], "A100-80GB")
 
-    def test_rtx_pro_6000_aliases_match_catalog_and_model_profiles(self):
-        hardware = {
-            "accelerators": [
-                {
-                    "kind": "gpu",
-                    "name": "RTX-PRO-6000-BSE",
-                    "canonical_gpu_name": "RTX-PRO-6000-BSE",
-                }
-            ]
-        }
-        catalog = {
-            "model_id": "model",
-            "max_num_seq": [{"gpu_type": "RTXPRO6000", "value": 128}],
-        }
-
-        self.assertEqual(_gpu(hardware, "RTX-PRO-6000")["name"], "RTX-PRO-6000-BSE")
-        self.assertEqual(materialize_launch_config(catalog, "RTX-PRO-6000-BSE")["max_num_seq"], 128)
-
     def test_hardware_catalog_merges_aws_and_azure_store_rows(self):
-        """Expose Azure instances alongside the default AWS catalog."""
-        catalogs = [
-            SimpleNamespace(catalog=_hardware_catalog()),
-            SimpleNamespace(catalog=_azure_hardware_catalog()),
-        ]
-        store = SimpleNamespace(all=lambda: catalogs)
-
-        with patch("tandemn_system_data.clients.HardwareCatalogStore", return_value=store):
-            catalog = ResourceMapManager(postgres_client=object()).hardware_catalog()
-
-        by_instance = {
-            (region["cloud"], region["region"], instance["instance_type"])
-            for region in catalog["regions"]
-            for instance in region["instance_types"]
-        }
+        """Index both providers using the same region-grouped structure."""
+        by_instance = _catalog_by_instance(
+            {"aws": _hardware_catalog(), "azure": _azure_hardware_catalog()}
+        )
         self.assertIn(("aws", "us-east-2", "p5.48xlarge"), by_instance)
         self.assertIn(("azure", "eastus", "Standard_ND96amsr_A100_v4"), by_instance)
 
+    def test_hardware_catalog_requires_region_objects(self):
+        with self.assertRaises(TypeError):
+            _catalog_by_instance({"azure": {"regions": ["eastus"], "instance_types": []}})
+
     def test_composite_ranks_split_workload_by_traffic_share(self):
         snapshot = _snapshot()
-        first = snapshot.active_jobs[0]["active_chains"][0]
-        second = snapshot.active_jobs[0]["active_chains"][1]
-        first["shape_json"]["rank_traffic_share"] = 0.4
-        second["shape_json"]["rank_id"] = "rank_b"
-        second["shape_json"]["rank_traffic_share"] = 0.6
-        for chain in (first, second):
-            chain["shape_json"]["prediction_lineage"]["partial_admission"] = {
+        ranks = snapshot.job_intents["job_1"].ranks
+        first = ranks["rank_a"]
+        first.placement = replace(first.placement, min_chains=1, max_chains=1)
+        ranks["rank_b"] = deepcopy(ranks["rank_a"])
+        second = ranks["rank_b"]
+        second.placement = replace(second.placement, rank_id="rank_b", rank_traffic_share=0.6)
+        first.placement = replace(first.placement, rank_traffic_share=0.4)
+        for rank in (first, second):
+            rank.planning.prediction_lineage["partial_admission"] = {
                 "mode": "advisory",
                 "enforced": False,
             }
@@ -326,8 +315,8 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
     def test_single_rank_honors_explicit_traffic_share(self):
         snapshot = _snapshot()
-        for chain in snapshot.active_jobs[0]["active_chains"]:
-            chain["shape_json"]["rank_traffic_share"] = 0.4
+        rank = snapshot.job_intents["job_1"].ranks["rank_a"]
+        rank.placement = replace(rank.placement, rank_traffic_share=0.4)
 
         index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
@@ -342,9 +331,9 @@ class DeploymentXSmokeTests(unittest.TestCase):
             "served_fraction": 0.4,
             "enforced": False,
         }
-        for chain in snapshot.active_jobs[0]["active_chains"]:
-            chain["shape_json"]["rank_traffic_share"] = 0.4
-            chain["shape_json"]["prediction_lineage"]["partial_admission"] = evidence
+        rank = snapshot.job_intents["job_1"].ranks["rank_a"]
+        rank.placement = replace(rank.placement, rank_traffic_share=0.4)
+        rank.planning.prediction_lineage["partial_admission"] = evidence
 
         index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
@@ -354,8 +343,8 @@ class DeploymentXSmokeTests(unittest.TestCase):
         for share in (0.0, -0.1, 1.1, float("inf"), float("nan")):
             with self.subTest(share=share):
                 snapshot = _snapshot()
-                for chain in snapshot.active_jobs[0]["active_chains"]:
-                    chain["shape_json"]["rank_traffic_share"] = share
+                rank = snapshot.job_intents["job_1"].ranks["rank_a"]
+                rank.placement = replace(rank.placement, rank_traffic_share=share)
 
                 with self.assertRaisesRegex(ValueError, "finite and in"):
                     build_deployment_x_index(
@@ -465,8 +454,8 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
     def test_missing_rank_id_is_contract_error(self):
         snapshot = _snapshot()
-        shape = snapshot.active_jobs[0]["active_chains"][0]["shape_json"]
-        shape.pop("rank_id")
+        rank = snapshot.job_intents["job_1"].ranks["rank_a"]
+        rank.placement = replace(rank.placement, rank_id=None)
 
         with self.assertRaises(ValueError):
             build_deployment_x_index(snapshot, x_fields=_x_fields())
@@ -523,10 +512,9 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
     def test_prediction_ledger_restores_lineage_after_store_enrichment(self):
         snapshot = _snapshot()
-        chains = snapshot.active_jobs[0]["active_chains"]
-        for chain in chains:
-            chain["shape_json"].pop("prediction_lineage")
-            chain["shape_json"]["engine_version"] = "store-enriched"
+        rank = snapshot.job_intents["job_1"].ranks["rank_a"]
+        rank.planning.prediction_lineage = None
+        rank.placement = replace(rank.placement, engine_version="store-enriched")
         runner = TickRunner(
             evidence_store=_EvidenceStore(),
             telemetry=_Telemetry(),
@@ -543,28 +531,23 @@ class DeploymentXSmokeTests(unittest.TestCase):
             executor=object(),
             candidate_graph=_candidate_graph(),
         )
-        signature = runner._prediction_shape_signature(
-            {
-                "env": list(ENV_LABEL),
-                "config": {
-                    "instance_type": "p5.48xlarge",
-                    "gpu_count": 8,
-                    "tp": 8,
-                    "pp": 1,
-                    "engine_version": "store-enriched",
-                },
-                "max_chains": 2,
-            }
+        cached = deepcopy(rank)
+        cached.placement = replace(
+            cached.placement,
+            **{
+                **materialize_launch_config(
+                    snapshot.model_catalog("Qwen/Qwen2.5-72B-Instruct"), "H100"
+                ),
+                **cached.placement.launch_config(),
+            },
         )
-        runner._prediction_ledger[("job_1", "rank_a")] = {
-            "predicted_y": {"p99_ttft_ms": 90.0},
-            "predicted_v": {"kv_cache_util": 0.1},
-            "prediction_lineage": {"schema_version": 3, "deployment_id": "deploy-a"},
-            "mechanism_id": "M_committed",
-            "shape_signature": signature,
-        }
+        cached.planning.prediction_lineage = {"schema_version": 3, "deployment_id": "deploy-a"}
+        cached.planning.mechanism_id = "M_committed"
+        runner._prediction_ledger[("job_1", "rank_a")] = cached
+        runner.resource_map = Mock()
+        runner.resource_map.snapshot_resource_state.return_value = snapshot
         ctx = TickContext(tick=1, cluster_snapshot=snapshot)
-
+        runner.S0(ctx)
         index = runner._build_deployment_x_index(ctx)
 
         deployment = index.resolve("job_1", "rank_a")
@@ -717,19 +700,10 @@ class DeploymentXSmokeTests(unittest.TestCase):
     def test_s2_computes_icp_once_per_unique_edge_per_tick(self):
         graph, mechanism = _diagnostic_graph()
         snapshot = _snapshot()
-        chains = snapshot.active_jobs[0]["active_chains"]
-        for chain in chains:
-            chain["shape_json"]["rank_traffic_share"] = 0.5
-        second = {
-            **chains[0],
-            "chain_id": "chain_b",
-            "shape_json": {
-                **chains[0]["shape_json"],
-                "rank_id": "rank_b",
-                "rank_traffic_share": 0.5,
-            },
-        }
-        chains.append(second)
+        ranks = snapshot.job_intents["job_1"].ranks
+        ranks["rank_a"].placement = replace(ranks["rank_a"].placement, rank_traffic_share=0.5)
+        ranks["rank_b"] = deepcopy(ranks["rank_a"])
+        ranks["rank_b"].placement = replace(ranks["rank_b"].placement, rank_id="rank_b")
 
         class TwoRankTelemetry(_Telemetry):
             def iter_per_rank(self, bundle):
@@ -783,8 +757,8 @@ class DeploymentXSmokeTests(unittest.TestCase):
     def test_s2_only_learns_semantically_comparable_online_outcomes(self):
         def evidence_for_depth(depth):
             snapshot = _snapshot()
-            for chain in snapshot.active_jobs[0]["active_chains"]:
-                chain["shape_json"]["predicted_y"].update(
+            for entry in snapshot.job_intents["job_1"].ranks.values():
+                entry.planning.predicted_y.update(
                     throughput_token_per_sec=100.0,
                     p99_tpot_ms=5.0,
                 )
@@ -1066,6 +1040,9 @@ class _MechanismRegistry:
 
 
 class _ResourceMap:
+    def reconcile_job_statuses(self, snapshot):
+        pass
+
     def hardware_catalog(self):
         raise AssertionError("S1 must use the captured hardware catalog")
 

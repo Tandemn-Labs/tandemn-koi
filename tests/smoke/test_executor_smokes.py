@@ -1,5 +1,6 @@
 import unittest
 
+from resource_fixtures import rank as planned_rank
 from src.core.models import Plan
 from src.executor.executor import Executor, StorePlanExecutor
 
@@ -24,11 +25,15 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
         self.assertEqual(ack, [{"plan_id": store.plan.plan_id, "status": "created"}])
         self.assertEqual(store.plan.user_id, "user_1")
         self.assertEqual(store.plan.tick_rationale, "place one rank")
-        self.assertTrue(store.plan.actions[0].ladder[0]["rank_id"].startswith("rank_"))
-        self.assertEqual(store.plan.actions[0].ladder[0]["predicted_y"], {"p99_ttft_ms": 120.0})
-        self.assertEqual(store.plan.actions[0].ladder[0]["predicted_v"], {"kv_cache_util": 0.4})
+        self.assertTrue(store.plan.actions[0].ladder[0]["placement"]["rank_id"].startswith("rank_"))
         self.assertEqual(
-            store.plan.actions[0].ladder[0]["prediction_lineage"]["deployment_id"],
+            store.plan.actions[0].ladder[0]["planning"]["predicted_y"], {"p99_ttft_ms": 120.0}
+        )
+        self.assertEqual(
+            store.plan.actions[0].ladder[0]["planning"]["predicted_v"], {"kv_cache_util": 0.4}
+        )
+        self.assertEqual(
+            store.plan.actions[0].ladder[0]["planning"]["prediction_lineage"]["deployment_id"],
             "deploy-0",
         )
         self.assertEqual(store.plan.actions[0].target_tps, 10.0)
@@ -48,7 +53,7 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
                 "admission_mode": "advisory",
             }
         )
-        action["ladder"][0]["rank_traffic_share"] = 0.6
+        action["ladder"][0]["placement"]["rank_traffic_share"] = 0.6
 
         plan = Plan.from_raw(raw, tick=7)
         StorePlanExecutor("user_1", plan_store=store).send_to_executor(plan)
@@ -56,7 +61,7 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
         stored_action = store.plan.actions[0]
         self.assertEqual(plan.actions[0].target_tps, 100.0)
         self.assertEqual(stored_action.target_tps, 100.0)
-        self.assertEqual(stored_action.ladder[0]["rank_traffic_share"], 1.0)
+        self.assertEqual(stored_action.ladder[0]["placement"]["rank_traffic_share"], 1.0)
 
     def test_advisory_multi_rank_shares_are_normalized_for_full_target(self):
         store = _PlanStore()
@@ -74,18 +79,21 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
             }
         )
         first = action["ladder"][0]
-        first["rank_traffic_share"] = 0.2
+        first["placement"]["rank_traffic_share"] = 0.2
         action["ladder"].append(
             {
                 **first,
-                "rank_id": "second-rank",
-                "rank_traffic_share": 0.4,
+                "placement": {
+                    **first["placement"],
+                    "rank_id": "second-rank",
+                    "rank_traffic_share": 0.4,
+                },
             }
         )
 
         StorePlanExecutor("user_1", plan_store=store).send_to_executor(Plan.from_raw(raw, tick=7))
 
-        shares = [rank["rank_traffic_share"] for rank in store.plan.actions[0].ladder]
+        shares = [rank["placement"]["rank_traffic_share"] for rank in store.plan.actions[0].ladder]
         self.assertAlmostEqual(sum(shares), 1.0)
         self.assertAlmostEqual(shares[0], 1.0 / 3.0)
         self.assertAlmostEqual(shares[1], 2.0 / 3.0)
@@ -114,7 +122,7 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
         StorePlanExecutor("user_1", plan_store=store).send_to_executor(_raw_place_plan())
 
         self.assertEqual(store.plan.actions[0].job_id, "job_1")
-        self.assertTrue(store.plan.actions[0].ladder[0]["rank_id"].startswith("rank_"))
+        self.assertTrue(store.plan.actions[0].ladder[0]["placement"]["rank_id"].startswith("rank_"))
 
 
 def _raw_place_plan():
@@ -128,18 +136,19 @@ def _raw_place_plan():
                 "target_p99_ttft_ms": 500.0,
                 "target_p99_tpot_ms": 50.0,
                 "ladder": [
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {"gpu_count": 1},
-                        "max_chains": 1,
-                        "predicted_y": {"p99_ttft_ms": 120.0},
-                        "predicted_v": {"kv_cache_util": 0.4},
-                        "prediction_lineage": {
-                            "schema_version": 3,
-                            "deployment_id": "deploy-0",
+                    planned_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                        mechanism_id=None,
+                        planning={
+                            "predicted_y": {"p99_ttft_ms": 120.0},
+                            "predicted_v": {"kv_cache_util": 0.4},
+                            "prediction_lineage": {
+                                "schema_version": 3,
+                                "deployment_id": "deploy-0",
+                            },
                         },
-                    }
+                    ).to_dict()
                 ],
             }
         ],
