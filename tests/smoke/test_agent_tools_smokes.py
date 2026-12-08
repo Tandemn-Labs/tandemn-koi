@@ -3,11 +3,21 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
+from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
+from resource_fixtures import rank as planned_rank
 from src.agent.tools import agent_tools
 from src.core.candidate_graph import CandidateGraph
 from src.core.mechanism_registry import MechanismRegistry
-from src.core.models import Edge, EdgeMetadata, Mechanism, Node, PlanAction, RankSpec
-from src.infra.resource_map import ClusterResourceSnapshot, ResourceMapManager
+from src.core.models import (
+    Edge,
+    EdgeMetadata,
+    Mechanism,
+    Node,
+    PlanAction,
+    RankPlanningView,
+    target_key,
+)
+from src.infra.resource_map import ResourceMapManager
 from src.prediction.surrogate import (
     SurrogateExecutionError,
     SurrogateMemoryNoFit,
@@ -15,12 +25,41 @@ from src.prediction.surrogate import (
 )
 
 
+def _proposed_rank(
+    *,
+    cluster,
+    node,
+    tp=1,
+    pp=1,
+    maximum=1,
+    minimum=None,
+    rank_id=None,
+    mechanism_id=None,
+    planning=None,
+    **launch,
+):
+    if isinstance(cluster, (list, tuple)):
+        cluster = "|".join(cluster)
+    return planned_rank(
+        cluster=cluster,
+        node=node,
+        tp=tp,
+        pp=pp,
+        maximum=maximum,
+        minimum=maximum if minimum is None else minimum,
+        rank_id=rank_id,
+        mechanism_id=mechanism_id,
+        planning=planning,
+        **launch,
+    ).to_dict()
+
+
 class _DRO:
     def compute_dro_band(self, y_hat):
         return {}
 
 
-class _ResourceMap:
+class _ResourceMap(ResourceMapManager):
     def snapshot(self):
         return _Snapshot()
 
@@ -76,7 +115,7 @@ class _ResourceMap:
         gpus = rank.gpus_per_chain()
         return {
             "allocation_kind": "gpu",
-            "instance_type": rank.config.get("instance_type"),
+            "instance_type": rank.placement.node_type_id,
             "gpus_per_unit": gpus,
             "price_per_unit_hour": None,
             "capacity_per_replica": gpus,
@@ -167,15 +206,9 @@ class AgentToolsSmokeTests(unittest.TestCase):
         env = "reserved|aws|us-east-1|use1-az1|H100"
         resources[env]["pools"][0].update(price_per_instance_hour=55.04, free=8)
         snapshot = _Snapshot(resources)
-        rank = RankSpec.from_dict(
-            {
-                "role": "aggregate",
-                "env": env.split("|"),
-                "config": {"instance_type": "p5.48xlarge", "gpu_count": 8, "tp": 8, "pp": 1},
-                "max_chains": 1,
-            }
-        )
+        rank = RankPlanningView.from_dict(_proposed_rank(cluster=env, node="p5.48xlarge", tp=8))
         features = {
+            "kind": "online",
             "model_id": "Qwen/Qwen2.5-72B-Instruct",
             "request_arrival_rate": 1.0,
             "isl_token_avg": 100,
@@ -191,34 +224,30 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 dro=_DRO(),
             ),
             patch.object(
-                manager, "resources_summary", side_effect=AssertionError("fresh resource read")
+                manager, "snapshot_resource_map", side_effect=AssertionError("fresh resource read")
             ) as read,
             patch.object(
-                manager, "snapshot", side_effect=AssertionError("snapshot refresh")
+                manager, "snapshot_resource_state", side_effect=AssertionError("snapshot refresh")
             ) as refresh,
-            patch.object(
-                manager, "model_catalog", side_effect=AssertionError("fresh model read")
-            ) as model_read,
-            patch.object(
-                manager, "hardware_catalog", side_effect=AssertionError("fresh hardware read")
-            ) as hardware_read,
         ):
             payload = agent_tools._rank_prediction_payload(rank, features)
-            sized = agent_tools.size_ladder([rank.to_dict()], features, target_tps=100)
+            sized = agent_tools.size_ladder(
+                [rank.to_dict()], features, target_tps=100, job_id="job_1"
+            )
             pricing = agent_tools._switch_pricing_map()
             simulation = agent_tools.simulate_allocation(
                 {"actions": [{"job_id": "job_1", "type": "place", "ladder": [rank.to_dict()]}]}
             )
             read.assert_not_called()
             refresh.assert_not_called()
-            model_read.assert_not_called()
-            hardware_read.assert_not_called()
         self.assertEqual(payload["job_config"]["price_per_hour"], 55.04)
         self.assertEqual(payload["job_config"]["gpu_mem_gb"], 80)
         self.assertEqual(payload["job_config"]["model_params_b"], 70)
         self.assertEqual(len(sized["ranks"]), 1)
-        self.assertEqual(pricing[env]["by_instance_type"]["p5.48xlarge"], 55.04)
-        self.assertEqual(simulation[env]["free_after"], 0)
+        key = target_key((env, "default", "p5.48xlarge"))
+        self.assertEqual(pricing[key]["by_instance_type"]["p5.48xlarge"], 55.04)
+        self.assertTrue(simulation["feasible"])
+        self.assertEqual(simulation["remaining"][key], [0])
         self.assertEqual(resources[env]["free"], 8)
         self.assertEqual(resources[env]["pools"][0]["free"], 8)
 
@@ -333,7 +362,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            registry.match_scope(stored, {"type": "online", "tp": 2})["quality"],
+            registry.match_scope(stored, {"kind": "online", "type": "online", "tp": 2})["quality"],
             "exact",
         )
 
@@ -376,6 +405,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             agent_tools.bind_tools(mechanism_registry=registry, confidence_service=Confidence())
             matches = agent_tools.get_scope(
                 {
+                    "kind": "online",
                     "type": "online",
                     "shared_prefix_length_avg": 500,
                     "peak_to_mean_ratio": 2,
@@ -420,20 +450,15 @@ class AgentToolsSmokeTests(unittest.TestCase):
             agent_tools._CTX.confidence_service = Confidence()
             agent_tools._CTX.resource_map = None
             matches = agent_tools.get_applicable_mechanisms(
+                _proposed_rank(
+                    cluster="reserved|aws|us-east-1|use1-az1|H100",
+                    node="p5.48xlarge",
+                    maximum=4,
+                ),
                 {
-                    "role": "aggregate",
-                    "env": [
-                        "reserved",
-                        "aws",
-                        "us-east-1",
-                        "use1-az1",
-                        "H100",
-                    ],
-                    "config": {"tp": 1, "pp": 1, "gpu_count": 1},
-                    "max_chains": 4,
-                },
-                {
+                    "kind": "online",
                     "type": "online",
+                    "model_id": "meta-llama/Llama-3.1-8B-Instruct",
                     "request_arrival_rate": 1.0,
                     "priority_class": "STANDARD",
                 },
@@ -511,7 +536,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
             agent_tools._CTX.confidence_service = Confidence()
             agent_tools._CTX.mechanism_registry = registry
             knobs = agent_tools.get_influencing_knobs(
-                {"type": "online", "peak_to_mean_ratio": 2},
+                {"kind": "online", "type": "online", "peak_to_mean_ratio": 2},
                 "p99_tpot_ms",
             )
         finally:
@@ -527,7 +552,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
     def test_size_ladder_caps_each_instance_pool(self):
         env = "reserved|aws|us-east-1|us-east-1b|L40S"
 
-        class MixedResourceMap:
+        class MixedResourceMap(ResourceMapManager):
             def resources_summary(self):
                 return {
                     env: {
@@ -555,7 +580,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 pool = next(
                     pool
                     for pool in info["pools"]
-                    if pool["instance_type"] == rank.config["instance_type"]
+                    if pool["instance_type"] == rank.placement.node_type_id
                 )
                 return {
                     "allocation_kind": "instance",
@@ -593,6 +618,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 }
             }
             features = {
+                "kind": "online",
                 "type": "online",
                 "target_p99_ttft_ms": 100.0,
                 "target_p99_tpot_ms": 10.0,
@@ -600,61 +626,33 @@ class AgentToolsSmokeTests(unittest.TestCase):
 
             result = agent_tools.size_ladder(
                 [
-                    {
-                        "role": "aggregate",
-                        "env": env.split("|"),
-                        "config": {
-                            "instance_type": "g6e.xlarge",
-                            "gpu_count": 1,
-                            "tp": 1,
-                            "pp": 1,
-                        },
-                    },
-                    {
-                        "role": "aggregate",
-                        "env": env.split("|"),
-                        "config": {
-                            "instance_type": "g6e.12xlarge",
-                            "gpu_count": 2,
-                            "tp": 2,
-                            "pp": 1,
-                        },
-                    },
+                    _proposed_rank(cluster=env, node="g6e.xlarge"),
+                    _proposed_rank(cluster=env, node="g6e.12xlarge", tp=2),
                 ],
                 features,
                 target_tps=10_000,
+                job_id="job_1",
             )
 
             self.assertEqual(
-                [rank["max_replicas_by_capacity"] for rank in result["per_rank"]], [4, 3]
+                [rank["max_replicas_by_capacity"] for rank in result["per_rank"]], [4, 6]
             )
-            self.assertEqual([rank["max_chains"] for rank in result["ranks"]], [1, 1])
+            self.assertEqual([rank["placement"]["max_chains"] for rank in result["ranks"]], [1, 1])
             self.assertAlmostEqual(
-                sum(rank["rank_traffic_share"] for rank in result["ranks"]),
+                sum(rank["placement"]["rank_traffic_share"] for rank in result["ranks"]),
                 1.0,
             )
 
             shared = agent_tools.size_ladder(
-                [
-                    {
-                        "role": "aggregate",
-                        "env": env.split("|"),
-                        "config": {
-                            "instance_type": "g6e.12xlarge",
-                            "gpu_count": 2,
-                            "tp": 2,
-                            "pp": 1,
-                        },
-                    }
-                    for _ in range(2)
-                ],
+                [_proposed_rank(cluster=env, node="g6e.12xlarge", tp=2) for _ in range(2)],
                 features,
                 target_tps=10_000,
+                job_id="job_1",
             )
             self.assertEqual(
-                [rank["max_replicas_by_capacity"] for rank in shared["per_rank"]], [3, 2]
+                [rank["max_replicas_by_capacity"] for rank in shared["per_rank"]], [6, 6]
             )
-            self.assertEqual([rank["max_chains"] for rank in shared["ranks"]], [1, 1])
+            self.assertEqual([rank["placement"]["max_chains"] for rank in shared["ranks"]], [1, 1])
         finally:
             agent_tools._rank_prediction_payload = saved_payload
             agent_tools._predict_outcome_core = saved_predict
@@ -664,7 +662,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
     def test_size_ladder_marks_aic_memory_preflight_failure_physical_no_fit(self):
         env = "reserved|aws|us-east-1|us-east-1b|H100"
 
-        class ResourceMap:
+        class ResourceMap(ResourceMapManager):
             def resources_summary(self):
                 return {
                     env: {
@@ -716,20 +714,15 @@ class AgentToolsSmokeTests(unittest.TestCase):
             }
 
             result = agent_tools.size_ladder(
-                [
-                    {
-                        "role": "aggregate",
-                        "env": env.split("|"),
-                        "config": {
-                            "instance_type": "p5.4xlarge",
-                            "gpu_count": 1,
-                            "tp": 1,
-                            "pp": 1,
-                        },
-                    }
-                ],
-                {"type": "online", "target_p99_ttft_ms": 100.0, "target_p99_tpot_ms": 10.0},
+                [_proposed_rank(cluster=env, node="p5.4xlarge")],
+                {
+                    "kind": "online",
+                    "type": "online",
+                    "target_p99_ttft_ms": 100.0,
+                    "target_p99_tpot_ms": 10.0,
+                },
                 target_tps=100,
+                job_id="job_1",
             )
         finally:
             agent_tools._rank_prediction_payload = saved_payload
@@ -747,7 +740,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         self.assertEqual(
             agent_tools._online_sizing_rejection(
                 result,
-                {"type": "online", "target_p99_ttft_ms": 100.0},
+                {"kind": "online", "type": "online", "target_p99_ttft_ms": 100.0},
             )[0],
             "physical_no_fit",
         )
@@ -784,19 +777,14 @@ class AgentToolsSmokeTests(unittest.TestCase):
 
             result = agent_tools.size_ladder(
                 [
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {
-                            "instance_type": "p5.48xlarge",
-                            "gpu_count": 1,
-                            "tp": 1,
-                            "pp": 1,
-                        },
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                    )
                 ],
-                {"type": "batch"},
+                {"kind": "batch", "type": "batch"},
                 target_tps=100,
+                job_id="job_1",
             )
         finally:
             agent_tools._rank_prediction_payload = saved_payload
@@ -830,25 +818,21 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 "job_features": {},
             }
             features = {
+                "kind": "online",
                 "type": "online",
                 "target_p99_ttft_ms": 100.0,
                 "target_p99_tpot_ms": 10.0,
             }
             result = agent_tools.size_ladder(
                 [
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {
-                            "instance_type": "p5.48xlarge",
-                            "gpu_count": 1,
-                            "tp": 1,
-                            "pp": 1,
-                        },
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                    )
                 ],
                 features,
                 target_tps=100,
+                job_id="job_1",
             )
         finally:
             agent_tools._rank_prediction_payload = saved_payload
@@ -856,7 +840,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 setattr(agent_tools._CTX, name, value)
 
         self.assertEqual(len(result["ranks"]), 1)
-        self.assertEqual(result["ranks"][0]["max_chains"], 1)
+        self.assertEqual(result["ranks"][0]["placement"]["max_chains"], 1)
         self.assertEqual(result["candidate_kind"], "exploratory")
         self.assertEqual(result["failure_status"], "unsupported_prediction")
         self.assertEqual(result["per_rank"][0]["failure_status"], "unsupported_prediction")
@@ -877,21 +861,23 @@ class AgentToolsSmokeTests(unittest.TestCase):
             "job",
             "slice",
             {
-                "role": "aggregate",
-                "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                "config": {
-                    "instance_type": "p5.48xlarge",
-                    "gpu_count": 1,
-                    "tp": 2,
-                    "pp": 1,
+                "placement": {
+                    "cluster_id": "reserved|aws|us-east-1|use1-az1|H100",
+                    "pool_id": "default",
+                    "node_type_id": "p5.48xlarge",
+                    "tensor_parallelism": 0,
+                    "pipeline_parallelism": 1,
+                    "min_chains": 1,
+                    "max_chains": 1,
                 },
+                "planning": {},
             },
             {},
         )
 
         self.assertIsNone(result["candidate"])
         self.assertEqual(result["diag"]["status"], "invalid_config")
-        self.assertIn("gpu_count must equal tp*pp=2", result["diag"]["reason"])
+        self.assertIn("positive integer", result["diag"]["reason"])
 
     def test_size_ladder_reports_no_pool_capacity_without_prediction(self):
         class EmptyResourceMap(_ResourceMap):
@@ -923,25 +909,21 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 "job_features": {},
             }
             features = {
+                "kind": "online",
                 "type": "online",
                 "target_p99_ttft_ms": 100.0,
                 "target_p99_tpot_ms": 10.0,
             }
             result = agent_tools.size_ladder(
                 [
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {
-                            "instance_type": "p5.48xlarge",
-                            "gpu_count": 1,
-                            "tp": 1,
-                            "pp": 1,
-                        },
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                    )
                 ],
                 features,
                 target_tps=100,
+                job_id="job_1",
             )
         finally:
             agent_tools._rank_prediction_payload = saved_payload
@@ -950,10 +932,10 @@ class AgentToolsSmokeTests(unittest.TestCase):
 
         self.assertEqual(result["ranks"], [])
         self.assertEqual(result["failure_status"], "no_pool_capacity")
-        self.assertEqual(result["failure_reason"], "no free capacity in pool")
+        self.assertIn("cannot fit", result["failure_reason"])
         self.assertEqual(result["per_rank"][0]["failure_status"], "no_pool_capacity")
         self.assertEqual(result["per_rank"][0]["prediction_failures"], [])
-        self.assertEqual(result["per_rank"][0]["physical_violations"], [])
+        self.assertEqual(result["per_rank"][0]["physical_violations"][0]["code"], "pod_no_fit")
         self.assertEqual(
             agent_tools._online_sizing_rejection(result, features)[0],
             "no_pool_capacity",
@@ -982,20 +964,21 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 "job_features": {},
             }
             features = {
+                "kind": "online",
                 "type": "online",
                 "target_p99_ttft_ms": 100.0,
                 "target_p99_tpot_ms": 10.0,
             }
             result = agent_tools.size_ladder(
                 [
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                    )
                 ],
                 features,
                 target_tps=100,
+                job_id="job_1",
             )
         finally:
             agent_tools._rank_prediction_payload = saved_payload
@@ -1017,6 +1000,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         saved_payload = agent_tools._rank_prediction_payload
         saved_predict = agent_tools._predict_outcome_core
         features = {
+            "kind": "online",
             "type": "online",
             "target_p99_ttft_ms": 100.0,
             "target_p99_tpot_ms": 10.0,
@@ -1080,23 +1064,14 @@ class AgentToolsSmokeTests(unittest.TestCase):
                     )
                     result = agent_tools.size_ladder(
                         [
-                            {
-                                "role": "aggregate",
-                                "env": [
-                                    "reserved",
-                                    "aws",
-                                    "us-east-1",
-                                    "use1-az1",
-                                    "H100",
-                                ],
-                                "config": {
-                                    "instance_type": "p5.48xlarge",
-                                    "gpu_count": 1,
-                                },
-                            }
+                            _proposed_rank(
+                                cluster="reserved|aws|us-east-1|use1-az1|H100",
+                                node="p5.48xlarge",
+                            )
                         ],
                         features,
                         target_tps=100,
+                        job_id="job_1",
                     )
                     self.assertEqual(result["failure_status"], expected_status)
                     self.assertEqual(result["failure_reason"], expected_reason)
@@ -1133,19 +1108,20 @@ class AgentToolsSmokeTests(unittest.TestCase):
 
             result = agent_tools.size_ladder(
                 [
-                    {
-                        "rank_id": "rank-fallback",
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                        rank_id="rank-fallback",
+                    )
                 ],
                 {
+                    "kind": "online",
                     "type": "online",
                     "target_p99_ttft_ms": 100.0,
                     "target_p99_tpot_ms": 10.0,
                 },
                 target_tps=100.0,
+                job_id="job_1",
             )
         finally:
             agent_tools._rank_prediction_payload = saved_payload
@@ -1187,8 +1163,8 @@ class AgentToolsSmokeTests(unittest.TestCase):
             resources=resources,
             active_jobs=[],
             pending_jobs=[
-                {"job_id": "job_1", "status": "waiting"},
-                {"job_id": "job_2", "status": "waiting"},
+                {"job_id": "job_1", "status": "queued"},
+                {"job_id": "job_2", "status": "queued"},
             ],
             model_catalogs={},
             hardware_catalog={},
@@ -1222,32 +1198,28 @@ class AgentToolsSmokeTests(unittest.TestCase):
             agent_tools._CTX.cluster_snapshot = snapshot
             book = agent_tools.allocate_budget_book()
             slice_ = book["job_budgets"]["job_1"]
+            small = target_key((env, "default", "g6e.xlarge"))
+            large = target_key((env, "default", "g6e.12xlarge"))
+            capacity = {small: 4, large: 12}
 
             self.assertEqual(
                 agent_tools.get_user_envelopes(),
-                {"allowed_envs": [env], "denied_envs": [], "hard_quota": {env: 16}},
+                {"allowed_envs": list(capacity), "denied_envs": [], "hard_quota": capacity},
             )
             for job_budget in book["job_budgets"].values():
                 self.assertNotIn("user_id", job_budget)
-                self.assertEqual(job_budget["env_budget"], {env: 16})
-            self.assertEqual(
-                slice_["pool_budget"][env],
-                {"g6e.xlarge": 4, "g6e.12xlarge": 3},
-            )
+                self.assertEqual(job_budget["env_budget"], capacity)
             self.assertTrue(agent_tools.validate_budget_book(book)["ok"])
 
-            legacy_book = {"job_budgets": {"job_1": {"env_budget": {env: 16}}}}
+            legacy_book = {"job_budgets": {"job_1": {"env_budget": {large: 16}}}}
             legacy_result = agent_tools.validate_budget_book(legacy_book)
             self.assertFalse(legacy_result["ok"])
-            self.assertTrue(
-                any("pool_budget is required" in v for v in legacy_result["violations"])
-            )
+            self.assertTrue(any("exceeds free capacity" in v for v in legacy_result["violations"]))
 
             split_book = {
                 "job_budgets": {
                     job_id: {
-                        "env_budget": {env: 8},
-                        "pool_budget": {env: {"g6e.12xlarge": 2}},
+                        "env_budget": {large: 8},
                     }
                     for job_id in ("job_1", "job_2")
                 }
@@ -1256,32 +1228,24 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertTrue(split_result["ok"])
 
             unknown_target = agent_tools.validate_budget_book(
-                {"job_budgets": {"job_1": {"env_budget": {"missing-env": 0}}}}
+                {
+                    "job_budgets": {
+                        "job_1": {"env_budget": {target_key(("missing", "default", "gpu")): 0}}
+                    }
+                }
             )
             self.assertFalse(unknown_target["ok"])
-            self.assertIn("job job_1: env missing-env is not allowed", unknown_target["violations"])
+            self.assertTrue(any("is not allowed" in v for v in unknown_target["violations"]))
 
             action = PlanAction.from_dict(
                 {
                     "job_id": "job_1",
                     "type": "place",
-                    "ladder": [
-                        {
-                            "role": "aggregate",
-                            "env": env.split("|"),
-                            "config": {
-                                "instance_type": "g6e.12xlarge",
-                                "gpu_count": 2,
-                                "tp": 2,
-                                "pp": 1,
-                            },
-                            "max_chains": 4,
-                        }
-                    ],
+                    "ladder": [_proposed_rank(cluster=env, node="g6e.12xlarge", tp=2, maximum=7)],
                 }
             )
             self.assertIn(
-                "pool g6e.12xlarge",
+                "cannot fit",
                 agent_tools._budget_violations(action, slice_)[0],
             )
         finally:
@@ -1303,23 +1267,18 @@ class AgentToolsSmokeTests(unittest.TestCase):
             )
             result = agent_tools.size_ladder(
                 ranks=[
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "min_chains": 1,
-                        "max_chains": 2,
-                        "config": {
-                            "instance_type": "p5.48xlarge",
-                            "gpu_count": 1,
-                            "tp": 1,
-                            "pp": 1,
-                            "max_num_seq": 1,
-                            "block_size": 1,
-                        },
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                        maximum=2,
+                        minimum=1,
+                        max_num_seq=1,
+                        block_size=1,
+                    )
                 ],
                 job_features={
                     "model_id": "meta-llama/Llama-3.1-8B-Instruct",
+                    "kind": "online",
                     "type": "online",
                     "request_arrival_rate": 1.0,
                     "output_len_tokens_avg": 100.0,
@@ -1328,6 +1287,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                     "target_p99_tpot_ms": 10.0,
                     "max_num_batched_tokens": 1,
                 },
+                job_id="job_1",
             )
 
             self.assertTrue(result["meets_target"])
@@ -1343,8 +1303,8 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(job_config["interconnect_type"], "efa")
             self.assertEqual(job_config["dp"], 2)
             self.assertEqual(job_config["gpu_count"], 1)
-            self.assertEqual(result["ranks"][0]["min_chains"], 1)
-            self.assertEqual(result["ranks"][0]["max_chains"], 2)
+            self.assertEqual(result["ranks"][0]["placement"]["min_chains"], 1)
+            self.assertEqual(result["ranks"][0]["placement"]["max_chains"], 2)
             self.assertEqual(job_features["gpu_type"], "H100")
             self.assertEqual(job_features["market"], "reserved")
             self.assertEqual(job_features["cloud"], "aws")
@@ -1515,12 +1475,10 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 "sigma": 7.0,
                 "meets_target": True,
                 "ladder": [
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                        "max_chains": 1,
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                    )
                 ],
             }
             agent_tools._attach_peak_multiturn_stress(stressed, {"multi_turn_ratio": 0.5})
@@ -1606,20 +1564,29 @@ class AgentToolsSmokeTests(unittest.TestCase):
             agent_tools.bind_tools(mechanism_registry=registry)
             ladder = agent_tools._materialize_ladder(
                 [
-                    {
-                        "mechanism_id": "M_test",
-                        "config": {"tp": 1, "max_num_seq": 1, "block_size": 1},
-                    }
+                    _proposed_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                        mechanism_id="M_test",
+                        max_num_seq=1,
+                        block_size=1,
+                    )
                 ]
             )
 
-            self.assertEqual(ladder.ranks[0].config, {"tp": 1})
+            self.assertEqual(ladder.ranks[0].config["tp"], 1)
+            self.assertEqual(ladder.ranks[0].config["max_num_seq"], 1)
             self.assertEqual(
                 [mechanism.mechanism_id for mechanism in ladder.applicable_mechanisms],
                 ["M_test"],
             )
             with self.assertRaisesRegex(ValueError, "unknown mechanism_id"):
-                agent_tools._materialize_ladder([{"mechanism_id": "M_missing", "config": {}}])
+                proposed = _proposed_rank(
+                    cluster="reserved|aws|us-east-1|use1-az1|H100",
+                    node="p5.48xlarge",
+                    mechanism_id="M_missing",
+                )
+                agent_tools._materialize_ladder([proposed])
         finally:
             agent_tools._CTX.mechanism_registry = saved
 
@@ -1643,9 +1610,9 @@ class AgentToolsSmokeTests(unittest.TestCase):
             brief = agent_tools.get_job_brief("job_1")
 
             self.assertNotIn("user_id", brief)
-            self.assertEqual(brief["job_features"]["model_id"], "meta-llama/Llama-3.1-8B-Instruct")
+            self.assertEqual(brief["job"]["model_id"], "meta-llama/Llama-3.1-8B-Instruct")
             self.assertEqual(brief["model_catalog"]["model_params_b"], 70.0)
-            self.assertNotIn("model_params_b", brief["job_features"])
+            self.assertNotIn("model_params_b", brief["job"])
             self.assertEqual(brief["mechanism_candidates"], [])
             self.assertNotIn("applicable_mechanisms", brief)
         finally:
@@ -1653,13 +1620,14 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 setattr(agent_tools._CTX, name, value)
 
     def test_switch_cost_adapter_uses_maximum_chain_count(self):
-        rank = RankSpec(
-            role="aggregate",
-            env=("reserved", "aws", "r1", "z1", "H100"),
-            config={"tp": 1, "pp": 1},
-            min_chains=1,
-            max_chains=3,
-            chain_id="rank-shape",
+        rank = RankPlanningView.from_dict(
+            _proposed_rank(
+                cluster="reserved|aws|us-east-1|use1-az1|H100",
+                node="p5.48xlarge",
+                maximum=3,
+                minimum=1,
+                planning={"chain_id": "rank-shape"},
+            )
         )
         for value in (rank, rank.to_dict()):
             chain = agent_tools._materialize_chain_list([value])[0]
@@ -1688,12 +1656,10 @@ class AgentToolsSmokeTests(unittest.TestCase):
                             "type": "place",
                             "service_class": "supported",
                             "ladder": [
-                                {
-                                    "role": "aggregate",
-                                    "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                                    "config": {"instance_type": "p5.48xlarge", "gpu_count": 1},
-                                    "max_chains": 1,
-                                }
+                                _proposed_rank(
+                                    cluster="reserved|aws|us-east-1|use1-az1|H100",
+                                    node="p5.48xlarge",
+                                )
                             ],
                         }
                     ]
@@ -1702,36 +1668,29 @@ class AgentToolsSmokeTests(unittest.TestCase):
             )
 
             rank = plan.actions[0].ladder[0]
-            self.assertEqual(rank.predicted_y["p99_ttft_ms"], 10.0)
-            self.assertEqual(rank.predicted_v, {"kv_cache_util": 0.4})
-            self.assertEqual(rank.prediction_lineage["schema_version"], 3)
-            self.assertEqual(rank.prediction_lineage["service_class"], "supported")
-            self.assertTrue(rank.prediction_lineage["deployment_id"].startswith("deploy:"))
+            self.assertEqual(rank.planning.predicted_y["p99_ttft_ms"], 10.0)
+            self.assertEqual(rank.planning.predicted_v, {"kv_cache_util": 0.4})
+            self.assertEqual(rank.planning.prediction_lineage["schema_version"], 3)
+            self.assertEqual(rank.planning.prediction_lineage["service_class"], "supported")
+            self.assertTrue(rank.planning.prediction_lineage["deployment_id"].startswith("deploy:"))
         finally:
             for name, value in saved.items():
                 setattr(agent_tools._CTX, name, value)
 
 
-class _Snapshot:
-    def __init__(self, resources=None):
-        self.resources = resources if resources is not None else _ResourceMap().resources_summary()
-        catalogs = _ResourceMap()
-        self.model_catalogs = {
+def _Snapshot(resources=None):
+    catalogs = _ResourceMap()
+    return ClusterResourceSnapshot(
+        1,
+        resources if resources is not None else catalogs.resources_summary(),
+        [],
+        [{"job_id": "job_1", "kind": "online", "model_id": "meta-llama/Llama-3.1-8B-Instruct"}],
+        model_catalogs={
             model_id: catalogs.model_catalog(model_id)
             for model_id in ("meta-llama/Llama-3.1-8B-Instruct", "Qwen/Qwen2.5-72B-Instruct")
-        }
-        self.hardware_catalog = catalogs.hardware_catalog()
-
-    def resources_summary(self):
-        return self.resources
-
-    def pending_jobs_summary(self):
-        return [
-            {
-                "job_id": "job_1",
-                "job_features": {"model_id": "meta-llama/Llama-3.1-8B-Instruct"},
-            }
-        ]
+        },
+        hardware_catalog=catalogs.hardware_catalog(),
+    )
 
 
 if __name__ == "__main__":

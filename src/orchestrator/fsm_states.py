@@ -86,7 +86,7 @@ from src.core.models import (
     deployment_rank_identity,
     env_gpu_type,
 )
-from src.infra.deployment_x import build_deployment_x_index
+from src.infra.deployment_x import build_deployment_x_index, materialize_launch_config
 from src.validation.cusum import CusumResult
 from src.validation.icp import ICPResult
 from tdcp import resource_map_pb2
@@ -366,7 +366,31 @@ class TickRunner:
         """
         if self.on_tick_start is not None:
             self.on_tick_start()
-        ctx.cluster_snapshot = self.resource_map.snapshot_cluster_state(ctx.tick)
+        self.resource_map.snapshot_resource_map(ctx.tick)
+        ctx.cluster_snapshot = self.resource_map.snapshot_resource_state(ctx.tick)
+        for job_id, job in ctx.cluster_snapshot.job_intents.items():
+            for rank_id, entry in job.ranks.items():
+                if entry.resource_state is None:
+                    continue
+                node = ctx.cluster_snapshot.get_node_type(*entry.placement.target)
+                catalog = ctx.cluster_snapshot.model_catalog(
+                    job.job["model_id"], entry.placement.engine_name
+                )
+                entry.placement = replace(
+                    entry.placement,
+                    **{
+                        **materialize_launch_config(catalog, node.accelerator_model),
+                        **entry.placement.launch_config(),
+                    },
+                )
+                cached = self._prediction_ledger.get((job_id, rank_id))
+                if cached and self._prediction_shape_signature(
+                    cached
+                ) == self._prediction_shape_signature(entry):
+                    entry.planning = copy.deepcopy(cached.planning)
+                    entry.placement = replace(
+                        entry.placement, rank_traffic_share=cached.placement.rank_traffic_share
+                    )
         ctx.deployment_reconciliation = self._reconcile_deployments(ctx)
         self._annotate_dead_shapes(ctx)
         return FSMState.S1_OBSERVE
@@ -913,22 +937,16 @@ class TickRunner:
         snapshot = ctx.cluster_snapshot
         active_jobs = snapshot.active_jobs() if snapshot is not None else []
         active_ranks: dict[str, set[str]] = defaultdict(set)
-        active_chains: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
-            lambda: defaultdict(list)
-        )
-        for job in active_jobs:
-            jid = str(job.get("job_id", job.get("id")))
-            for chain in job.get("active_chains") or job.get("current_ladder") or []:
-                rank_id = (chain.get("shape_json") or {}).get("rank_id") or chain.get("rank_id")
+        active_shapes: dict[str, dict[str, tuple]] = {}
+        for view in active_jobs:
+            jid = view.job["job_id"]
+            active_shapes[jid] = {}
+            for entry in view.active_ranks():
+                rank = entry.placement
+                rank_id = rank.rank_id
                 if rank_id:
                     active_ranks[jid].add(str(rank_id))
-                    active_chains[jid][str(rank_id)].append(chain)
-        active_shapes = {
-            jid: {rank_id: self._rank_group_signature(chains) for rank_id, chains in groups.items()}
-            for jid, groups in active_chains.items()
-        }
-        pending_by_id = {str(job.get("job_id", job.get("id"))): job for job in pending_jobs}
-        active_by_id = {str(job.get("job_id", job.get("id"))): job for job in active_jobs}
+                    active_shapes[jid][rank_id] = deployment_rank_identity(rank)
         reconciled = []
         completed = []
         for jid, request in self._deployment_ledger.items():
@@ -1042,30 +1060,16 @@ class TickRunner:
         for action in getattr(ctx.validated_plan, "actions", []) or []:
             if action.type not in {ActionType.PLACE, ActionType.SWAP} or not action.ladder:
                 continue
-            shapes = [
-                {
-                    "env": list(rank.env or []),
-                    "instance_type": rank.config.get("instance_type"),
-                    "gpu_count": rank.config.get("gpu_count", rank.config.get("count")),
-                    "tp": rank.config.get("tp"),
-                    "pp": rank.config.get("pp"),
-                    "sp": rank.config.get("sp"),
-                    "ep": rank.config.get("ep"),
-                    "cp": rank.config.get("cp"),
-                    "num_nodes_per_chain": rank.config.get("num_nodes_per_chain"),
-                    "interconnect_type": rank.config.get("interconnect_type"),
-                    "max_chains": rank.max_chains,
-                    "min_chains": rank.min_chains,
-                }
-                for rank in action.ladder
-            ]
+            shapes = [rank.to_dict() for rank in action.ladder]
             previous = self._deployment_ledger.get(action.job_id)
             previous_record = previous or {}
-            current_rank_ids = {str(rank.rank_id) for rank in action.ladder if rank.rank_id}
+            current_rank_ids = {
+                rank.placement.rank_id for rank in action.ladder if rank.placement.rank_id
+            }
             rank_shapes = {
-                str(rank.rank_id): self._deployment_shape_signature(rank.to_dict())
+                rank.placement.rank_id: deployment_rank_identity(rank.placement)
                 for rank in action.ladder
-                if rank.rank_id
+                if rank.placement.rank_id
             }
             attempt_number = int(previous_record.get("attempts", 0)) + 1
             attempt = {
@@ -1146,50 +1150,26 @@ class TickRunner:
             for rank_id in expected_ids
         )
 
-    @classmethod
-    def _rank_group_signature(cls, chains: list[dict[str, Any]]) -> tuple:
-        signatures = {cls._deployment_shape_signature(chain, len(chains)) for chain in chains}
-        return next(iter(signatures)) if len(signatures) == 1 else ("mixed_replica_shapes",)
-
     @staticmethod
-    def _prediction_shape_signature(raw: dict[str, Any], replicas: int | None = None) -> tuple:
+    def _prediction_shape_signature(raw: RankPlanningView | dict[str, Any]) -> tuple:
         """Identity for safely restoring predictions across Store round trips."""
-        shape = dict(raw.get("shape_json") or raw)
-        config = dict(shape.get("config") or shape)
-        return (
-            deployment_rank_identity(raw, replicas=replicas),
-            config.get("weight_dtype"),
-            config.get("activation_dtype"),
-            config.get("kv_cache_dtype"),
-            config.get("weight_quantization_bits"),
-            config.get("weight_quantization_method"),
-            config.get("engine_name"),
-            config.get("engine_version"),
-            config.get("router_policy"),
-            config.get("scheduling_policy"),
-            config.get("preemption_policy"),
-            config.get("prefix_cache_enabled"),
-            config.get("chunked_prefill_enabled"),
-            config.get("interconnect_type"),
-        )
-
-    @classmethod
-    def _prediction_rank_group_signature(cls, chains: list[dict[str, Any]]) -> tuple:
-        signatures = {cls._prediction_shape_signature(chain, len(chains)) for chain in chains}
-        return next(iter(signatures)) if len(signatures) == 1 else ("mixed_replica_shapes",)
+        rank = raw if isinstance(raw, RankPlanningView) else RankPlanningView.from_dict(raw)
+        return deployment_rank_identity(rank.placement), rank.placement.launch_config()
 
     def _record_prediction_ledger(self, ctx: TickContext) -> None:
         for action in getattr(ctx.validated_plan, "actions", []) or []:
             for rank in action.ladder or []:
-                if not rank.rank_id:
+                if not rank.placement.rank_id:
                     continue
-                self._prediction_ledger[(action.job_id, str(rank.rank_id))] = {
-                    "predicted_y": copy.deepcopy(rank.predicted_y or {}),
-                    "predicted_v": copy.deepcopy(rank.predicted_v or {}),
-                    "prediction_lineage": copy.deepcopy(rank.prediction_lineage or {}),
-                    "mechanism_id": rank.mechanism_id or action.mechanism_id,
-                    "shape_signature": self._prediction_shape_signature(rank.to_dict()),
-                }
+                self._prediction_ledger[(action.job_id, rank.placement.rank_id)] = RankPlanningView(
+                    placement=copy.deepcopy(rank.placement),
+                    planning=copy.deepcopy(
+                        replace(
+                            rank.planning,
+                            mechanism_id=rank.planning.mechanism_id or action.mechanism_id,
+                        )
+                    ),
+                )
 
     # Rank failure reasons that are a property of the shape, not of the moment.
     _DETERMINISTIC_RANK_FAILURES = frozenset(
@@ -1249,8 +1229,11 @@ class TickRunner:
             return
         self._dead_shapes.pop(key, None)
 
+    # TODO (hetarth): clean this up, not really needed.
+    # the evidence row should be the
     def _annotate_dead_shapes(self, ctx: TickContext) -> None:
-        """Attach observed_dead_shapes to every job descriptor for its model.
+        """
+        Attach observed_dead_shapes to every job descriptor for its model.
 
         Two sources: ranks S2 saw serve nothing under load this run, and rank
         launch failures the RM reports with a deterministic reason. Keyed on
@@ -1272,20 +1255,17 @@ class TickRunner:
                 if ctx.tick >= int(entry.get("retry_after_tick", ctx.tick)):
                     continue
                 dead[(entry["gpu_type"], entry["tp"], entry["pp"])] = dict(entry)
-            for failure in job.get("recent_rank_failures") or []:
-                if not isinstance(failure, dict):
+            for rank_id, entry in view.ranks.items():
+                state = entry.resource_state
+                if (
+                    state is None
+                    or state.status.phase != resource_map_pb2.WORKLOAD_PHASE_FAILED
+                    or state.status.reason not in self._DETERMINISTIC_RANK_FAILURES
+                ):
                     continue
-                if str(failure.get("reason_code") or "") not in self._DETERMINISTIC_RANK_FAILURES:
-                    continue
-                shape = dict(failure.get("shape_json") or {})
-                config = dict(shape.get("config") or shape)
-                gpu_type = env_gpu_type(shape.get("env")) or config.get("gpu_type")
-                if not gpu_type:
-                    continue
-                try:
-                    tp, pp = int(config.get("tp") or 1), int(config.get("pp") or 1)
-                except (TypeError, ValueError):
-                    continue
+                placement = entry.placement
+                gpu_type = snapshot.get_node_type(*placement.target).accelerator_model
+                tp, pp = placement.tensor_parallelism, placement.pipeline_parallelism
                 dead.setdefault(
                     (str(gpu_type), tp, pp),
                     {
@@ -1555,33 +1535,8 @@ class TickRunner:
         x_fields = getattr(self.candidate_graph, "x", None)
         if not x_fields:
             raise ValueError("candidate graph X fields are required for deployment X")
-        index = build_deployment_x_index(ctx.cluster_snapshot, x_fields=x_fields)
-        observed_shapes: dict[tuple[str, str], tuple] = {}
-        for job in ctx.cluster_snapshot.active_jobs_summary() or []:
-            jid = str(job.get("job_id", job.get("id")))
-            groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for chain in job.get("active_chains") or job.get("current_ladder") or []:
-                shape = dict(chain.get("shape_json") or chain)
-                rank_id = shape.get("rank_id")
-                if rank_id:
-                    groups[str(rank_id)].append(chain)
-            for rank_id, chains in groups.items():
-                observed_shapes[(jid, rank_id)] = self._prediction_rank_group_signature(chains)
-        for key, deployment in index.by_rank.items():
-            cached = self._prediction_ledger.get(key)
-            if not cached or cached.get("shape_signature") != observed_shapes.get(key):
-                continue
-            if not deployment.prediction_lineage:
-                deployment.prediction_lineage = cached.get("prediction_lineage")
-            deployment.y_predicted = {
-                **dict(cached.get("predicted_y") or {}),
-                **deployment.y_predicted,
-            }
-            deployment.v_predicted = {
-                **dict(cached.get("predicted_v") or {}),
-                **deployment.v_predicted,
-            }
-        return index
+            # TODO (hetarth): Deployment_X has to be revamped.
+        return build_deployment_x_index(ctx.cluster_snapshot, x_fields=x_fields)
 
     def _telemetry_diagnostics(self, ctx: TickContext) -> dict[str, Any]:
         """Summarize S1 coverage without embedding raw telemetry rows."""

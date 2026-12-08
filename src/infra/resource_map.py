@@ -1,4 +1,8 @@
-"""Frozen global observations and pod-shaped counterfactual resource accounting."""
+"""
+Frozen global observations and pod-shaped resource accounting.
+ResourceMapManager acquires and manages planning inputs;
+GlobalPlanningSnapshot holds those inputs for one tick.
+"""
 
 from __future__ import annotations
 
@@ -651,7 +655,8 @@ class ResourceMapManager:
                             pod.accelerator_count,
                             action.job_id,
                             rank.placement.rank_id or f"rank[{index:08d}]",
-                            pod_index // rank.placement.pipeline_parallelism,
+                            pod_index
+                            // rank.placement.pipeline_parallelism,  # TODO (hetarth): document this business logic
                             pod_index % rank.placement.pipeline_parallelism,
                         )
                     )

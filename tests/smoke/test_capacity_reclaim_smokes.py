@@ -1,27 +1,15 @@
 """Capacity-reclaim smokes: negative-gain shrink swaps are admitted at the
 work-conserving floor (at most one per tick), never displace real gains, and
-the joint solver's stranded-slot tie-break prefers tighter packing."""
+equal primary scores prefer more simulated GPUs remaining."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import src.agent.tools.agent_tools as agent_tools
-
-ENV = "reserved|aws|r1|z1|H100"
-
-
-def _rank(instance_type: str, gpu_count: int = 1, max_chains: int = 1) -> dict:
-    return {
-        "role": "aggregate",
-        "env": ENV.split("|"),
-        "config": {
-            "instance_type": instance_type,
-            "gpu_count": gpu_count,
-            "tp": gpu_count,
-            "pp": 1,
-        },
-        "max_chains": max_chains,
-    }
+from resource_fixtures import observe, rank, resource_map, snapshot
+from src.infra.resource_map import ResourceMapManager
 
 
 def _assessment() -> dict:
@@ -33,13 +21,35 @@ def _assessment() -> dict:
     }
 
 
+def _place(job_id, ladder, *, sigma=5.0, marker=None):
+    return {
+        "job_id": job_id,
+        "type": "place",
+        "marker": marker,
+        "ladder": ladder,
+        "target_tps": 100.0,
+        "achieved_tps": 100.0,
+        "served_fraction": 1.0,
+        "sigma": sigma,
+        "queue_state": "stable",
+        "prediction_assessment": _assessment(),
+    }
+
+
+def _solver_candidates(candidates, solver_mode):
+    if solver_mode == "greedy":
+        # 3 tied-job choices times 2^17 filler choices exceeds the exact-solver limit.
+        return [*candidates, *(_place(f"filler-{i}", [rank().to_dict()]) for i in range(17))]
+    return candidates
+
+
 def _reclaim(job_id: str, gain: float) -> dict:
     return {
         "job_id": job_id,
         "type": "swap",
         "capacity_reclaim": True,
         "rehabilitation_status": None,
-        "ladder": [_rank("p5")],
+        "ladder": [rank().to_dict()],
         "target_tps": 100.0,
         "achieved_tps": 80.0,
         "served_fraction": 0.8,
@@ -51,16 +61,26 @@ def _reclaim(job_id: str, gain: float) -> dict:
     }
 
 
-def _joint(candidates, free_instances=8, free_gpus=8, swap_budget=2):
-    resources = {ENV: {"free": free_gpus, "gpu_type": "H100"}}
-    specs = {ENV: {"p5": {"gpus_per_instance": 8, "free_instances": free_instances}}}
-    slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: swap_budget})()
+def _joint(candidates, free_nodes=8, swap_budget=2):
+    swap_jobs = {candidate["job_id"] for candidate in candidates if candidate["type"] == "swap"}
+    rm = resource_map(count=free_nodes + 2 * len(swap_jobs))
+    for job_id in sorted(swap_jobs):
+        observe(
+            rm,
+            job_id,
+            rank(tp=8, maximum=2, minimum=2, rank_id=f"{job_id}-old"),
+            chains=2,
+            bound=2,
+        )
+    captured = snapshot({candidate["job_id"]: {} for candidate in candidates}, rm=rm)
+    assert sum(info["free"] for info in captured.resources_summary().values()) == 8 * free_nodes
     with (
-        patch.object(agent_tools._CTX, "resource_map", object()),
-        patch.object(agent_tools._CTX, "slow_loop", slow_loop),
-        patch.object(agent_tools, "get_resource_map", return_value=resources),
-        patch.object(agent_tools, "instance_catalog", return_value=specs),
-        patch.object(agent_tools, "get_pending_jobs", return_value=[]),
+        patch.multiple(
+            agent_tools._CTX,
+            resource_map=ResourceMapManager(),
+            cluster_snapshot=captured,
+            slow_loop=SimpleNamespace(get_sss_swap_budget_t=lambda: swap_budget),
+        ),
         patch.object(agent_tools, "get_priority", return_value=[]),
     ):
         return agent_tools.jointly_select_placements(candidates)
@@ -87,7 +107,7 @@ class CapacityReclaimJointSmokeTests(unittest.TestCase):
         place = {
             "job_id": "waiting",
             "type": "place",
-            "ladder": [_rank("p5", gpu_count=8)],
+            "ladder": [rank(tp=8).to_dict()],
             "target_tps": 100.0,
             "achieved_tps": 100.0,
             "served_fraction": 1.0,
@@ -95,7 +115,7 @@ class CapacityReclaimJointSmokeTests(unittest.TestCase):
             "queue_state": "stable",
             "prediction_assessment": _assessment(),
         }
-        result = _joint([place, _reclaim("busy", -2.0)], free_instances=1, free_gpus=8)
+        result = _joint([place, _reclaim("busy", -2.0)], free_nodes=1)
         chosen_ids = [c.get("job_id") for c in result["chosen"]]
         # The placement always survives: a reclaim shrink carries zero free-
         # capacity cost and no normal_gain, so it can never outrank or crowd
@@ -107,95 +127,131 @@ class CapacityReclaimJointSmokeTests(unittest.TestCase):
             self.assertTrue(rider.get("work_conserving_floor"))
 
 
-class StrandedSlotSmokeTests(unittest.TestCase):
-    def test_ladder_stranded_gpus_counts_unused_box_slots(self):
-        specs = {ENV: {"p5": {"gpus_per_instance": 8, "free_instances": 4}}}
-        ladder = [_rank("p5", gpu_count=1, max_chains=2)]
-        self.assertEqual(agent_tools._ladder_stranded_gpus(ladder, specs), 14)
-        full = [_rank("p5", gpu_count=8, max_chains=3)]
-        self.assertEqual(agent_tools._ladder_stranded_gpus(full, specs), 0)
-        self.assertEqual(agent_tools._ladder_stranded_gpus(None, specs), 0)
+@pytest.mark.parametrize("solver_mode", ["exact", "greedy"])
+@pytest.mark.parametrize(
+    "first,second,winner",
+    [
+        pytest.param({"tp": 8}, {"tp": 1}, "second", id="one-vs-eight-gpus"),
+        pytest.param({"tp": 1, "maximum": 8}, {"tp": 2}, "second", id="shared-node-maximum"),
+        pytest.param({"tp": 8, "pp": 2}, {"tp": 4, "pp": 2}, "second", id="multi-node-chains"),
+        pytest.param({"tp": 16}, {"tp": 1}, "second", id="infeasible-alternative"),
+        pytest.param(
+            {"tp": 4, "maximum": 3}, {"tp": 6, "pp": 2}, "first", id="equal-gpus-different-packing"
+        ),
+    ],
+)
+def test_equal_gain_prefers_more_simulated_gpus_left(solver_mode, first, second, winner):
+    candidates = [
+        _place("j", [rank(**first).to_dict()], marker="first"),
+        _place("j", [rank(**second).to_dict()], marker="second"),
+    ]
+    result = _joint(_solver_candidates(candidates, solver_mode))
+    assert result["solver_mode"] == solver_mode
+    chosen = [candidate for candidate in result["chosen"] if candidate["job_id"] == "j"]
+    assert len(chosen) == 1
+    assert chosen[0]["marker"] == winner
 
-    def test_equal_gain_candidates_resolve_to_the_tighter_packing(self):
-        loose = {
-            "job_id": "j",
-            "type": "place",
-            "marker": "loose",
-            "ladder": [_rank("p5", gpu_count=1)],
-            "target_tps": 100.0,
-            "achieved_tps": 100.0,
-            "served_fraction": 1.0,
-            "sigma": 5.0,
-            "queue_state": "stable",
-            "prediction_assessment": _assessment(),
-        }
-        tight = dict(loose, marker="tight", ladder=[_rank("p5", gpu_count=8)])
-        result = _joint([loose, tight])
-        chosen = [c for c in result["chosen"] if c.get("job_id") == "j"]
-        self.assertEqual(len(chosen), 1)
-        self.assertEqual(chosen[0]["marker"], "tight")
+
+@pytest.mark.parametrize("solver_mode", ["exact", "greedy"])
+def test_gpu_leftover_tiebreak_never_overrides_higher_gain(solver_mode):
+    candidates = [
+        _place("j", [rank().to_dict()], marker="small"),
+        _place("j", [rank(tp=8).to_dict()], sigma=6.0, marker="higher-gain"),
+    ]
+    result = _joint(_solver_candidates(candidates, solver_mode))
+    assert result["solver_mode"] == solver_mode
+    chosen = next(candidate for candidate in result["chosen"] if candidate["job_id"] == "j")
+    assert chosen["marker"] == "higher-gain"
+
+
+def test_gpu_leftover_tiebreak_compares_complete_exact_assignments():
+    candidates = [
+        _place("a", [rank(tp=8).to_dict()], sigma=10.0 + agent_tools.UNSERVED_PENALTY),
+        _place("a", [rank().to_dict()]),
+        _place("b", [rank().to_dict()]),
+    ]
+    result = _joint(candidates, free_nodes=1)
+    assert result["solver_mode"] == "exact"
+    assert {candidate["job_id"] for candidate in result["chosen"]} == {"a", "b"}
+    assert result["objective"] == 10.0 + 2 * agent_tools.UNSERVED_PENALTY
+
+
+@pytest.mark.parametrize("solver_mode", ["exact", "greedy"])
+def test_gpu_leftover_tiebreak_replaces_the_full_swap_commitment(solver_mode):
+    candidates = [
+        {
+            **_place("busy", [rank(tp=4, maximum=2, minimum=2).to_dict()], marker="large"),
+            "type": "swap",
+            "swap_gain_over_keep": 5.0,
+        },
+        {
+            **_place("busy", [rank(tp=2, maximum=2, minimum=2).to_dict()], marker="small"),
+            "type": "swap",
+            "swap_gain_over_keep": 5.0,
+        },
+    ]
+    candidates = _solver_candidates(candidates, solver_mode)
+    rm = resource_map(count=8)
+    observe(rm, "busy", rank(tp=8, maximum=2, rank_id="old"), chains=1)
+    captured = snapshot({candidate["job_id"]: {} for candidate in candidates}, rm=rm)
+    manager = ResourceMapManager()
+    with (
+        patch.multiple(
+            agent_tools._CTX,
+            resource_map=manager,
+            cluster_snapshot=captured,
+            slow_loop=SimpleNamespace(get_sss_swap_budget_t=lambda: 2),
+        ),
+        patch.object(agent_tools, "get_priority", return_value=[]),
+    ):
+        result = agent_tools.jointly_select_placements(candidates)
+    assert result["solver_mode"] == solver_mode
+    chosen = next(candidate for candidate in result["chosen"] if candidate["job_id"] == "busy")
+    assert chosen["marker"] == "small"
+    simulation = manager.simulate_plan_resources({"actions": result["chosen"]}, captured)
+    assert simulation.feasible
+    assert sum(sum(per_node) for per_node in simulation.remaining.values()) == (
+        64 - 4 - (17 if solver_mode == "greedy" else 0)
+    )
 
 
 class ReclaimFullFleetSmokeTests(unittest.TestCase):
-    """Run-16 regression: on a fully committed fleet (0 free instances, 0 free
-    GPUs, and even a spent swap budget) a reclaim shrink must still be chosen -
+    """Run-16 regression: on a fully committed fleet (0 free GPUs and even a
+    spent swap budget) a reclaim shrink must still be chosen -
     it occupies a strict subset of GPUs its job already holds."""
 
     def test_reclaim_swap_survives_a_fully_committed_fleet(self):
-        result = _joint([_reclaim("busy", -2.0)], free_instances=0, free_gpus=0)
+        result = _joint([_reclaim("busy", -2.0)], free_nodes=0)
         chosen = [c for c in result["chosen"] if c.get("job_id") == "busy"]
         self.assertEqual(len(chosen), 1)
         self.assertTrue(chosen[0].get("capacity_reclaim"))
 
     def test_reclaim_swap_is_exempt_from_the_churn_swap_budget(self):
-        result = _joint([_reclaim("busy", -2.0)], free_instances=0, free_gpus=0, swap_budget=0)
+        result = _joint([_reclaim("busy", -2.0)], free_nodes=0, swap_budget=0)
         self.assertEqual(
             [c.get("job_id") for c in result["chosen"] if c.get("capacity_reclaim")],
             ["busy"],
         )
 
 
-class ReclaimRankReconstructionSmokeTests(unittest.TestCase):
-    """_reclaim_current_rank must invert both ladder encodings: the real
-    executor's one-chain-per-replica rows and sim-style max_chains ranks."""
+class ReclaimRankViewSmokeTests(unittest.TestCase):
+    def test_reclaim_uses_maximum_and_observed_rank_phase(self):
+        from resource_fixtures import observe, rank, resource_map, snapshot
+        from tdcp import resource_map_pb2
 
-    def _chain(
-        self, rank_id: str = "r1", status: str = "running", instance: str = "p5", tp: int = 8
-    ) -> dict:
-        return {
-            "chain_id": f"{rank_id}_chain_x",
-            "chain_status": status,
-            "shape_json": {
-                "rank_id": rank_id,
-                "env": ENV.split("|"),
-                "instance_type": instance,
-                "gpu_count": tp,
-                "count": tp,
-                "tp": tp,
-                "pp": 1,
-            },
-        }
-
-    def test_chain_rows_reconstruct_dp_from_multiplicity(self):
-        current = agent_tools._reclaim_current_rank([self._chain(), self._chain()])
-        self.assertIsNotNone(current)
-        self.assertEqual(current["max_chains"], 2)
-        self.assertEqual(current["config"]["instance_type"], "p5")
-        self.assertEqual(current["config"]["tp"], 8)
-
-    def test_rank_style_ladder_keeps_explicit_max_chains(self):
-        current = agent_tools._reclaim_current_rank([_rank("p5", gpu_count=8, max_chains=3)])
-        self.assertIsNotNone(current)
-        self.assertEqual(current["max_chains"], 3)
-
-    def test_single_replica_multi_rank_and_launching_are_not_subjects(self):
-        single = agent_tools._reclaim_current_rank([self._chain()])
-        self.assertEqual(single["max_chains"], 1)  # caller rejects < 2
-        two_ranks = [self._chain("r1"), self._chain("r2", instance="p4", tp=4)]
-        self.assertIsNone(agent_tools._reclaim_current_rank(two_ranks))
-        launching = [self._chain(), self._chain(status="launching")]
-        self.assertIsNone(agent_tools._reclaim_current_rank(launching))
-        self.assertIsNone(agent_tools._reclaim_current_rank([]))
+        rm = resource_map()
+        observe(rm, "busy", rank(tp=2, maximum=3, rank_id="r1"), chains=1)
+        view = snapshot({"busy": {}}, rm=rm).get_job_detail("busy")
+        current = agent_tools._reclaim_current_rank(view)
+        self.assertIs(current, view.ranks["r1"])
+        self.assertEqual(current.placement.max_chains, 3)
+        view.ranks["r1"].resource_state.status.phase = resource_map_pb2.WORKLOAD_PHASE_STARTING
+        self.assertIsNone(agent_tools._reclaim_current_rank(view))
+        view.ranks["r1"].resource_state.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+        view.ranks["r2"] = view.ranks["r1"]
+        self.assertIsNone(agent_tools._reclaim_current_rank(view))
+        view.ranks.clear()
+        self.assertIsNone(agent_tools._reclaim_current_rank(view))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import unittest
+from copy import deepcopy
 from datetime import UTC, datetime
 
 import numpy as np
@@ -18,7 +19,9 @@ from src.core.models import (
     Node,
     Placement,
     Plan,
-    RankSpec,
+    PlanAction,
+    RankPlanningMetadata,
+    RankPlanningView,
     deployment_ladder_identity,
     deployment_rank_identity,
 )
@@ -28,6 +31,7 @@ from src.validation.quadrants import Quadrant
 from tandemn_system_data.clients import PostgresClient
 from tandemn_system_data.db import UserRow
 from tandemn_system_data.ids import new_user_id
+from tdcp import resource_map_pb2
 
 
 def make_row(
@@ -71,31 +75,21 @@ def make_row(
 
 def test_deployment_identity_normalizes_store_enrichment():
     requested = {
-        "env": ["reserved", "aws", "r1", "z1", "H100"],
-        "config": {"instance_type": "p5", "gpu_count": 8, "tp": 8, "pp": 1},
-        "max_chains": 2,
-        "mechanism_id": "M_requested",
+        "placement": Placement("c", "default", "gpu", 8, 1, 2).to_dict(),
+        "planning": {"mechanism_id": "M_requested"},
     }
     observed = {
-        "shape_json": {
-            "env": requested["env"],
-            "instance_type": "p5",
-            "count": 8,
-            "tp": 8,
-            "pp": 1,
-            "model_id": "model",
-            "engine_name": "vllm",
-            "engine_version": "newer",
-            "mechanism_id": "M_observed",
-        }
+        **deepcopy(requested),
+        "placement": {**requested["placement"], "engine_name": "vllm", "engine_version": "newer"},
+        "planning": {"mechanism_id": "M_observed"},
     }
 
-    assert deployment_rank_identity(requested) == deployment_rank_identity(observed, replicas=2)
+    assert deployment_rank_identity(requested) == deployment_rank_identity(observed)
     assert deployment_rank_identity(requested) != deployment_rank_identity(
-        {**requested, "config": {**requested["config"], "tp": 4}}
+        {**requested, "placement": {**requested["placement"], "tensor_parallelism": 4}}
     )
     assert deployment_rank_identity(requested) != deployment_rank_identity(
-        {**requested, "config": {**requested["config"], "num_nodes_per_chain": 2}}
+        {**requested, "placement": {**requested["placement"], "cluster_id": "other"}}
     )
     assert deployment_ladder_identity([requested, observed]) == deployment_ladder_identity(
         [observed, requested]
@@ -261,33 +255,102 @@ class CoreSmokeTests(unittest.TestCase):
             )
 
     def test_rank_validates_chain_bounds(self):
-        raw = {"role": "aggregate", "config": {"tp": 2, "pp": 1}, "max_chains": 3}
+        raw = {
+            "placement": Placement("c", "default", "gpu", 2, 1, 3).to_dict(),
+        }
         for name in ("min_chains", "max_chains"):
             for value in (0, -1, False, 1.5):
                 with (
                     self.subTest(field=name, value=value),
                     self.assertRaisesRegex(ValueError, name),
                 ):
-                    RankSpec.from_dict({**raw, name: value})
+                    RankPlanningView.from_dict(
+                        {**raw, "placement": {**raw["placement"], name: value}}
+                    )
         with self.assertRaisesRegex(ValueError, "must not exceed"):
-            RankSpec.from_dict({**raw, "min_chains": 4})
+            RankPlanningView.from_dict({**raw, "placement": {**raw["placement"], "min_chains": 4}})
         with self.assertRaisesRegex(ValueError, "max_chains"):
-            RankSpec.from_dict({**raw, "max_chains": None})
+            RankPlanningView.from_dict(
+                {**raw, "placement": {**raw["placement"], "max_chains": None}}
+            )
         for legacy_key in ("n_replicas", "chains"):
             with (
                 self.subTest(legacy_key=legacy_key),
-                self.assertRaisesRegex(ValueError, "must use"),
+                self.assertRaisesRegex(ValueError, "fields must be"),
             ):
-                RankSpec.from_dict({**raw, legacy_key: 5})
+                RankPlanningView.from_dict({**raw, legacy_key: 5})
         for kind, minimum in (("online", 1), ("batch", 3)):
             with self.subTest(kind=kind):
-                rank = RankSpec.from_dict(raw)
-                rank.validate_chain_bounds(kind)
-                self.assertEqual((rank.min_chains, rank.max_chains), (minimum, 3))
-                self.assertEqual(rank.total_gpus(), 6)
-                self.assertEqual(RankSpec.from_dict(rank.to_dict()), rank)
-        with self.assertRaisesRegex(ValueError, "batch ranks require"):
-            RankSpec.from_dict({**raw, "min_chains": 1}).validate_chain_bounds("batch")
+                values = {**raw["placement"], "min_chains": None}
+                rank = RankPlanningView.from_dict({**raw, "placement": values}, job_kind=kind)
+                self.assertEqual(
+                    (rank.placement.min_chains, rank.placement.max_chains), (minimum, 3)
+                )
+                self.assertEqual(rank.placement.total_gpus(), 6)
+                self.assertEqual(RankPlanningView.from_dict(rank.to_dict()), rank)
+        with self.assertRaisesRegex(ValueError, "batch placements require"):
+            Plan.from_raw(
+                Plan(
+                    tick=1,
+                    actions=[
+                        PlanAction(
+                            job_id="batch",
+                            type=ActionType.PLACE,
+                            ladder=[RankPlanningView.from_dict(raw)],
+                        )
+                    ],
+                ),
+                tick=1,
+                job_kinds={"batch": "batch"},
+            )
+
+    def test_rank_intent_and_planning_round_trip_without_observation(self):
+        placement = Placement(
+            "c",
+            "pool",
+            "node",
+            2,
+            2,
+            3,
+            rank_id="rank-1",
+            engine_name="vllm",
+            max_model_len=8192,
+            max_num_seq=64,
+            rank_traffic_share=0.4,
+        )
+        resource_state_pb = resource_map_pb2.RankState(rank_id="rank-1")
+        rank = RankPlanningView(
+            placement,
+            resource_state_pb,
+            RankPlanningMetadata(
+                mechanism_id="M_test",
+                predicted_y={"throughput_token_per_sec": 100},
+                prediction_lineage={"deployment_id": "d1"},
+                rationale="test",
+            ),
+        )
+        raw = rank.to_dict()
+        self.assertEqual(set(raw), {"placement", "planning"})
+        self.assertEqual(raw["placement"]["rank_traffic_share"], 0.4)
+        self.assertEqual(raw["placement"]["max_num_seq"], 64)
+        self.assertNotIn("predicted_y", raw["placement"])
+        self.assertNotIn("rank_traffic_share", raw["planning"])
+        self.assertEqual(
+            placement.launch_config(),
+            {"engine_name": "vllm", "max_model_len": 8192, "max_num_seq": 64},
+        )
+        restored = RankPlanningView.from_dict(raw, job_kind="online")
+        self.assertEqual(restored.placement, placement)
+        self.assertEqual(restored.planning, rank.planning)
+        self.assertIsNone(restored.resource_state)
+        self.assertEqual(placement.total_gpus(), 12)
+        for extra in (
+            {"resource_state": resource_state_pb},
+            {"config": {}},
+            {"mechanism_id": "M_old"},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                RankPlanningView.from_dict({**raw, **extra})
 
     def test_placement_validates_resource_fields_and_job_kind(self):
         raw = {
@@ -317,7 +380,7 @@ class CoreSmokeTests(unittest.TestCase):
         for kind in (None, "", "unknown"):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "job kind"):
                 Placement.from_dict(raw, job_kind=kind)
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(ValueError, "job kind"):
             Placement.from_dict(raw)
         for name in ("cluster_id", "pool_id", "node_type_id"):
             for value in (None, "", " ", ["aws"], 1):
@@ -351,19 +414,16 @@ class CoreSmokeTests(unittest.TestCase):
                         "type": "place",
                         "ladder": [
                             {
-                                "role": "aggregate",
-                                "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                                "config": {"gpu_count": 1},
-                                "max_chains": 1,
-                                "predicted_y": {"p99_ttft_ms": 120.0},
-                                "predicted_v": {"kv_cache_util": 0.4},
+                                "placement": Placement("c", "default", "gpu", 1, 1, 1).to_dict(),
+                                "planning": {
+                                    "predicted_y": {"p99_ttft_ms": 120.0},
+                                    "predicted_v": {"kv_cache_util": 0.4},
+                                },
                             },
                             {
-                                "role": "aggregate",
-                                "rank_id": "latency_rank",
-                                "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                                "config": {"gpu_count": 1},
-                                "max_chains": 1,
+                                "placement": Placement(
+                                    "c", "default", "gpu", 1, 1, 1, rank_id="latency_rank"
+                                ).to_dict(),
                             },
                         ],
                     }
@@ -373,16 +433,18 @@ class CoreSmokeTests(unittest.TestCase):
         )
 
         action = plan.actions[0]
-        self.assertTrue(action.ladder[0].rank_id.startswith("rank_"))
-        self.assertNotEqual(action.ladder[0].rank_id, "latency_rank")
-        self.assertEqual(action.ladder[1].rank_id, "latency_rank")
+        self.assertTrue(action.ladder[0].placement.rank_id.startswith("rank_"))
+        self.assertNotEqual(action.ladder[0].placement.rank_id, "latency_rank")
+        self.assertEqual(action.ladder[1].placement.rank_id, "latency_rank")
         self.assertEqual(
-            [rank["rank_id"] for rank in action.to_dict()["ladder"]],
-            [action.ladder[0].rank_id, "latency_rank"],
+            [rank["placement"]["rank_id"] for rank in action.to_dict()["ladder"]],
+            [action.ladder[0].placement.rank_id, "latency_rank"],
         )
-        self.assertEqual(action.ladder[0].predicted_y, {"p99_ttft_ms": 120.0})
-        self.assertEqual(action.ladder[0].predicted_v, {"kv_cache_util": 0.4})
-        self.assertEqual(action.to_dict()["ladder"][0]["predicted_y"], {"p99_ttft_ms": 120.0})
+        self.assertEqual(action.ladder[0].planning.predicted_y, {"p99_ttft_ms": 120.0})
+        self.assertEqual(action.ladder[0].planning.predicted_v, {"kv_cache_util": 0.4})
+        self.assertEqual(
+            action.to_dict()["ladder"][0]["planning"]["predicted_y"], {"p99_ttft_ms": 120.0}
+        )
 
     def test_plan_action_rejects_duplicate_rank_ids(self):
         with self.assertRaisesRegex(ValueError, "duplicate rank_id"):
@@ -394,16 +456,14 @@ class CoreSmokeTests(unittest.TestCase):
                             "type": "place",
                             "ladder": [
                                 {
-                                    "role": "aggregate",
-                                    "rank_id": "rank_1",
-                                    "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                                    "config": {"gpu_count": 1},
+                                    "placement": Placement(
+                                        "c", "default", "gpu", 1, 1, 1, rank_id="rank_1"
+                                    ).to_dict(),
                                 },
                                 {
-                                    "role": "aggregate",
-                                    "rank_id": "rank_1",
-                                    "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                                    "config": {"gpu_count": 1},
+                                    "placement": Placement(
+                                        "c", "default", "gpu", 1, 1, 1, rank_id="rank_1"
+                                    ).to_dict(),
                                 },
                             ],
                         }
@@ -421,9 +481,7 @@ class CoreSmokeTests(unittest.TestCase):
                         "type": "place",
                         "ladder": [
                             {
-                                "role": "aggregate",
-                                "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                                "config": {"gpu_count": 1},
+                                "placement": Placement("c", "default", "gpu", 1, 1, 1).to_dict(),
                             }
                         ],
                     },
@@ -432,9 +490,7 @@ class CoreSmokeTests(unittest.TestCase):
                         "type": "place",
                         "ladder": [
                             {
-                                "role": "aggregate",
-                                "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                                "config": {"gpu_count": 1},
+                                "placement": Placement("c", "default", "gpu", 1, 1, 1).to_dict(),
                             }
                         ],
                     },
@@ -443,7 +499,7 @@ class CoreSmokeTests(unittest.TestCase):
             tick=1,
         )
 
-        rank_ids = [action.ladder[0].rank_id for action in plan.actions]
+        rank_ids = [action.ladder[0].placement.rank_id for action in plan.actions]
         self.assertEqual(len(set(rank_ids)), 2)
 
     def test_plan_rejects_rank_ids_reused_across_jobs(self):
@@ -454,12 +510,24 @@ class CoreSmokeTests(unittest.TestCase):
                         {
                             "job_id": "job_a",
                             "type": "place",
-                            "ladder": [{"role": "aggregate", "rank_id": "rank_shared"}],
+                            "ladder": [
+                                {
+                                    "placement": Placement(
+                                        "c", "default", "gpu", 1, 1, 1, rank_id="rank_shared"
+                                    ).to_dict(),
+                                }
+                            ],
                         },
                         {
                             "job_id": "job_b",
                             "type": "place",
-                            "ladder": [{"role": "aggregate", "rank_id": "rank_shared"}],
+                            "ladder": [
+                                {
+                                    "placement": Placement(
+                                        "c", "default", "gpu", 1, 1, 1, rank_id="rank_shared"
+                                    ).to_dict(),
+                                }
+                            ],
                         },
                     ]
                 },

@@ -1,10 +1,12 @@
 import unittest
 
 import numpy as np
+from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
+from resource_fixtures import rank as planned_rank
 from src.core.candidate_graph import CandidateGraph
 from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import Edge, EdgeMetadata, EvidenceRow, Mechanism, Node, Plan
-from src.infra.resource_map import ClusterResourceSnapshot, ResourceMapManager
+from src.infra.resource_map import ResourceMapManager
 from src.validation.cusum import Cusum, CusumDirection, CusumResult
 from src.validation.icp import ICP, ICPResult
 from src.validation.quadrants import Quadrant, QuadrantValidator
@@ -306,49 +308,56 @@ class ValidationSmokeTests(unittest.TestCase):
         self.assertEqual(details["source_row_count"], 2)
 
     def test_validator_requires_launch_critical_rank_config(self):
-        result = Validator().val_plan(
-            _raw_place_plan({"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1, "pp": 1})
-        )
+        result = Validator().val_plan(_raw_place_plan())
         self.assertTrue(result.feasible)
 
-        cases = {
-            "missing_instance": ({"gpu_count": 1, "tp": 1, "pp": 1}, "instance_type"),
-            "missing_gpu_count": (
-                {"instance_type": "p5.48xlarge", "tp": 1, "pp": 1},
-                "gpu_count/count",
-            ),
-            "missing_tp": ({"instance_type": "p5.48xlarge", "gpu_count": 1, "pp": 1}, "tp"),
-            "missing_pp": ({"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1}, "pp"),
-        }
-        for name, (config, expected) in cases.items():
+        for name in (
+            "cluster_id",
+            "pool_id",
+            "node_type_id",
+            "tensor_parallelism",
+            "pipeline_parallelism",
+            "max_chains",
+        ):
             with self.subTest(name=name):
-                result = Validator().val_plan(_raw_place_plan(config))
+                raw = _raw_place_plan()
+                raw["actions"][0]["ladder"][0]["placement"].pop(name)
+                result = Validator().val_plan(raw)
                 self.assertFalse(result.feasible)
-                self.assertTrue(any(expected in violation for violation in result.violations))
+                self.assertTrue(any(name in violation for violation in result.violations))
 
-        mismatched = Validator().val_plan(
-            _raw_place_plan({"instance_type": "p5.48xlarge", "gpu_count": 8, "tp": 2, "pp": 1})
+        raw = _raw_place_plan(
+            planned_rank(
+                cluster="reserved|aws|us-east-1|use1-az1|H100",
+                node="p5.48xlarge",
+                tp=2,
+                mechanism_id=None,
+            ).placement.to_dict()
         )
+        raw["actions"][0]["ladder"][0]["placement"]["gpu_count"] = 8
+        mismatched = Validator().val_plan(raw)
         self.assertFalse(mismatched.feasible)
         self.assertTrue(
-            any("gpu_count must equal tp*pp=2" in v for v in mismatched.violations),
+            any("gpu_count" in v for v in mismatched.violations),
             mismatched.violations,
         )
 
         expert_parallel = Validator().val_plan(
             _raw_place_plan(
                 {
-                    "instance_type": "p5.48xlarge",
-                    "gpu_count": 2,
-                    "tp": 2,
-                    "pp": 1,
-                    "ep": 2,
+                    **planned_rank(
+                        cluster="reserved|aws|us-east-1|use1-az1|H100",
+                        node="p5.48xlarge",
+                        tp=2,
+                        mechanism_id=None,
+                    ).placement.to_dict(),
+                    "moe_expert_parallelism": 2,
                 }
             )
         )
         self.assertFalse(expert_parallel.feasible)
         self.assertTrue(
-            any("ep must be exactly 1" in v for v in expert_parallel.violations),
+            any("unsupported pod layout" in v for v in expert_parallel.violations),
             expert_parallel.violations,
         )
 
@@ -358,12 +367,19 @@ class ValidationSmokeTests(unittest.TestCase):
         self.assertTrue(result.feasible, result.violations)
 
     def test_validator_resolves_and_enforces_fixed_batch_chain_counts(self):
-        raw = _raw_place_plan({"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1, "pp": 1})
+        raw = _raw_place_plan()
         rank = raw["actions"][0]["ladder"][0]
-        rank["max_chains"] = 3
+        rank["placement"]["max_chains"] = 3
         snapshot = ClusterResourceSnapshot(
             tick=1,
-            resources={"|".join(rank["env"]): {"free": 8, "total": 8}},
+            resources={
+                rank["placement"]["cluster_id"]: {
+                    "gpu_type": "H100",
+                    "free": 8,
+                    "total": 8,
+                    "pools": [{"instance_type": "p5.48xlarge", "gpus_per_instance": 8, "free": 8}],
+                }
+            },
             active_jobs=[],
             pending_jobs=[{"job_id": "job_1", "kind": "batch", "status": "waiting"}],
             model_catalogs={},
@@ -371,14 +387,14 @@ class ValidationSmokeTests(unittest.TestCase):
         )
         for minimum, feasible in ((None, True), (3, True), (1, False)):
             with self.subTest(minimum=minimum):
-                rank["min_chains"] = minimum
-                plan = Plan.from_raw(raw, tick=1)
-                result = Validator().val_plan(plan, cluster_snapshot=snapshot)
+                rank["placement"]["min_chains"] = minimum
+                result = Validator().val_plan(raw, cluster_snapshot=snapshot)
                 self.assertEqual(result.feasible, feasible, result.violations)
                 if feasible:
-                    self.assertEqual(plan.actions[0].ladder[0].min_chains, 3)
+                    plan = Plan.from_raw(raw, tick=1, job_kinds=snapshot.job_kinds())
+                    self.assertEqual(plan.actions[0].ladder[0].placement.min_chains, 3)
                 else:
-                    self.assertTrue(any("batch ranks require" in v for v in result.violations))
+                    self.assertTrue(any("batch placements require" in v for v in result.violations))
 
     def test_validator_accepts_full_service_accounting_without_admission_fields(self):
         plan = _raw_partial_plan()
@@ -393,7 +409,7 @@ class ValidationSmokeTests(unittest.TestCase):
         )
         action.pop("admitted_tps")
         action.pop("admission_mode")
-        action["ladder"][0].pop("rank_traffic_share")
+        action["ladder"][0]["placement"].pop("rank_traffic_share")
 
         result = Validator().val_plan(plan)
 
@@ -410,7 +426,7 @@ class ValidationSmokeTests(unittest.TestCase):
         point_action = point["actions"][0]
         point_action.pop("admitted_tps")
         point_action.pop("admission_mode")
-        point_action["ladder"][0].pop("rank_traffic_share")
+        point_action["ladder"][0]["placement"].pop("rank_traffic_share")
         point_action["target_p99_ttft_ms"] = 100.0
         point_action["prediction_assessment"] = {
             "basis": "aic_direct_point",
@@ -426,17 +442,15 @@ class ValidationSmokeTests(unittest.TestCase):
         point_action["ladder"].append(
             {
                 **point_action["ladder"][0],
-                "rank_traffic_share": 0.4,
+                "placement": {**point_action["ladder"][0]["placement"], "rank_traffic_share": 0.4},
             }
         )
-        point_action["ladder"][0]["rank_traffic_share"] = 0.6
+        point_action["ladder"][0]["placement"]["rank_traffic_share"] = 0.6
         multi_point_result = Validator().val_plan(point)
 
         self.assertTrue(multi_point_result.feasible, multi_point_result.violations)
 
-        exploratory = _raw_place_plan(
-            {"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1, "pp": 1}
-        )
+        exploratory = _raw_place_plan()
         exploratory["actions"][0]["prediction_assessment"] = {
             "basis": "aic_direct_point",
             "kind": "exploratory",
@@ -451,7 +465,10 @@ class ValidationSmokeTests(unittest.TestCase):
         exploratory["actions"][0]["ladder"].append(
             {
                 **exploratory["actions"][0]["ladder"][0],
-                "rank_id": "second-exploratory-rank",
+                "placement": {
+                    **exploratory["actions"][0]["ladder"][0]["placement"],
+                    "rank_id": "second-exploratory-rank",
+                },
             }
         )
         multi_exploratory = Validator().val_plan(exploratory)
@@ -564,7 +581,7 @@ class ValidationSmokeTests(unittest.TestCase):
         for share in (None, 0.0, 1.1, float("inf"), float("nan")):
             with self.subTest(share=share):
                 plan = _raw_partial_plan()
-                plan["actions"][0]["ladder"][0]["rank_traffic_share"] = share
+                plan["actions"][0]["ladder"][0]["placement"]["rank_traffic_share"] = share
 
                 result = Validator().val_plan(plan)
 
@@ -575,7 +592,7 @@ class ValidationSmokeTests(unittest.TestCase):
                 )
 
         plan = _raw_partial_plan()
-        plan["actions"][0]["ladder"][0]["rank_traffic_share"] = 0.5
+        plan["actions"][0]["ladder"][0]["placement"]["rank_traffic_share"] = 0.5
         result = Validator().val_plan(plan)
         self.assertFalse(result.feasible)
         self.assertTrue(
@@ -584,32 +601,26 @@ class ValidationSmokeTests(unittest.TestCase):
         )
 
     def test_validator_requires_complete_shares_for_multi_rank_and_explicit_share(self):
-        plan = _raw_place_plan({"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1, "pp": 1})
+        plan = _raw_place_plan()
         plan["actions"][0]["ladder"].append(
-            {
-                "role": "aggregate",
-                "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                "config": {
-                    "instance_type": "p5.48xlarge",
-                    "gpu_count": 1,
-                    "tp": 1,
-                    "pp": 1,
-                },
-                "max_chains": 1,
-            }
+            planned_rank(
+                cluster="reserved|aws|us-east-1|use1-az1|H100",
+                node="p5.48xlarge",
+                mechanism_id=None,
+            ).to_dict()
         )
 
         missing = Validator().val_plan(plan)
         self.assertFalse(missing.feasible)
         self.assertTrue(any("rank_traffic_share" in item for item in missing.violations))
 
-        plan["actions"][0]["ladder"][0]["rank_traffic_share"] = 0.4
-        plan["actions"][0]["ladder"][1]["rank_traffic_share"] = 0.6
+        plan["actions"][0]["ladder"][0]["placement"]["rank_traffic_share"] = 0.4
+        plan["actions"][0]["ladder"][1]["placement"]["rank_traffic_share"] = 0.6
         complete = Validator().val_plan(plan)
         self.assertTrue(complete.feasible, complete.violations)
 
-        single = _raw_place_plan({"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1, "pp": 1})
-        single["actions"][0]["ladder"][0]["rank_traffic_share"] = 0.5
+        single = _raw_place_plan()
+        single["actions"][0]["ladder"][0]["placement"]["rank_traffic_share"] = 0.5
         explicit = Validator().val_plan(single)
         self.assertFalse(explicit.feasible)
         self.assertTrue(any("sum" in item for item in explicit.violations))
@@ -638,60 +649,57 @@ class ValidationSmokeTests(unittest.TestCase):
             }
         }
 
-        class Snapshot:
-            @staticmethod
-            def resources_summary():
-                return resources
+        snapshot = ClusterResourceSnapshot(
+            1,
+            resources,
+            [],
+            [{"job_id": "job_1"}, {"job_id": "job_2"}],
+            model_catalogs={},
+            hardware_catalog={},
+        )
 
-        rank = {
-            "role": "aggregate",
-            "env": env.split("|"),
-            "config": {
-                "instance_type": "g6e.12xlarge",
-                "gpu_count": 2,
-                "tp": 2,
-                "pp": 1,
-            },
-            "max_chains": 2,
-        }
+        rank = planned_rank(
+            cluster=env,
+            node="g6e.12xlarge",
+            tp=2,
+            maximum=4,
+            minimum=4,
+            mechanism_id=None,
+        ).to_dict()
         plan = {
             "actions": [
                 {"job_id": "job_1", "type": "place", "ladder": [rank]},
                 {"job_id": "job_2", "type": "place", "ladder": [rank]},
             ]
         }
-        result = Validator(resource_map=ResourceMapManager(user_id="test")).val_plan(
-            plan, Snapshot()
-        )
+        result = Validator(resource_map=ResourceMapManager()).val_plan(plan, snapshot)
 
         self.assertFalse(result.feasible)
-        self.assertIn(
-            f"C5 capacity: env {env} pool g6e.12xlarge requested 4 instances, only 3 free",
-            result.violations,
+        self.assertTrue(
+            any("C5 capacity" in value and "cannot fit" in value for value in result.violations)
         )
 
 
-def _raw_place_plan(config):
+def _raw_place_plan(placement=None):
+    if placement is None:
+        placement = planned_rank(
+            cluster="reserved|aws|us-east-1|use1-az1|H100",
+            node="p5.48xlarge",
+            mechanism_id=None,
+        ).placement.to_dict()
     return {
         "actions": [
             {
                 "job_id": "job_1",
                 "type": "place",
-                "ladder": [
-                    {
-                        "role": "aggregate",
-                        "env": ["reserved", "aws", "us-east-1", "use1-az1", "H100"],
-                        "config": config,
-                        "max_chains": 1,
-                    }
-                ],
+                "ladder": [{"placement": placement, "planning": {}}],
             }
         ]
     }
 
 
 def _raw_partial_plan():
-    plan = _raw_place_plan({"instance_type": "p5.48xlarge", "gpu_count": 1, "tp": 1, "pp": 1})
+    plan = _raw_place_plan()
     action = plan["actions"][0]
     action.update(
         {
@@ -704,7 +712,7 @@ def _raw_partial_plan():
             "admission_mode": "advisory",
         }
     )
-    action["ladder"][0]["rank_traffic_share"] = 0.6
+    action["ladder"][0]["placement"]["rank_traffic_share"] = 0.6
     return plan
 
 
