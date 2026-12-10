@@ -240,9 +240,6 @@ class SpecialistSchemaSmokeTests(unittest.TestCase):
             hardware_catalog={},
         )
         proposal = _valid_place()
-        proposal["ladder"][0]["placement"].update(
-            max_num_seq=1, max_num_batched_tokens=2, block_size=3
-        )
         plan = Plan.from_raw({"actions": [proposal]}, tick=1)
         harness = KoiAgentHarness.__new__(KoiAgentHarness)
         harness.resource_map = Mock()

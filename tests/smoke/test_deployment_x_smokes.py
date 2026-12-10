@@ -102,6 +102,7 @@ def _snapshot():
             "predicted_v": {"kv_cache_util": 0.1},
             "prediction_lineage": {"schema_version": 3, "deployment_id": "deploy-a"},
         },
+        **materialize_launch_config(_model_catalogs()["Qwen/Qwen2.5-72B-Instruct"], "H100"),
     ).to_dict()
     return ClusterResourceSnapshot(
         tick=1,
@@ -310,8 +311,8 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
         index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
-        self.assertEqual(index.resolve("job_1", "rank_a").x["request_arrival_rate"], 40.0)
-        self.assertEqual(index.resolve("job_1", "rank_b").x["request_arrival_rate"], 60.0)
+        self.assertEqual(index.resolve("job_1", "rank_a")["request_arrival_rate"], 40.0)
+        self.assertEqual(index.resolve("job_1", "rank_b")["request_arrival_rate"], 60.0)
 
     def test_single_rank_honors_explicit_traffic_share(self):
         snapshot = _snapshot()
@@ -320,9 +321,9 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
         index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
-        self.assertEqual(index.resolve("job_1", "rank_a").x["request_arrival_rate"], 40.0)
+        self.assertEqual(index.resolve("job_1", "rank_a")["request_arrival_rate"], 40.0)
 
-    def test_single_rank_advisory_unenforced_share_uses_full_observed_load(self):
+    def test_admission_metadata_does_not_override_committed_share(self):
         snapshot = _snapshot()
         evidence = {
             "mode": "advisory",
@@ -337,7 +338,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
         index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
-        self.assertEqual(index.resolve("job_1", "rank_a").x["request_arrival_rate"], 100.0)
+        self.assertEqual(index.resolve("job_1", "rank_a")["request_arrival_rate"], 40.0)
 
     def test_explicit_traffic_share_must_be_finite_and_bounded(self):
         for share in (0.0, -0.1, 1.1, float("inf"), float("nan")):
@@ -398,17 +399,17 @@ class DeploymentXSmokeTests(unittest.TestCase):
         self.assertEqual(ctx.deployment_x.by_rank, {})
 
     def test_builds_rank_x_from_snapshot_and_catalog(self):
-        index = build_deployment_x_index(_snapshot(), x_fields=_x_fields())
+        snapshot = _snapshot()
+        index = build_deployment_x_index(snapshot, x_fields=_x_fields())
 
-        deployment = index.resolve("job_1", "rank_a")
-        self.assertIsNotNone(deployment)
-        x = deployment.x
+        x = index.resolve("job_1", "rank_a")
+        self.assertIsInstance(x, dict)
 
         self.assertEqual(x["gpu_mem_gb"], 80)
         self.assertEqual(x["gpu_tflops_fp16"], 989.5)
         self.assertEqual(x["internode_bandwidth_gbps"], 3200)
         self.assertEqual(x["request_arrival_rate"], 100)
-        self.assertEqual(x["multi_turn_avg_turns"], 2.0)
+        self.assertNotIn("multi_turn_avg_turns", x)
         self.assertEqual(x["total_token_budget"], 1000)
         self.assertEqual(x["deadline_hrs"], 2)
         self.assertEqual(x["num_nodes_per_chain"], 1)
@@ -425,9 +426,10 @@ class DeploymentXSmokeTests(unittest.TestCase):
         self.assertEqual(x["attn_heads_per_kv_head"], 8)
         self.assertAlmostEqual(x["bandwidth_per_param"], 3350 / 70)
         self.assertAlmostEqual(x["flops_per_param"], 989.5 / 70)
-        self.assertEqual(deployment.y_predicted, {"p99_ttft_ms": 90.0})
-        self.assertEqual(deployment.v_predicted, {"kv_cache_util": 0.1})
-        self.assertEqual(deployment.prediction_lineage["deployment_id"], "deploy-a")
+        planning = snapshot.get_job_detail("job_1").ranks["rank_a"].planning
+        self.assertEqual(planning.predicted_y, {"p99_ttft_ms": 90.0})
+        self.assertEqual(planning.predicted_v, {"kv_cache_util": 0.1})
+        self.assertEqual(planning.prediction_lineage["deployment_id"], "deploy-a")
         self.assertNotIn("predicted_y", x)
         with self.assertRaises(ValueError):
             index.resolve("job_1")
@@ -460,11 +462,14 @@ class DeploymentXSmokeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_deployment_x_index(snapshot, x_fields=_x_fields())
 
-    def test_missing_hardware_catalog_is_contract_error(self):
+    def test_missing_hardware_catalog_produces_partial_x(self):
         snapshot = _snapshot()
         snapshot.hardware_catalog = {}
-        with self.assertRaises(ValueError):
-            build_deployment_x_index(snapshot, x_fields=_x_fields())
+        features = build_deployment_x_index(snapshot, x_fields=_x_fields()).resolve(
+            "job_1", "rank_a"
+        )
+        self.assertNotIn("gpu_mem_gb", features)
+        self.assertEqual(features["request_arrival_rate"], 100.0)
 
     def test_s2_writes_deployment_x_without_telemetry_x(self):
         evidence_store = _EvidenceStore()
@@ -509,8 +514,11 @@ class DeploymentXSmokeTests(unittest.TestCase):
         self.assertEqual(row.prediction_lineage["schema_version"], 3)
         self.assertEqual(mechanism_registry.context["type"], "online")
         self.assertEqual(mechanism_registry.context["request_arrival_rate"], 100)
+        self.assertNotIn("job_id", mechanism_registry.context)
+        self.assertNotIn("status", mechanism_registry.context)
+        self.assertNotIn("health", mechanism_registry.context)
 
-    def test_prediction_ledger_restores_lineage_after_store_enrichment(self):
+    def test_prediction_ledger_does_not_reuse_changed_inputs(self):
         snapshot = _snapshot()
         rank = snapshot.job_intents["job_1"].ranks["rank_a"]
         rank.planning.prediction_lineage = None
@@ -550,8 +558,10 @@ class DeploymentXSmokeTests(unittest.TestCase):
         runner.S0(ctx)
         index = runner._build_deployment_x_index(ctx)
 
-        deployment = index.resolve("job_1", "rank_a")
-        self.assertEqual(deployment.prediction_lineage["deployment_id"], "deploy-a")
+        self.assertIsInstance(index.resolve("job_1", "rank_a"), dict)
+        self.assertIsNone(
+            snapshot.get_job_detail("job_1").ranks["rank_a"].planning.prediction_lineage
+        )
 
     def test_s2_applicability_requires_x_values_and_preserves_committed(self):
         registry = MechanismRegistry()
@@ -682,8 +692,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
         ctx = TickContext(tick=1, cluster_snapshot=_snapshot())
 
         runner.S1(ctx)
-        deployment = next(iter(ctx.deployment_x.by_rank.values()))
-        deployment.v_predicted = {}
+        ctx.cluster_snapshot.get_job_detail("job_1").ranks["rank_a"].planning.predicted_v = {}
         runner.S2(ctx)
 
         diagnostic = ctx.mechanism_diagnostics[0]

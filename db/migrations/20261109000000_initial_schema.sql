@@ -182,6 +182,7 @@ CREATE TABLE master_table (
 CREATE INDEX master_table_rank_history_idx
     ON master_table (job_id, rank_id, tick DESC);
 
+-- not sure if we need a check on the rank_traffic_share here... TODO 
 CREATE TABLE placement (
     job_id TEXT REFERENCES jobs (job_id),
     rank_id TEXT,
@@ -191,6 +192,8 @@ CREATE TABLE placement (
     role TEXT,
     max_chains INTEGER,
     min_chains INTEGER,
+    rank_traffic_share DOUBLE PRECISION NOT NULL
+        CHECK (rank_traffic_share > 0 AND rank_traffic_share <= 1),
     engine_name TEXT,
     engine_version TEXT,
     inference_framework TEXT,

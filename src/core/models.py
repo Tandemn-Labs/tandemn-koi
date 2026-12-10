@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
+from uuid import uuid4
 
 import numpy as np
 from tdcp import resource_map_pb2
@@ -201,7 +202,7 @@ def _as_env_tuple(env) -> tuple | None:
 
 
 def deployment_rank_identity(raw) -> tuple:
-    """Physical identity is the placement, independent of observed chain count."""
+    """Resolved deployment fields, excluding the ID and assigned workload share."""
     if isinstance(raw, Placement):
         placement = raw
     else:
@@ -214,6 +215,7 @@ def deployment_rank_identity(raw) -> tuple:
         placement.min_chains,
         placement.max_chains,
         placement.role,
+        json.dumps(placement.launch_config(), sort_keys=True),
     )
 
 
@@ -275,11 +277,6 @@ class Placement:
     max_chunked_steps_per_request: int | None = None
     extra_args: list[str] | None = None
     misc_kubernetes_labels: list[str] | None = None
-    weight_dtype: str | None = None
-    weight_quantization_method: str | None = None
-    weight_quantization_bits: int | None = None
-    scheduling_policy: str | None = None
-    router_policy: str | None = None
 
     @property
     def target(self) -> tuple[str, str, str]:
@@ -387,6 +384,7 @@ def target_key(target) -> str:
 @dataclass
 class RankPlanningMetadata:
     """In-memory planning and evidence annotations; never deployment settings."""
+
     # TODO (hetarth): this replaces RankSpec so we need to document it well
 
     mechanism_id: str | None = None
@@ -547,15 +545,33 @@ class PlanAction:
         )
 
     @staticmethod
-    def assign_rank_ids(job_id: str, ladder: list[RankPlanningView] | None) -> None:
-        """Fill missing rank ids and reject duplicates within one job action."""
+    def assign_rank_ids(
+        job_id: str,
+        ladder: list[RankPlanningView] | None,
+        *,
+        current: list[Placement] | None = None,
+    ) -> None:
+        """Resolve deployment IDs against current placements, or fill provisional parse IDs."""
         if not ladder:
             return
         seen: set[str] = set()
-        from tandemn_system_data.ids import new_rank_id  # type: ignore[import-untyped]
 
         for rank in ladder:
-            rank_id = rank.placement.rank_id or new_rank_id()
+            if current is None:
+                rank_id = rank.placement.rank_id
+            else:
+                identity = deployment_rank_identity(rank.placement)
+                rank_id = next(
+                    (
+                        placement.rank_id
+                        for placement in current
+                        if placement.rank_id not in seen
+                        and deployment_rank_identity(placement) == identity
+                    ),
+                    None,
+                )
+            if not rank_id:
+                rank_id = str(uuid4())
             rank.placement = replace(rank.placement, rank_id=rank_id)
             if rank_id in seen:
                 raise ValueError(f"job {job_id}: duplicate rank_id {rank_id!r}")
@@ -662,10 +678,6 @@ class Plan:
                 )
         else:
             raise ValueError("plan must be a Plan, an actions list, or a job_id->action dict")
-
-        rank_ids = [rank.placement.rank_id for action in actions for rank in action.ladder or []]
-        if len(rank_ids) != len(set(rank_ids)):
-            raise ValueError("plan contains duplicate rank_id values")
 
         return cls(
             tick=int(meta.get("tick", tick)),

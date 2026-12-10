@@ -1,13 +1,13 @@
 """Footprint-cap and growth-swap smokes: the per-job GPU cap math, fleet
 capacity accounting, composite trimming, the observe-side traffic-share
-fallback, predicted-throughput baselines, and the joint solver's delta
+    contract, predicted-throughput baselines, and the joint solver's delta
 charge for growth swaps on a fully committed fleet."""
 
 import unittest
 from unittest.mock import patch
 
 import src.agent.tools.agent_tools as agent_tools
-from resource_fixtures import live_resources, rank
+from resource_fixtures import live_resources, rank, snapshot
 from resource_fixtures import rank as planned_rank
 from src.infra import deployment_x
 
@@ -81,18 +81,25 @@ class CapCompositeRanksSmokeTests(unittest.TestCase):
         self.assertEqual(ranks[0]["placement"]["min_chains"], 5)
 
 
-class RankTrafficShareFallbackSmokeTests(unittest.TestCase):
-    def test_explicit_share_is_honored(self):
-        self.assertAlmostEqual(
-            deployment_x._rank_traffic_share(rank(maximum=2, rank_traffic_share=0.3), 11), 0.3
+class RankTrafficShareSmokeTests(unittest.TestCase):
+    def export(self, proposed):
+        return deployment_x.build_deployment_x(
+            deployment_x.assemble_deployment_x(
+                snapshot=snapshot(), job_id="job", placement=proposed.placement
+            )
         )
 
-    def test_single_rank_defaults_to_full_share(self):
-        self.assertEqual(deployment_x._rank_traffic_share(rank(maximum=3), 3), 1.0)
+    def test_explicit_share_is_honored(self):
+        self.assertAlmostEqual(
+            self.export(rank(maximum=2, rank_traffic_share=0.3))["request_arrival_rate"], 0.3
+        )
 
-    def test_multi_rank_missing_share_falls_back_to_replica_proportion(self):
-        # koi_debug_run_v4 regression: this raised and wedged S1_OBSERVE.
-        self.assertAlmostEqual(deployment_x._rank_traffic_share(rank(maximum=2), 11), 2 / 11)
+    def test_single_rank_uses_assigned_full_share(self):
+        self.assertEqual(self.export(rank(maximum=3))["request_arrival_rate"], 1.0)
+
+    def test_missing_share_is_not_inferred_from_chain_count(self):
+        with self.assertRaisesRegex(ValueError, "rank_traffic_share must be assigned"):
+            self.export(rank(maximum=2, rank_traffic_share=None))
 
     def test_degenerate_counts_are_rejected_at_construction(self):
         with self.assertRaises(ValueError):

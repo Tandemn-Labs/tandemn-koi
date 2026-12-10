@@ -645,7 +645,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         )
         self.assertNotIn("predicted_y", specialist_prompt)
         self.assertNotIn("predicted_sigma", specialist_prompt)
-        self.assertIn("placement_policy is a hard baseline constraint", specialist_prompt)
+        self.assertIn("TP must divide the model's attention and KV head counts", specialist_prompt)
         self.assertIn("Each chain has PP pods", specialist_prompt)
         self.assertIn("disaggregated layouts are not proposal knobs", specialist_prompt)
         self.assertIn("One chain is PP ordered pods of TP accelerators", prompt)

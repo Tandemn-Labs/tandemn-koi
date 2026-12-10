@@ -230,9 +230,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             patch.object(
                 agent_tools,
                 "_rank_prediction_payload",
-                side_effect=lambda rank, rank_features, **_kwargs: {
+                side_effect=lambda rank, **_kwargs: {
                     "job_config": {"dp": rank.placement.max_chains},
-                    "job_features": dict(rank_features),
+                    "job_features": dict(features),
                 },
             ),
             patch.object(agent_tools, "_predict_outcome_core", side_effect=predict),
@@ -646,7 +646,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             [("AIC_Direct",), ("AIC_Direct",)],
         )
 
-    def test_composed_online_score_preserves_original_request_rate(self):
+    def test_composed_online_score_uses_assigned_share_of_captured_request_rate(self):
         rank = _rank("reserved|aws|r1|z1|H100", "p5")
         rank["placement"]["rank_traffic_share"] = 0.25
         action = agent_tools.PlanAction(
@@ -668,6 +668,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             }
 
         agent_tools._CTX.resource_map = None
+        agent_tools._CTX.cluster_snapshot.job_intents["job"].job["request_arrival_rate"] = 9.0
         with patch.object(agent_tools, "_predict_outcome_core", side_effect=predict):
             agent_tools._compose_job_y_hat(
                 action,
@@ -684,7 +685,8 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
 
         config, features, kwargs = calls[0]
         self.assertNotIn("_arrival_share_rps", config)
-        self.assertEqual(features["request_arrival_rate"], 9.0)
+        self.assertEqual(config["request_arrival_rate"], 2.25)
+        self.assertEqual(features, {})
         self.assertEqual(kwargs["method"], ("AIC_Direct",))
         self.assertEqual(kwargs["scenario"], "peak")
 
@@ -755,7 +757,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             [call["method"] for call in surrogate.calls],
             [("AIC_Direct",), ("AIC_Direct",)],
         )
-        self.assertEqual(surrogate.calls[-1]["job_features"]["request_arrival_rate"], 2.0)
+        self.assertEqual(surrogate.calls[-1]["job_config"]["request_arrival_rate"], 1.2)
         self.assertEqual(
             lineage["partial_admission"],
             {
@@ -770,24 +772,10 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
     def test_public_prediction_ignores_queue_aware_and_always_uses_direct(self):
         surrogate = self._bind_prediction_fakes()
 
-        online = {
-            "job_config": {"model_id": "online"},
-            "job_features": {"kind": "online", "type": "online"},
-        }
-        agent_tools.predict_outcome(online)
-        agent_tools.predict_outcome(
-            {
-                "job_config": {"model_id": "online-queue"},
-                "job_features": {"kind": "online", "type": "online"},
-            },
-            queue_aware=True,
-        )
-        agent_tools.predict_outcome(
-            {
-                "job_config": {"model_id": "batch"},
-                "job_features": {"kind": "batch", "type": "batch"},
-            }
-        )
+        proposed = _rank("reserved|aws|r1|z1|H100", "p5")
+        agent_tools.predict_outcome(proposed, job_id="job")
+        agent_tools.predict_outcome(proposed, job_id="job", queue_aware=True, scenario="peak")
+        agent_tools.predict_outcome(proposed, job_id="job-final")
 
         self.assertEqual(
             [call["method"] for call in surrogate.calls],
@@ -1421,7 +1409,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 {"mechanism_id": "M_specialist"},
             ],
         ):
-            selected = agent_tools._applicable_mechanism_id(normalized, {})
+            selected = agent_tools._applicable_mechanism_id(normalized, job_id="job")
 
         self.assertEqual(normalized["planning"]["mechanism_id"], "M_specialist")
         self.assertEqual(selected, "M_specialist")
@@ -1474,6 +1462,11 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         pending = [{**snapshot_job(job), **job_features(None, job["job_id"])} for job in pending]
         active = [{**snapshot_job(job), **job_features(None, job["job_id"])} for job in active]
         snapshot = option_snapshot(resources, specs, pending, active)
+        for jid, view in snapshot.job_intents.items():
+            for entry in view.ranks.values():
+                entry.placement = agent_tools.materialize_placement(
+                    snapshot=snapshot, job_id=jid, placement=entry.placement
+                )
         stack.enter_context(patch.object(agent_tools._CTX, "resource_map", ResourceMapManager()))
         stack.enter_context(patch.object(agent_tools._CTX, "cluster_snapshot", snapshot))
         stack.enter_context(
@@ -1567,11 +1560,11 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         self.assertEqual(result["exhausted"], {})
         self.assertEqual(
             [diag["status"] for diag in result["diagnostics"]["job-1"]],
-            ["ok", "ok", "budget_skipped"],
+            ["ok", "ok", "budget_skipped", "budget_skipped"],
         )
         self.assertEqual(
             [diag["status"] for diag in result["diagnostics"]["job-2"]],
-            ["ok", "budget_exhausted", "budget_skipped"],
+            ["ok", "budget_exhausted", "budget_skipped", "budget_skipped"],
         )
 
     def test_candidate_round_robin_starts_with_highest_priority_job(self):
@@ -1763,7 +1756,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         ):
             result = agent_tools.build_scored_candidates({}, {})
         score.assert_not_called()
-        self.assertIn("no policy-valid candidate frame", result["exhausted"]["new-job"])
+        self.assertIn("no valid candidate frame", result["exhausted"]["new-job"])
 
     def test_unhealthy_active_job_generates_swap_candidates(self):
         env = "reserved|aws|r1|a|H100"
@@ -1848,6 +1841,15 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             patch.object(agent_tools, "get_active_jobs", return_value=[active]),
             self._candidate_patches(resources, specs, [], lambda *_args: self.fail()),
         ):
+            snapshot = agent_tools._snapshot()
+            placement = agent_tools.materialize_placement(
+                snapshot=snapshot,
+                job_id="active-job",
+                placement=agent_tools.RankPlanningView.from_dict(rank).placement,
+            )
+            snapshot.job_intents["active-job"].job["attempted_deployment_identities"] = [
+                agent_tools.deployment_ladder_identity([placement])
+            ]
             result = agent_tools.build_scored_candidates({}, {})
 
         self.assertEqual(result["candidates"], [])
@@ -1917,6 +1919,15 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 lambda *_args, **_kwargs: self.fail("attempted shape must not be scored"),
             ),
         ):
+            snapshot = agent_tools._snapshot()
+            placement = agent_tools.materialize_placement(
+                snapshot=snapshot,
+                job_id="job-1",
+                placement=agent_tools.RankPlanningView.from_dict(rank).placement,
+            )
+            snapshot.job_intents["job-1"].job["attempted_deployment_identities"] = [
+                agent_tools.deployment_ladder_identity([placement])
+            ]
             result = agent_tools.build_scored_candidates({}, {})
 
         self.assertEqual(
@@ -2573,8 +2584,8 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             job_id="job",
             type=agent_tools.ActionType.PLACE,
             ladder=[
-                agent_tools.RankPlanningView.from_dict(_rank("reserved|aws|r1|z1|H100", "pool-a")),
-                agent_tools.RankPlanningView.from_dict(_rank("reserved|aws|r1|z1|H100", "pool-b")),
+                agent_tools.RankPlanningView.from_dict(_rank("reserved|aws|r1|z1|H100", "p5-a")),
+                agent_tools.RankPlanningView.from_dict(_rank("reserved|aws|r1|z1|H100", "p5-b")),
             ],
         )
         predictions = iter(
@@ -2779,9 +2790,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             patch.object(
                 agent_tools,
                 "_rank_prediction_payload",
-                side_effect=lambda rank, features, **_kwargs: {
+                side_effect=lambda rank, **_kwargs: {
                     "job_config": {"dp": rank.placement.max_chains},
-                    "job_features": features,
+                    "job_features": {},
                 },
             ),
             patch.object(agent_tools, "_predict_outcome_core", side_effect=predict),
@@ -2858,9 +2869,9 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             patch.object(
                 agent_tools,
                 "_rank_prediction_payload",
-                side_effect=lambda rank, features, **_kwargs: {
+                side_effect=lambda rank, **_kwargs: {
                     "job_config": {"dp": rank.placement.max_chains},
-                    "job_features": features,
+                    "job_features": {},
                 },
             ),
             patch.object(agent_tools, "_predict_outcome_core", side_effect=predict),

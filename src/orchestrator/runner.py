@@ -333,6 +333,7 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub=None):
         agent=agent,
         plan_validator=validator,
         executor=StorePlanExecutor(args.user_id, postgres_client=client),
+        pool=pool,
         candidate_graph=candidate_graph,
         tchebycheff=tchebycheff_module,
         tick_interval_sec=args.tick_interval_sec,

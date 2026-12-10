@@ -95,7 +95,6 @@ from typing import Any
 
 from google.protobuf.json_format import MessageToDict
 from src.config.hyperparameters import FOOTPRINT_FLEET_FRACTION, GAMMA_SLO
-from src.config.policy import MODEL_MAX_TP, SUPPORTED_EP, VALID_TP_DEGREES, load_config_policy
 from src.core.models import (
     LADDER_ACTIONS,
     PLACEMENT_LAUNCH_FIELDS,
@@ -110,9 +109,12 @@ from src.core.models import (
     target_key,
 )
 from src.infra.deployment_x import (
-    build_rank_x,
+    DeploymentX,
+    XFeatures,
+    assemble_deployment_x,
+    build_deployment_x,
     hardware_gpu_memory_gb,
-    materialize_launch_config,
+    materialize_placement,
 )
 from src.infra.resource_map import JobPlanningView, placement_environment
 from src.prediction.analytic_v import target_memory_fit
@@ -129,7 +131,7 @@ from tdcp import resource_map_pb2
 # The ONLY knobs the planner may propose: placement (where), topology, model
 # parallelism, and the disaggregated prefill/decode worker split. Everything
 # else (engine, router, quantization, cache flags, scheduling, batch autotune)
-# is engine/catalog-owned - see _ENGINE_OWNED_X.
+# is supplied by the captured job and catalogs during Placement materialization.
 AGENT_TUNABLE_X = frozenset(
     {
         # placement / environment
@@ -156,42 +158,6 @@ AGENT_TUNABLE_X = frozenset(
 # Engine-AUTOTUNED batch knobs: never valid from the agent OR from workload
 # features. Stripped from BOTH config and features.
 _ENGINE_AUTOTUNED_X = frozenset({"max_num_seq", "max_num_batched_tokens", "block_size"})
-_INTERNAL_AGENT_CONFIG_X = frozenset({"_arrival_share_rps"})
-
-# Engine/catalog-owned CONFIG knobs the agent must NOT set (not in the allowed
-# proposal set). The engine/catalog supplies them, and the valid workload value
-# for something like router_policy lives in the job's FEATURES - so these are
-# dropped from the agent's CONFIG only and kept in features. This is what stops
-# an invented value like router_policy='latency' from ever reaching the surrogate.
-_ENGINE_OWNED_X = frozenset(
-    {
-        "engine_name",
-        "engine_version",
-        "weight_dtype",
-        "kv_cache_dtype",
-        "weight_quantization_bits",
-        "prefix_cache_enabled",
-        "chunked_prefill_enabled",
-        "router_policy",
-        "scheduling_policy",
-        "preemption_policy",
-        "gpu_mem_util",
-        "kv_transfer_method",
-    }
-)
-
-
-def _sanitize_agent_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Strip engine-owned, autotuned, and Koi-internal values from CONFIG.
-
-    The agent may only propose the placement/topology/parallelism/PD knobs in
-    AGENT_TUNABLE_X; everything else is engine/catalog-owned and is removed here
-    so an invalid invented value (router_policy='latency', an unsupported tp,
-    etc.) can never reach the surrogate. The catalog, workload features, and
-    surrogate defaults supply the real values.
-    """
-    drop = _ENGINE_AUTOTUNED_X | _ENGINE_OWNED_X | _INTERNAL_AGENT_CONFIG_X
-    return {key: value for key, value in (config or {}).items() if key not in drop}
 
 
 def _sanitize_agent_features(features: dict[str, Any]) -> dict[str, Any]:
@@ -815,65 +781,66 @@ def _predicted_active_tps(snapshot, job_id: str) -> float | None:
 
 def _rank_prediction_payload(
     rank: RankPlanningView,
-    job_features: dict[str, Any] | None = None,
     *,
-    arrival_rate_rps: float | None = None,
+    job_id: str,
     snapshot=None,
 ) -> dict:
-    """Build a fixed-frame Direct payload without synthetic offered-load overrides."""
+    """Adapt one resolved rank's shared X features to the fixed surrogate interface."""
     snapshot = snapshot if snapshot is not None else _snapshot()
-    features = _sanitize_agent_features(dict(job_features or {}))
-    # TODO (hetarth) - code smell, why is type and kind the same?  huh?
-    features["type"] = features["kind"]
-    # Kept in the signature for compatibility with older callers. Direct is a point
-    # estimator, so changing this value must not be used to synthesize queue behavior.
-    _ = arrival_rate_rps
-    market, cloud, region, zone, gpu_type = placement_environment(rank.placement, snapshot)
-    node = snapshot.get_node_type(*rank.placement.target)
-    if rank.placement.tensor_parallelism > node.accelerators_per_node:
-        raise ValueError("TP accelerators must fit on one node")
-    catalog = snapshot.model_catalog(features["model_id"], rank.placement.engine_name)
-    launch = materialize_launch_config(catalog, gpu_type)
-    settings: dict[str, Any] = {name: launch.get(name) for name in PLACEMENT_LAUNCH_FIELDS}
-    proposal = replace(rank, placement=replace(rank.placement, **settings))
-    config = {
-        **{key: value for key, value in catalog.items() if value is not None},
-        **launch,
-        "tp": proposal.placement.tensor_parallelism,
-        "pp": proposal.placement.pipeline_parallelism,
-        "gpu_count": proposal.placement.gpus_per_chain(),
-        "model_id": features["model_id"],
-        "type": features["kind"],
-        "dp": rank.placement.max_chains,
-        "market": market,
-        "cloud": cloud,
-        "region": region,
-        "zone": zone,
-        "gpu_type": gpu_type,
-        "instance_type": node.instance_type,
-        "gpu_per_node": node.accelerators_per_node,
-    }
-    if node.price_per_node_hour:
-        config["price_per_hour"] = float(node.price_per_node_hour)
-    try:
-        config.update(build_rank_x(rank=proposal, job_values=features, snapshot=snapshot))
-    except (KeyError, ValueError) as exc:
-        log.warning("incomplete deployment X; retaining available frozen facts: %s", exc)
-    features.update(
-        {
-            name: config[name]
-            for name in ("market", "cloud", "region", "zone", "gpu_type", "instance_type")
-        }
-    )
-    return {"job_config": config, "job_features": features}
+    x = assemble_deployment_x(snapshot=snapshot, job_id=job_id, placement=rank.placement)
+    return {"job_config": build_deployment_x(x), "job_features": {}}
 
 
-def _rank_mechanism_context(
-    rank: RankPlanningView, job_features: dict[str, Any], *, snapshot=None
-) -> dict[str, Any]:
-    """Return the same enriched rank context used for prediction."""
-    payload = _rank_prediction_payload(rank, job_features, snapshot=snapshot)
-    return {**payload["job_features"], **payload["job_config"], "dp": rank.placement.max_chains}
+def _rank_mechanism_context(x: DeploymentX) -> XFeatures:
+    """Mechanism matching uses the same exported facts as prediction and learning."""
+    return build_deployment_x(x)
+
+
+def _materialize_action_placements(action: PlanAction, snapshot) -> None:
+    """Resolve proposed settings; preserve committed ranks and assigned composite shares."""
+    if action.type not in LADDER_ACTIONS:
+        return
+    ranks = action.ladder or []
+    current = snapshot.get_job_detail(action.job_id).ranks
+    for rank in ranks:
+        committed = current.get(rank.placement.rank_id)
+        if committed is not None and replace(rank.placement, rank_traffic_share=None) == replace(
+            committed.placement, rank_traffic_share=None
+        ):
+            continue
+        rank.placement = materialize_placement(
+            snapshot=snapshot, job_id=action.job_id, placement=rank.placement
+        )
+        if len(ranks) == 1 and rank.placement.rank_traffic_share is None:
+            rank.placement = replace(rank.placement, rank_traffic_share=1.0)
+    if len(ranks) > 1 and any(rank.placement.rank_traffic_share is None for rank in ranks):
+        sized = size_ladder(
+            [rank.to_dict() for rank in ranks],
+            _job_features_for(snapshot, action.job_id),
+            job_id=action.job_id,
+            action_type=action.type.value,
+        )
+        if not sized["ranks"]:
+            raise ValueError(sized["failure_reason"] or "traffic allocation is unresolved")
+        action.ladder = [RankPlanningView.from_dict(raw) for raw in sized["ranks"]]
+
+
+def _assign_deployment_rank_ids(action: PlanAction, snapshot) -> None:
+    """Only an unchanged current deployment can lend its ID to a proposal."""
+    job = snapshot.get_job_detail(action.job_id)
+    current = []
+    if job.job["status"] in {"pending", "running"}:
+        current = [
+            entry.placement
+            for entry in job.ranks.values()
+            if entry.resource_state is None
+            or entry.resource_state.status.phase
+            not in {
+                resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED,
+                resource_map_pb2.WORKLOAD_PHASE_FAILED,
+            }
+        ]
+    PlanAction.assign_rank_ids(action.job_id, action.ladder, current=current)
 
 
 def _prev_ladder_for(snapshot, job_id: str) -> list[RankPlanningView]:
@@ -944,10 +911,11 @@ def _compose_job_y_hat(
     # so i am, for now, removing this call.
     # if action.predicted_y:
     #     return dict(action.predicted_y)
+    _materialize_action_placements(action, _snapshot())
     samples: list[tuple[int, dict]] = []
     for rank in action.ladder or []:
         try:
-            payload = _rank_prediction_payload(rank, job_features)
+            payload = _rank_prediction_payload(rank, job_id=action.job_id)
             y = _predict_outcome_core(
                 payload["job_config"],
                 payload["job_features"],
@@ -1325,8 +1293,6 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
     mechanism_context["workload_type"] = features["kind"]
     mechanisms = get_scope(mechanism_context)
     available_instances = instance_catalog()
-    hardware = sorted({info["accelerator_model"] for info in available_instances.values()})
-    policy_rules = load_config_policy().rules_for_model(str(model_id or ""), hardware)
 
     return {
         **_job_for_agent(view),
@@ -1335,10 +1301,6 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
         "recent_theory_blobs": blobs,
         "similar_deployments": get_similar_deployments(features, top_k=5),
         "mechanism_candidates": mechanisms,
-        "placement_policy": {
-            gpu: {"precision": rule.precision, "allowed_tp": list(rule.allowed_tp)}
-            for gpu, rule in policy_rules.items()
-        },
         "instance_catalog": available_instances,
     }
 
@@ -1960,7 +1922,7 @@ def size_ladder(
     def _predict_fixed_rank(
         rank: RankPlanningView,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
-        payload = _rank_prediction_payload(rank, job_features)
+        payload = _rank_prediction_payload(rank, job_id=job_id)
         memory_fit = target_memory_fit({**payload["job_features"], **payload["job_config"]})
         if memory_fit["status"] == "physical_no_fit":
             reason = (
@@ -2202,6 +2164,12 @@ def size_ladder(
                 "reason": f"allocation cannot be resolved: {allocation_error}",
             }
         else:
+            rank.placement = materialize_placement(
+                snapshot=snapshot, job_id=job_id, placement=rank.placement
+            )
+            # TODO (hetarth): Consider evaluating an under-capacity rank at only the traffic it can serve,
+            # so Koi can score partial service instead of treating the full job demand as all-or-nothing.
+            rank.placement = replace(rank.placement, rank_traffic_share=1.0)
             y_hat, issue, prediction_basis = _predict_fixed_rank(rank)
             prediction_bases.add(prediction_basis)
             if issue is None:
@@ -2220,7 +2188,6 @@ def size_ladder(
             else:
                 soft_issue = soft_issue or issue
         if issue is None or issue["kind"] == "soft":
-            rank.placement = replace(rank.placement, rank_traffic_share=None)
             sized.append(rank.to_dict())
         if point_capacity is not None:
             point_capacity_total += point_capacity
@@ -2264,6 +2231,65 @@ def size_ladder(
             }
         )
 
+    serving = [detail for detail in per_rank if detail["max_chains"] >= 1]
+    if hard_issue is None and sized:
+        resolved = PlanAction(
+            job_id,
+            ActionType(action_type),
+            [RankPlanningView.from_dict(raw, job_kind=regime) for raw in sized],
+        )
+        _assign_deployment_rank_ids(resolved, snapshot)
+        for raw, detail, rank in zip(sized, serving, resolved.ladder or [], strict=True):
+            raw["placement"] = rank.placement.to_dict()
+            detail["placement"] = rank.placement.to_dict()
+    if hard_issue is None and len(sized) > 1:
+        capacities = [detail["point_capacity_tps"] for detail in serving]
+        total_capacity = sum(capacity or 0.0 for capacity in capacities)
+        if not math.isfinite(total_capacity) or any(
+            capacity is None or capacity <= 0 for capacity in capacities
+        ):
+            hard_issue = {
+                "kind": "hard",
+                "status": "allocation_unresolved",
+                "reason": "composite traffic allocation requires positive capacity estimates for every rank",
+            }
+        else:
+            point_capacity_total = 0.0
+            for raw, detail, capacity in zip(sized, serving, capacities, strict=True):
+                rank = RankPlanningView.from_dict(raw, job_kind=regime)
+                rank.placement = replace(
+                    rank.placement, rank_traffic_share=capacity / total_capacity
+                )
+                physical_rejection_start = len(physical_rejections)
+                prediction_rejection_start = len(prediction_rejections)
+                y_hat, issue, prediction_basis = _predict_fixed_rank(rank)
+                prediction_bases.add(prediction_basis)
+                raw["placement"] = rank.placement.to_dict()
+                detail.update(
+                    placement=rank.placement.to_dict(),
+                    point_capacity_tps=_point_capacity_tps(y_hat) if issue is None else None,
+                    base_latency_within_target=_base_latency_ok(y_hat),
+                    slo_ok=_base_latency_ok(y_hat),
+                    base_p99_ttft_ms=_finite_latency(y_hat, "p99_ttft_ms", "p99_TTFT_ms"),
+                    base_p99_tpot_ms=_finite_latency(y_hat, "p99_tpot_ms", "p99_TPOT_ms"),
+                    prediction_received=bool(y_hat),
+                    prediction_complete=_slo_prediction_complete(y_hat),
+                    failure_kind=issue.get("kind") if issue else None,
+                    failure_status=issue.get("status") if issue else None,
+                    prediction_basis=prediction_basis,
+                    physical_violations=physical_rejections[physical_rejection_start:],
+                    prediction_failures=prediction_rejections[prediction_rejection_start:],
+                )
+                if issue is not None:
+                    detail["reason"] = str(issue["reason"])
+                    if issue["kind"] == "hard":
+                        hard_issue = issue
+                        detail["max_chains"] = 0
+                    else:
+                        soft_issue = issue
+                elif detail["point_capacity_tps"] is not None:
+                    point_capacity_total += detail["point_capacity_tps"]
+
     if target <= 0 and hard_issue is None:
         soft_issue = soft_issue or {
             "kind": "soft",
@@ -2277,7 +2303,6 @@ def size_ladder(
     achieved_tps = 0.0 if exploratory else min(target, point_capacity_total)
     unmet_tps = max(0.0, target - achieved_tps)
     capacity_fraction = min(1.0, achieved_tps / target) if target > 0 else 0.0
-    serving = [rank for rank in per_rank if rank["max_chains"] >= 1]
     base_latency_ok = bool(serving) and all(
         rank["base_latency_within_target"] is True for rank in serving
     )
@@ -2289,9 +2314,7 @@ def size_ladder(
     )
     if not exploratory and hard_issue is None and target > 0 and point_capacity_total > 0:
         for rank_dict, detail in zip(sized, serving, strict=False):
-            capacity = float(detail.get("point_capacity_tps") or 0.0)
-            routing_share = capacity / point_capacity_total
-            rank_dict["placement"]["rank_traffic_share"] = routing_share if len(sized) > 1 else None
+            routing_share = rank_dict["placement"]["rank_traffic_share"]
             detail["share_tps"] = target * routing_share
             detail["served_tps"] = achieved_tps * routing_share
     failure = hard_issue or soft_issue
@@ -2514,12 +2537,18 @@ def get_scope(job_features: dict[str, Any]) -> list[dict[str, Any]]:
 
 def get_applicable_mechanisms(
     rank: dict[str, Any],
-    job_features: dict[str, Any],
+    *,
+    job_id: str,
 ) -> list[dict[str, Any]]:
     """Return exact and partial mechanisms for one concrete candidate rank."""
     _require("mechanism_registry", "confidence_service")
-    typed_rank = RankPlanningView.from_dict(rank)
-    context = _rank_mechanism_context(typed_rank, job_features)
+    snapshot = _snapshot()
+    typed_rank = RankPlanningView.from_dict(rank, job_kind=snapshot.job_kinds()[job_id])
+    action = PlanAction(job_id, ActionType.PLACE, [typed_rank])
+    _materialize_action_placements(action, snapshot)
+    context = _rank_mechanism_context(
+        assemble_deployment_x(snapshot=snapshot, job_id=job_id, placement=typed_rank.placement)
+    )
     return _mechanism_briefs(_CTX.mechanism_registry.find_applicable(context))
 
 
@@ -2674,14 +2703,16 @@ def predict_outcome(
     calibrate: bool = True,
     scenario: str = "mean",
     queue_aware: bool = False,
+    *,
+    job_id: str,
 ) -> dict[str, Any]:
     """Run the composed surrogate and attach its prediction lineage and DRO band.
 
     Args:
-        config: X variables for the candidate. May embed job_config and
-            job_features sub-dicts; otherwise the whole dict is job_config.
+        config: One rank with placement and optional planning fields.
+        job_id: Job whose captured workload and catalog facts are evaluated.
         mechanism: Optional mechanism context, informational only.
-        env: Optional canonical [market, cloud, region, zone, gpu_type].
+        env: Ignored; the selected Placement target determines the environment.
         calibrate: Apply the residual correction (default True).
         queue_aware: Deprecated compatibility input. It is ignored; production
             predictions always use Direct AIC.
@@ -2695,18 +2726,18 @@ def predict_outcome(
     if not isinstance(config, dict):
         raise ValueError(
             "predict_outcome scores ONE config dict, not a ladder/list. Pass "
-            "{'job_config': {...}, 'job_features': {...}} (or a flat X config). "
+            "{'placement': {...}, 'planning': {...}}. "
             "To score a whole ladder: assemble ranks into an action, build a "
             "plan, then call compute_sigma(plan)."
         )
-    job_features = _sanitize_agent_features(dict(config.get("job_features", {})))
-    job_config = _sanitize_agent_config(dict(config.get("job_config", config)))
-    if env and len(env) == 5 and not job_config.get("gpu_type"):
-        job_config["gpu_type"] = env[4]
-    _ = queue_aware
+    snapshot = _snapshot()
+    rank = RankPlanningView.from_dict(config, job_kind=snapshot.job_kinds()[job_id])
+    _materialize_action_placements(PlanAction(job_id, ActionType.PLACE, [rank]), snapshot)
+    payload = _rank_prediction_payload(rank, job_id=job_id, snapshot=snapshot)
+    _ = queue_aware, env
     return _predict_outcome_core(
-        job_config,
-        job_features,
+        payload["job_config"],
+        payload["job_features"],
         calibrate=calibrate,
         scenario=scenario,
         method=_AIC_DIRECT_METHOD,
@@ -2754,11 +2785,9 @@ def _predict_outcome_core(
     compatible with older callers but is canonicalized to Direct AIC.
     """
     _require("candidate_graph", "dro", "surrogate")
-    ep = job_config.get("ep", SUPPORTED_EP)
-    if type(ep) is not int or ep != SUPPORTED_EP:
-        raise SurrogateUnsupportedConfig(
-            f"ep must be exactly {SUPPORTED_EP} in this Koi version (got {ep!r})"
-        )
+    ep = job_config.get("ep", 1)
+    if type(ep) is not int or ep != 1:
+        raise SurrogateUnsupportedConfig(f"ep must be exactly 1 in this Koi version (got {ep!r})")
     memory_fit = target_memory_fit({**job_features, **job_config})
     if memory_fit["status"] == "physical_no_fit":
         raise SurrogateMemoryNoFit(
@@ -2901,7 +2930,7 @@ def _attach_peak_multiturn_stress(action: dict[str, Any], job_features: dict[str
         completed_requests = 0
         for raw_rank in action.get("ladder") or []:
             rank = RankPlanningView.from_dict(raw_rank)
-            payload = _rank_prediction_payload(rank, job_features)
+            payload = _rank_prediction_payload(rank, job_id=action["job_id"])
             pred = _predict_outcome_core(
                 payload["job_config"],
                 payload["job_features"],
@@ -2954,6 +2983,7 @@ def stamp_plan_predictions(plan, cluster_snapshot=None):
     for action in typed.actions:
         if action.type not in LADDER_ACTIONS or not action.ladder:
             continue
+        _materialize_action_placements(action, snapshot)
         job_features = _job_features_for(snapshot, action.job_id)
         method = _AIC_DIRECT_METHOD
         required_objectives = _decision_required_objectives(snapshot, action, job_features)
@@ -2968,7 +2998,7 @@ def stamp_plan_predictions(plan, cluster_snapshot=None):
             }
         stamped_queue_states: list[str] = []
         for rank in action.ladder:
-            payload = _rank_prediction_payload(rank, job_features, snapshot=snapshot)
+            payload = _rank_prediction_payload(rank, job_id=action.job_id, snapshot=snapshot)
             try:
                 pred = _predict_outcome_core(
                     payload["job_config"],
@@ -3006,6 +3036,7 @@ def stamp_plan_predictions(plan, cluster_snapshot=None):
             rank.planning.predicted_y = dict(pred.get("y_hat_raw") or pred.get("y_hat") or {})
             rank.planning.predicted_v = dict(pred.get("v_hat") or {})
             lineage = compact_prediction_lineage(pred.get("prediction_lineage"))
+            lineage["x_features"] = dict(payload["job_config"])
             lineage["prediction_semantics"] = copy.deepcopy(
                 pred.get("prediction_semantics")
                 or lineage.get("prediction_semantics")
@@ -3175,10 +3206,11 @@ def compute_tchebycheff(
 def optimize_config(
     base_config: dict[str, Any],
     candidates: dict[str, list],
-    job_features: dict[str, Any] | None = None,
     env: list[str] | tuple[str, ...] | None = None,  # TODO - Added direct env to this tool for v0
     objective_weights: dict[str, float] | None = None,
     max_passes: int = 2,
+    *,
+    job_id: str,
 ) -> dict[str, Any]:
     """LLM-steered coordinate descent over candidate knob values.
 
@@ -3197,13 +3229,10 @@ def optimize_config(
     reality-corrected outcomes rather than raw surrogate numbers.
 
     Args:
-        base_config: starting config. May embed job_config / job_features
-            sub-dicts, or be a flat X config; the flat dict is the config.
-        candidates: {knob_name: [value, ...]}. Only these knobs vary;
-            everything else in base_config stays fixed.
-        job_features: W features for calibration and weighting. Defaults to
-            base_config["job_features"] when present.
-        env: Optional canonical [market, cloud, region, zone, gpu_type].
+        base_config: One starting rank with placement and optional planning fields.
+        candidates: Placement target and geometry fields with values to try.
+        job_id: Job whose captured inputs are used for every trial.
+        env: Ignored; the Placement target determines the environment.
         objective_weights: override w_t; defaults to the slow loop's w_t.
         max_passes: coordinate-descent sweeps over the knob set.
 
@@ -3213,32 +3242,41 @@ def optimize_config(
          "trace": [{"knob","chosen","j"}...]}.
     """
     _require("surrogate", "tchebycheff_module", "slow_loop")
-    features = _sanitize_agent_features(
-        dict(job_features if job_features is not None else base_config.get("job_features", {}))
-    )
+    snapshot = _snapshot()
+    base_rank = RankPlanningView.from_dict(base_config, job_kind=snapshot.job_kinds()[job_id])
     weights = objective_weights if objective_weights is not None else _CTX.slow_loop.get_sss_wt()
     reference = _seeded_z_star(_CTX.slow_loop.get_sss_z_star_t())
-    core = _sanitize_agent_config(dict(base_config.get("job_config", base_config)))
-    core.pop("job_features", None)
-    candidates = {key: values for key, values in candidates.items() if key in AGENT_TUNABLE_X}
+    core = base_rank.placement.to_dict()
+    target_fields = {"cluster_id", "pool_id", "node_type_id"}
+    candidate_fields = target_fields | {
+        "tensor_parallelism",
+        "pipeline_parallelism",
+        "min_chains",
+        "max_chains",
+    }
+    candidates = {key: values for key, values in candidates.items() if key in candidate_fields}
 
     def _score(cfg: dict[str, Any]):
         try:
-            pred = predict_outcome({"job_config": cfg, "job_features": features}, env=env)
+            trial = RankPlanningView.from_dict(
+                {"placement": cfg}, job_kind=snapshot.job_kinds()[job_id]
+            )
+            _materialize_action_placements(PlanAction(job_id, ActionType.PLACE, [trial]), snapshot)
+            payload = _rank_prediction_payload(trial, job_id=job_id, snapshot=snapshot)
+            pred = _predict_outcome_core(payload["job_config"], payload["job_features"])
         except (SurrogateMemoryNoFit, SurrogateUnsupportedConfig) as exc:
             log.warning("optimize_config: surrogate rejected config, skipping (%s)", exc)
-            return float("-inf"), None
+            return float("-inf"), None, cfg
         except SurrogateExecutionError:
             raise
         except Exception as exc:
             # Skip a config the surrogate rejects instead of crashing the sweep.
             log.warning("optimize_config: surrogate rejected config, skipping (%s)", exc)
-            return float("-inf"), None
+            return float("-inf"), None, cfg
         j = compute_tchebycheff(pred["y_hat"], weights, reference)
-        return j, pred
+        return j, pred, trial.placement.to_dict()
 
-    best_cfg = dict(core)
-    best_j, best_pred = _score(best_cfg)
+    best_j, best_pred, best_cfg = _score(core)
     n_eval = 1
     trace: list[dict[str, Any]] = []
 
@@ -3251,10 +3289,12 @@ def optimize_config(
                     continue
                 trial = dict(best_cfg)
                 trial[knob] = value
-                j, pred = _score(trial)
+                if knob in target_fields:
+                    trial.update(dict.fromkeys(PLACEMENT_LAUNCH_FIELDS))
+                j, pred, resolved = _score(trial)
                 n_eval += 1
                 if j > best_j:
-                    best_j, best_pred, best_cfg = j, pred, trial
+                    best_j, best_pred, best_cfg = j, pred, resolved
                     local_best = value
                     improved_pass = True
             if local_best is not None:
@@ -3263,7 +3303,7 @@ def optimize_config(
             break
 
     return {
-        "config": best_cfg,
+        "config": {"placement": best_cfg, "planning": base_config.get("planning", {})},
         "j": best_j,
         "y_hat": best_pred["y_hat"] if best_pred else {},
         "improved": bool(trace),
@@ -3730,8 +3770,6 @@ def _compute_sigma(plan, finalization: bool) -> dict[str, Any]:
             action.admission_mode = None
             if action.service_class != "idle_capacity_fallback":
                 action.service_class = "exploratory"
-            for rank in action.ladder:
-                rank.placement = replace(rank.placement, rank_traffic_share=None)
             served_fraction_by_job[job_id] = 0.0
             sigma_i = _WORK_CONSERVING_GAIN_FLOOR
             per_job[job_id] = {
@@ -3990,21 +4028,6 @@ def _pending_deployment_capacity(specs: dict[str, Any]) -> dict[tuple, int]:
     }
 
 
-def _largest_pow2_divisor_leq(heads: int | None, cap: int) -> int:
-    """Fill-tp for ONE instance: the largest power of 2 that divides `heads` and is
-    <= cap (the instance's GPU count); 1 if heads unknown. Under instance-atomic
-    accounting a rank reserves the WHOLE instance, so a smaller tp would just idle
-    the rest of the box - use as many of its GPUs as can shard the model. Scaling
-    THROUGHPUT past one instance comes from explicit fixed-DP candidate variants
-    and extra heterogeneous ranks, NOT from a smaller tp inside one box."""
-    if not heads or int(heads) <= 0 or cap < 1:
-        return 1
-    tp, power = 1, 2
-    while power <= cap and int(heads) % power == 0:
-        tp, power = power, power * 2
-    return tp
-
-
 def _replica_options(cap: int) -> list[int]:
     """Bounded fixed-DP alternatives, exact for common small replica pools."""
     options = list(range(1, min(cap, 8) + 1))
@@ -4043,31 +4066,14 @@ def _generated_tp_options(
     *,
     heads: int | None,
     gpu_cap: int,
-    gpu_type: str,
-    model_id: str,
-    allocation_kind: str,
 ) -> list[int]:
-    """Return policy-valid TP alternatives for one generated pool frame."""
-    rule = load_config_policy().rule_for(gpu_type, model_id)
-    if rule is not None:
-        return [
-            tp for tp in rule.allowed_tp if tp <= gpu_cap and (not heads or int(heads) % tp == 0)
-        ]
-    max_tp = MODEL_MAX_TP.get(model_id)
-    if max_tp is not None:
-        return [
-            tp
-            for tp in sorted(VALID_TP_DEGREES)
-            if tp <= min(gpu_cap, max_tp) and (not heads or int(heads) % tp == 0)
-        ]
-    if allocation_kind == "gpu":
-        options = []
-        tp = 1
-        while tp <= gpu_cap and (not heads or int(heads) % tp == 0):
-            options.append(tp)
-            tp *= 2
-        return options
-    return [_largest_pow2_divisor_leq(heads, gpu_cap)]
+    """Generate powers-of-two that fit one pod and shard the known attention heads."""
+    options = []
+    tp = 1
+    while tp <= gpu_cap and (not heads or heads % tp == 0):
+        options.append(tp)
+        tp *= 2
+    return options
 
 
 # pp=2 and pp=4 are generated. Deeper pipelines than 4 remain off: under the
@@ -4125,7 +4131,7 @@ def _generated_pp_options(
     options = [1]
     if not weight_fit_values or gpu_mem_gb is None:
         return options
-    base = {**weight_fit_values, "gpu_mem_gb": gpu_mem_gb, "tp": tp, "ep": SUPPORTED_EP}
+    base = {**weight_fit_values, "gpu_mem_gb": gpu_mem_gb, "tp": tp, "ep": 1}
     if target_memory_fit({**base, "pp": 1}).get("status") != "physical_no_fit":
         return options
     for pp in _GENERATED_PP_DEGREES:
@@ -4137,10 +4143,10 @@ def _generated_pp_options(
     return options
 
 
-def _applicable_mechanism_id(rank: dict[str, Any], features: dict[str, Any]) -> str | None:
+def _applicable_mechanism_id(rank: dict[str, Any], *, job_id: str) -> str | None:
     """Best applicable mechanism id for a rank (exact, then partial), or None."""
     try:
-        apps = get_applicable_mechanisms(rank, features)
+        apps = get_applicable_mechanisms(rank, job_id=job_id)
     except Exception:
         return None
     preferred = (rank.get("planning") or {}).get("mechanism_id")
@@ -4385,7 +4391,7 @@ def _score_one_frame(
     if not runnable:
         diag.update(status="invalid_config", reason=reason)
         return {"candidate": None, "meets_target": False, "diag": diag}
-    mid = _applicable_mechanism_id(rank, features)
+    mid = _applicable_mechanism_id(rank, job_id=jid)
     if not mid:
         diag.update(status="no_mechanism", reason="no applicable mechanism")
         return {"candidate": None, "meets_target": False, "diag": diag}
@@ -4667,7 +4673,7 @@ def _score_composite(
         runnable, _ = config_runnable(rank, features)
         if not runnable:
             continue
-        mid = _applicable_mechanism_id(rank, features)
+        mid = _applicable_mechanism_id(rank, job_id=jid)
         if not mid:
             continue
         sr = dict(rank)
@@ -5059,9 +5065,6 @@ def build_scored_candidates(
             tp_options = _generated_tp_options(
                 heads=heads,
                 gpu_cap=gpi,
-                gpu_type=spec["accelerator_model"],
-                model_id=str(model_id),
-                allocation_kind="instance",
             )
             memory = hardware_gpu_memory_gb(
                 hardware_catalog,
@@ -5123,6 +5126,16 @@ def build_scored_candidates(
                     rank = group[variant_index]
                     seen.add(_deployment_shape_key(rank))
                     frames.append(rank)
+        for frame in frames:
+            try:
+                frame["placement"] = materialize_placement(
+                    snapshot=snapshot,
+                    job_id=jid,
+                    placement=RankPlanningView.from_dict(frame).placement,
+                ).to_dict()
+            except (KeyError, TypeError, ValueError):
+                # Keep invalid frames for the scorer's existing rejection diagnostics.
+                continue
         if not is_pending:
             current_shapes = {
                 deployment_rank_identity(entry.placement) for entry in view.active_ranks()
@@ -5157,7 +5170,7 @@ def build_scored_candidates(
         if not frames and jid not in blocked_by_job:
             blocked_by_job[jid] = _empty_frame_result(
                 "no_pool_capacity",
-                "no policy-valid candidate frame has free pool capacity",
+                "no valid candidate frame has free pool capacity",
             )
         frames_by_job[jid] = frames
         ctx_by_job[jid] = (
@@ -6489,15 +6502,16 @@ def simulate_outcome_trajectory(plan) -> dict[str, Any]:
         "y_hat", "v_hat", "dro_band"}, ...], "job_y_hat": composed y_hat}.
     """
     typed = _as_plan(plan)
-    snapshot = _snapshot() if getattr(_CTX, "resource_map", None) is not None else None
+    snapshot = _snapshot()
     out: dict[str, Any] = {}
     for action in typed.actions:
         if action.type not in LADDER_ACTIONS or not action.ladder:
             continue
+        _materialize_action_placements(action, snapshot)
         job_features = _job_features_for(snapshot, action.job_id)
         per_rank = []
         for rank in action.ladder:
-            payload = _rank_prediction_payload(rank, job_features)
+            payload = _rank_prediction_payload(rank, job_id=action.job_id)
             pred = _predict_outcome_core(payload["job_config"], payload["job_features"])
             per_rank.append(
                 {
