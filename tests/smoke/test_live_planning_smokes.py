@@ -8,7 +8,7 @@ from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.agent import KoiAgentHarness
 from src.agent.tools import agent_tools
 from src.core.models import Plan, PlanAction, RankPlanningView, target_key
-from src.infra.deployment_x import build_rank_x
+from src.infra.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
 from src.infra.resource_map import ResourceMapManager
 from src.orchestrator.fsm_states import TickContext, TickRunner
 from src.validation.validator import Validator
@@ -132,7 +132,9 @@ def test_fragmentation_largest_first_and_atomic_rejection():
 def test_prediction_uses_placement_and_frozen_facts_without_double_dp():
     snap = snapshot()
     proposed = rank(tp=2, pp=2, maximum=3)
-    x = build_rank_x(rank=proposed, job_values=snap.job_intents["job"].job, snapshot=snap)
+    x = build_deployment_x(
+        assemble_deployment_x(snapshot=snap, job_id="job", placement=proposed.placement)
+    )
     assert (x["gpu_count"], x["dp"], x["tp"], x["pp"]) == (4, 3, 2, 2)
     assert (x["cloud"], x["region"], x["gpu_type"], x["instance_type"]) == (
         "aws",
@@ -319,12 +321,16 @@ def test_s0_restores_predictions_only_for_matching_resolved_launch_settings():
     proposed = rank(tp=2, maximum=3, rank_id="old")
     observe(rm, "job", proposed)
     snap = snapshot({"job": {}}, rm=rm)
-    from src.infra.deployment_x import materialize_launch_config
-
-    proposed.placement = replace(
-        proposed.placement, **materialize_launch_config(snap.model_catalog("model"), "H100")
+    proposed.placement = materialize_placement(
+        snapshot=snap, job_id="job", placement=proposed.placement
     )
+    snap.job_intents["job"].ranks["old"].placement = proposed.placement
     proposed.planning.predicted_y = {"throughput_token_per_sec": 300}
+    proposed.planning.prediction_lineage = {
+        "x_features": build_deployment_x(
+            assemble_deployment_x(snapshot=snap, job_id="job", placement=proposed.placement)
+        )
+    }
     runner = TickRunner.__new__(TickRunner)
     runner.on_tick_start = None
     runner._deployment_ledger = {}
@@ -339,7 +345,7 @@ def test_s0_restores_predictions_only_for_matching_resolved_launch_settings():
     assert restored.planning.predicted_y == proposed.planning.predicted_y
     assert restored.placement.max_chains == 3
     assert len(ctx.cluster_snapshot.get_job_detail("job").ranks["old"].resource_state.chains) == 1
-    snap.model_catalogs["model"]["engine_defaults"]["vllm"]["max_num_seq"] = 256
+    snap.job_intents["job"].ranks["old"].placement = replace(proposed.placement, max_num_seq=256)
     changed = TickContext(tick=2)
     runner.S0(changed)
     assert changed.cluster_snapshot.job_intents["job"].ranks["old"].planning.predicted_y is None

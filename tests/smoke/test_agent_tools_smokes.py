@@ -230,7 +230,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 manager, "snapshot_resource_state", side_effect=AssertionError("snapshot refresh")
             ) as refresh,
         ):
-            payload = agent_tools._rank_prediction_payload(rank, features)
+            payload = agent_tools._rank_prediction_payload(rank, job_id="job_1")
             sized = agent_tools.size_ladder(
                 [rank.to_dict()], features, target_tps=100, job_id="job_1"
             )
@@ -449,19 +449,16 @@ class AgentToolsSmokeTests(unittest.TestCase):
             agent_tools._CTX.mechanism_registry = registry
             agent_tools._CTX.confidence_service = Confidence()
             agent_tools._CTX.resource_map = None
+            agent_tools._CTX.cluster_snapshot.job_intents["job_1"].job.update(
+                request_arrival_rate=1.0, priority_class="STANDARD"
+            )
             matches = agent_tools.get_applicable_mechanisms(
                 _proposed_rank(
                     cluster="reserved|aws|us-east-1|use1-az1|H100",
                     node="p5.48xlarge",
                     maximum=4,
                 ),
-                {
-                    "kind": "online",
-                    "type": "online",
-                    "model_id": "meta-llama/Llama-3.1-8B-Instruct",
-                    "request_arrival_rate": 1.0,
-                    "priority_class": "STANDARD",
-                },
+                job_id="job_1",
             )
         finally:
             (
@@ -606,7 +603,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
                 "job_features": {},
             }
@@ -708,7 +705,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
                 "job_features": {},
             }
@@ -760,7 +757,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {
                     "model_id": "too-large",
                     "model_params_b": 100,
@@ -771,7 +768,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                     "tp": 1,
                     "pp": 1,
                 },
-                "job_features": dict(features),
+                "job_features": {},
             }
             agent_tools._predict_outcome_core = lambda *_args, **_kwargs: calls.append(True)
 
@@ -813,7 +810,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
                 "job_features": {},
             }
@@ -904,7 +901,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
                 "job_features": {},
             }
@@ -959,7 +956,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
                 "job_features": {},
             }
@@ -1012,7 +1009,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, values, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
                 "job_features": {},
             }
@@ -1098,7 +1095,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 candidate_graph=object(),
                 dro=_DRO(),
             )
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
                 "job_features": {},
             }
@@ -1295,9 +1292,9 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(job_config["model_id"], "meta-llama/Llama-3.1-8B-Instruct")
             self.assertEqual(job_config["model_params_b"], 70.0)
             self.assertEqual(job_config["hidden_size"], 8192)
-            self.assertEqual(job_config["max_num_seq"], 256)
+            self.assertEqual(job_config["max_num_seq"], 1)
             self.assertEqual(job_config["max_num_batched_tokens"], 8192)
-            self.assertEqual(job_config["block_size"], 16)
+            self.assertEqual(job_config["block_size"], 1)
             self.assertEqual(job_config["gpu_mem_gb"], 80)
             self.assertEqual(job_config["gpu_bandwidth_gbps"], 3350)
             self.assertEqual(job_config["interconnect_type"], "efa")
@@ -1305,17 +1302,18 @@ class AgentToolsSmokeTests(unittest.TestCase):
             self.assertEqual(job_config["gpu_count"], 1)
             self.assertEqual(result["ranks"][0]["placement"]["min_chains"], 1)
             self.assertEqual(result["ranks"][0]["placement"]["max_chains"], 2)
-            self.assertEqual(job_features["gpu_type"], "H100")
-            self.assertEqual(job_features["market"], "reserved")
-            self.assertEqual(job_features["cloud"], "aws")
-            self.assertEqual(job_features["region"], "us-east-1")
-            self.assertEqual(job_features["zone"], "use1-az1")
-            self.assertEqual(job_features["instance_type"], "p5.48xlarge")
+            self.assertEqual(job_config["gpu_type"], "H100")
+            self.assertEqual(job_config["market"], "reserved")
+            self.assertEqual(job_config["cloud"], "aws")
+            self.assertEqual(job_config["region"], "us-east-1")
+            self.assertEqual(job_config["zone"], "use1-az1")
+            self.assertEqual(job_config["instance_type"], "p5.48xlarge")
+            self.assertEqual(job_features, {})
         finally:
             for name, value in saved.items():
                 setattr(agent_tools._CTX, name, value)
 
-    def test_predict_outcome_strips_engine_knobs_from_agent_inputs(self):
+    def test_predict_outcome_rejects_arbitrary_flat_x_inputs(self):
         saved = {
             name: getattr(agent_tools._CTX, name)
             for name in ("surrogate", "candidate_graph", "dro")
@@ -1323,16 +1321,15 @@ class AgentToolsSmokeTests(unittest.TestCase):
         surrogate = _RecordingSurrogate()
         try:
             agent_tools.bind_tools(surrogate=surrogate, candidate_graph=object(), dro=_DRO())
-            agent_tools.predict_outcome(
-                {
-                    "job_config": {"model_id": "model", "max_num_seq": 1, "block_size": 1},
-                    "job_features": {"max_num_batched_tokens": 1},
-                }
-            )
-
-            job_config, job_features = surrogate.calls[0]
-            self.assertEqual(job_config, {"model_id": "model"})
-            self.assertEqual(job_features, {})
+            with self.assertRaises(ValueError):
+                agent_tools.predict_outcome(
+                    {
+                        "job_config": {"model_id": "model", "max_num_seq": 1, "block_size": 1},
+                        "job_features": {"max_num_batched_tokens": 1},
+                    },
+                    job_id="job_1",
+                )
+            self.assertEqual(surrogate.calls, [])
         finally:
             for name, value in saved.items():
                 setattr(agent_tools._CTX, name, value)
@@ -1467,11 +1464,12 @@ class AgentToolsSmokeTests(unittest.TestCase):
         saved_payload = agent_tools._rank_prediction_payload
         try:
             agent_tools._predict_outcome_core = fail_stress
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
-                "job_features": features,
+                "job_features": {},
             }
             stressed = {
+                "job_id": "job_1",
                 "sigma": 7.0,
                 "meets_target": True,
                 "ladder": [
@@ -1505,14 +1503,14 @@ class AgentToolsSmokeTests(unittest.TestCase):
                 "v_hat": {"completed_requests": 21},
             }
 
-        ok = {"sigma": 7.0, "meets_target": True, "ladder": stressed["ladder"]}
+        ok = {"job_id": "job_1", "sigma": 7.0, "meets_target": True, "ladder": stressed["ladder"]}
         saved_predict = agent_tools._predict_outcome_core
         saved_payload = agent_tools._rank_prediction_payload
         try:
             agent_tools._predict_outcome_core = predict_stress
-            agent_tools._rank_prediction_payload = lambda rank, features, **_kwargs: {
+            agent_tools._rank_prediction_payload = lambda rank, **_kwargs: {
                 "job_config": {},
-                "job_features": features,
+                "job_features": {},
             }
             agent_tools._attach_peak_multiturn_stress(ok, {"multi_turn_ratio": 0.5})
         finally:
@@ -1528,7 +1526,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         self.assertEqual(stress_calls[0]["method"], ("AIC_Direct",))
         self.assertEqual(stress_calls[0]["scenario"], "peak_all_multiturn_stress")
 
-    def test_predict_outcome_derives_gpu_type_from_env(self):
+    def test_predict_outcome_derives_gpu_type_from_placement(self):
         saved = {
             name: getattr(agent_tools._CTX, name)
             for name in ("surrogate", "candidate_graph", "dro")
@@ -1537,8 +1535,9 @@ class AgentToolsSmokeTests(unittest.TestCase):
         try:
             agent_tools.bind_tools(surrogate=surrogate, candidate_graph=object(), dro=_DRO())
             agent_tools.predict_outcome(
-                {"job_config": {"model_id": "model"}, "job_features": {}},
-                env=["reserved", "aws", "us-east-1", "use1-az1", "H100"],
+                _proposed_rank(cluster="reserved|aws|us-east-1|use1-az1|H100", node="p5.48xlarge"),
+                env=["reserved", "aws", "us-east-1", "use1-az1", "wrong"],
+                job_id="job_1",
             )
 
             job_config, _job_features = surrogate.calls[0]

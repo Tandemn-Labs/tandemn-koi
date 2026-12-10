@@ -409,7 +409,7 @@ class ValidationSmokeTests(unittest.TestCase):
         )
         action.pop("admitted_tps")
         action.pop("admission_mode")
-        action["ladder"][0]["placement"].pop("rank_traffic_share")
+        action["ladder"][0]["placement"]["rank_traffic_share"] = 1.0
 
         result = Validator().val_plan(plan)
 
@@ -426,7 +426,7 @@ class ValidationSmokeTests(unittest.TestCase):
         point_action = point["actions"][0]
         point_action.pop("admitted_tps")
         point_action.pop("admission_mode")
-        point_action["ladder"][0]["placement"].pop("rank_traffic_share")
+        point_action["ladder"][0]["placement"]["rank_traffic_share"] = 1.0
         point_action["target_p99_ttft_ms"] = 100.0
         point_action["prediction_assessment"] = {
             "basis": "aic_direct_point",
@@ -712,7 +712,7 @@ def _raw_partial_plan():
             "admission_mode": "advisory",
         }
     )
-    action["ladder"][0]["placement"]["rank_traffic_share"] = 0.6
+    action["ladder"][0]["placement"]["rank_traffic_share"] = 1.0
     return plan
 
 

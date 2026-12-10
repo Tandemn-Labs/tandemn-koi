@@ -69,16 +69,20 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from typing import Any
 
 import numpy as np
+from psycopg import sql
 from src.config.hyperparameters import PARTIAL_DIVERGENCE_BETA
 from src.core.models import (
+    LADDER_ACTIONS,
     SWAP_BUDGET_ACTIONS,
     ActionType,
     EvidenceRow,
+    Placement,
     Plan,
     PlanAction,
     RankPlanningView,
@@ -86,7 +90,12 @@ from src.core.models import (
     deployment_rank_identity,
     env_gpu_type,
 )
-from src.infra.deployment_x import build_deployment_x_index, materialize_launch_config
+from src.infra.deployment_x import (
+    assemble_deployment_x,
+    build_deployment_x,
+    build_deployment_x_index,
+)
+from src.infra.resource_map import placement_environment
 from src.validation.cusum import CusumResult
 from src.validation.icp import ICPResult
 from tdcp import resource_map_pb2
@@ -244,6 +253,7 @@ class TickRunner:
         recalibrate_every: int = 100,
         on_tick_start=None,
         typical_ranges: dict[str, float] | None = None,
+        pool=None,
     ):
         self.evidence_store = evidence_store
         self.telemetry = telemetry
@@ -258,6 +268,7 @@ class TickRunner:
         self.agent = agent
         self.plan_validator = plan_validator
         self.executor = executor
+        self._pool = pool
         self.candidate_graph = candidate_graph or getattr(
             confidence_service, "candidate_graph", None
         )
@@ -372,25 +383,15 @@ class TickRunner:
             for rank_id, entry in job.ranks.items():
                 if entry.resource_state is None:
                     continue
-                node = ctx.cluster_snapshot.get_node_type(*entry.placement.target)
-                catalog = ctx.cluster_snapshot.model_catalog(
-                    job.job["model_id"], entry.placement.engine_name
-                )
-                entry.placement = replace(
-                    entry.placement,
-                    **{
-                        **materialize_launch_config(catalog, node.accelerator_model),
-                        **entry.placement.launch_config(),
-                    },
-                )
                 cached = self._prediction_ledger.get((job_id, rank_id))
-                if cached and self._prediction_shape_signature(
-                    cached
-                ) == self._prediction_shape_signature(entry):
-                    entry.planning = copy.deepcopy(cached.planning)
-                    entry.placement = replace(
-                        entry.placement, rank_traffic_share=cached.placement.rank_traffic_share
+                if cached and (cached.planning.prediction_lineage or {}).get(
+                    "x_features"
+                ) == build_deployment_x(
+                    assemble_deployment_x(
+                        snapshot=ctx.cluster_snapshot, job_id=job_id, placement=entry.placement
                     )
+                ):
+                    entry.planning = copy.deepcopy(cached.planning)
         ctx.deployment_reconciliation = self._reconcile_deployments(ctx)
         self._annotate_dead_shapes(ctx)
         return FSMState.S1_OBSERVE
@@ -434,21 +435,25 @@ class TickRunner:
         health_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
         seen_streak_keys: set[tuple[str, str]] = set()
         tick_icp_details: dict[str, dict[str, Any]] = {}
+        x_fields = getattr(self.candidate_graph, "x", ())
 
         # if ctx.deployment_x is None:
         #     ctx.deployment_x = self._build_deployment_x_index(ctx)
 
         for rank_telem in self.telemetry.iter_per_rank(ctx.telemetry):
             job_id = str(rank_telem.job_id)
-            raw_rank_id = getattr(rank_telem, "rank_id", None)
-            deployment = ctx.deployment_x.resolve(job_id, raw_rank_id)
-            rank_id = deployment.rank_id
-            x = dict(deployment.x)
-            env_label = deployment.env_label
+            rank_id = getattr(rank_telem, "rank_id", None)
+            features = ctx.deployment_x.resolve(job_id, rank_id)
+            assert rank_id is not None
+            rank = snapshot.get_job_detail(job_id).ranks[rank_id]
+            planning = rank.planning
+            x = {name: value for name, value in features.items() if name in x_fields}
+            x["workload_type"] = features["workload_type"]
+            env_label = placement_environment(rank.placement, snapshot)
             v_obs = dict(rank_telem.v_observed)
-            v_pred = dict(deployment.v_predicted)
+            v_pred = dict(planning.predicted_v or {})
             y_obs = dict(rank_telem.y_observed)
-            y_pred = dict(deployment.y_predicted)
+            y_pred = dict(planning.predicted_y or {})
 
             residuals_per_v = self._residuals(v_obs, v_pred)
             comparable_y_obs = dict(y_obs)
@@ -494,16 +499,9 @@ class TickRunner:
             )
             health_samples[job_id].append(health_sample)
 
-            committed = self._committed_mechanism_id(rank_telem) or (
-                snapshot.get_job_detail(job_id).ranks[rank_id].planning.mechanism_id
-            )
-            mechanism_context = {
-                key: value
-                for key, value in {**job_features.get(job_id, {}), **x}.items()
-                if value is not None and value != "NA"
-            }
+            committed = self._committed_mechanism_id(rank_telem) or planning.mechanism_id
             applicable = self._applicable_mechanisms(
-                mechanism_context,
+                features,
                 committed,
                 diagnostics=ctx.mechanism_diagnostics,
                 job_id=job_id,
@@ -640,9 +638,11 @@ class TickRunner:
                 # forward-looking sigma terms (EIG, switch cost) are zero at
                 # observation time; v0 stamps the realized exploit term only
                 sigma_realized=j_realized,
-                deployment_id=(deployment.prediction_lineage or {}).get("deployment_id"),
+                # TODO (hetarth) - what is deployment_id? another ID for what reason?
+                deployment_id=(planning.prediction_lineage or {}).get("deployment_id"),
                 evidence_available_timestamp_utc=time.time(),
-                prediction_lineage=deployment.prediction_lineage,
+                # TODO (hetarth) - why are we getting it from planning table and not deployment table?
+                prediction_lineage=planning.prediction_lineage,
             )
             self.evidence_store.append_row(row)
             ctx.evidence_rows.append(row)
@@ -907,9 +907,20 @@ class TickRunner:
         which drives lambda_swit.
         """
         new_attempts = self._record_deployment_requests(ctx)
-        self._record_prediction_ledger(ctx)
         try:
-            ctx.deploy_acks = self.executor.send_to_executor(ctx.validated_plan)
+            with (
+                self._pool.connection() if self._pool is not None else nullcontext() as conn,
+                conn.transaction() if conn is not None else nullcontext(),
+            ):
+                if conn is not None:
+                    self._persist_placements(conn, ctx.validated_plan)
+                # shortcut: submission is not atomic with SQL commit; reconcile this in the executor/CRD migration.
+                ctx.deploy_acks = self.executor.send_to_executor(ctx.validated_plan)
+                if any(
+                    ack.get("status", "").lower() in {"failed", "rejected", "error"}
+                    for ack in ctx.deploy_acks or []
+                ):
+                    raise RuntimeError("executor rejected the plan")
         except Exception as exc:
             self._record_deployment_acks(
                 new_attempts,
@@ -918,6 +929,7 @@ class TickRunner:
             )
             raise
         self._record_deployment_acks(new_attempts, ctx.deploy_acks, ctx.tick)
+        self._record_prediction_ledger(ctx)
 
         self._last_swap_count = self._count_plan_swaps(ctx)
         self._last_active_count = self._active_job_count(ctx)
@@ -931,6 +943,29 @@ class TickRunner:
             except Exception:
                 log.exception("trace persist failed at tick %d", ctx.tick)
         return FSMState.S7_EXIT_TICK
+
+    @staticmethod
+    def _persist_placements(conn, plan: Plan) -> None:
+        """Write evaluated current placements within S6's transaction."""
+        columns = tuple(item.name for item in fields(Placement))
+        insert = sql.SQL("INSERT INTO placement (job_id, {}) VALUES (%s, {})").format(
+            sql.SQL(", ").join(map(sql.Identifier, columns)),
+            sql.SQL(", ").join(sql.Placeholder() for _ in columns),
+        )
+        for action in plan.actions:
+            if action.type not in LADDER_ACTIONS and action.type != ActionType.TERMINATE:
+                continue
+            if action.type in LADDER_ACTIONS and not action.ladder:
+                raise ValueError(f"job {action.job_id}: deployment requires placements")
+            conn.execute("DELETE FROM placement WHERE job_id = %s", (action.job_id,))
+            if action.type == ActionType.TERMINATE:
+                continue
+            for rank in action.ladder or []:
+                if not rank.placement.rank_id:
+                    raise ValueError(f"job {action.job_id}: committed placement requires rank_id")
+                conn.execute(
+                    insert, (action.job_id, *(getattr(rank.placement, name) for name in columns))
+                )
 
     def _reconcile_deployments(self, ctx: TickContext) -> list[dict[str, Any]]:
         """Compare prior PLACE/SWAP requests with the next frozen active snapshot."""
@@ -1149,12 +1184,6 @@ class TickRunner:
             observed_shapes.get(rank_id) == tuple(expected_shapes.get(rank_id) or ())
             for rank_id in expected_ids
         )
-
-    @staticmethod
-    def _prediction_shape_signature(raw: RankPlanningView | dict[str, Any]) -> tuple:
-        """Identity for safely restoring predictions across Store round trips."""
-        rank = raw if isinstance(raw, RankPlanningView) else RankPlanningView.from_dict(raw)
-        return deployment_rank_identity(rank.placement), rank.placement.launch_config()
 
     def _record_prediction_ledger(self, ctx: TickContext) -> None:
         for action in getattr(ctx.validated_plan, "actions", []) or []:

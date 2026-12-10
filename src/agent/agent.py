@@ -48,14 +48,12 @@ import time
 import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from typing import Any
 
 import src.agent.tools.agent_tools as agent_tools
 from src.config.hyperparameters import K_MAX, K_P
 from src.core.models import (
     LADDER_ACTIONS,
-    PLACEMENT_LAUNCH_FIELDS,
     REQUIRED_JOB_STATE,
     ActionType,
     Plan,
@@ -63,7 +61,7 @@ from src.core.models import (
     deployment_ladder_identity,
     target_key,
 )
-from src.infra.deployment_x import materialize_launch_config
+from src.infra.deployment_x import assemble_deployment_x
 
 log = logging.getLogger("koi.agent")
 
@@ -231,8 +229,7 @@ class SpecialistRunner:
             "bandwidth, compute, instance size, and cost; do not choose merely the "
             "smallest frame that fits or reserve premium GPUs for other jobs. Explain "
             "the target, GPU/instance, parallelism, replicas, and fitness briefly.\n\n"
-            "The Job brief's placement_policy is a hard baseline constraint: use only "
-            "the listed TP degrees for a matching model/GPU pair. Its precision is "
+            "TP must divide the model's attention and KV head counts when known. Precision is "
             "catalog-owned; do not invent engine or dtype overrides.\n\n"
             "EP is fixed at 1, and TP shards MoE expert tensors in Koi's AIC topology. "
             "If the model's TP-sharded weights still exceed one GPU at pp=1, propose "
@@ -1026,20 +1023,7 @@ class KoiAgentHarness:
     def _materialize_launch_configs(self, plan: Plan, cluster_snapshot) -> None:
         """Copy catalog-owned engine settings into every deployable rank."""
         for action in plan.actions:
-            if action.type not in LADDER_ACTIONS or not action.ladder:
-                continue
-            job_features = agent_tools._job_features_for(cluster_snapshot, action.job_id)
-            model_id = job_features.get("model_id")
-            if not model_id:
-                raise PlanMaterializationError(f"job {action.job_id}: model_id is required")
-            for rank in action.ladder:
-                catalog = cluster_snapshot.model_catalog(str(model_id), rank.placement.engine_name)
-                node = cluster_snapshot.get_node_type(*rank.placement.target)
-                launch = materialize_launch_config(catalog, node.accelerator_model)
-                settings: dict[str, Any] = {
-                    name: launch.get(name) for name in PLACEMENT_LAUNCH_FIELDS
-                }
-                rank.placement = replace(rank.placement, **settings)
+            agent_tools._materialize_action_placements(action, cluster_snapshot)
 
     def _validate_ladder(
         self,
@@ -1221,7 +1205,7 @@ class KoiAgentHarness:
                     )
 
         try:
-            PlanAction.assign_rank_ids(jid, action.ladder)
+            agent_tools._assign_deployment_rank_ids(action, cluster_snapshot)
         except ValueError as exc:
             raise PlanMaterializationError(str(exc)) from exc
 
@@ -1247,7 +1231,9 @@ class KoiAgentHarness:
             if not runnable:
                 raise PlanMaterializationError(f"job {jid} rank {i}: {policy_reason}")
             context = agent_tools._rank_mechanism_context(
-                rank, job_features, snapshot=cluster_snapshot
+                assemble_deployment_x(
+                    snapshot=cluster_snapshot, job_id=jid, placement=rank.placement
+                )
             )
             match = registry.match_scope(mechanism, context)
             if match["quality"] == "reject":
@@ -1657,7 +1643,10 @@ class KoiAgentHarness:
             "per tick, and name the blocked job in your rationale. Never reclaim "
             "from a critical job or one inside a swap cooldown.\n\n"
             "TOOL CONTRACTS. Guard outputs before indexing. predict_outcome scores one "
-            "config dict, never a ladder. size_ladder returns its target_tps and sized "
+            "Placement-based rank dict, never flat X or a ladder. Pass job_id explicitly "
+            "to predict_outcome, optimize_config, and get_applicable_mechanisms. "
+            "optimize_config candidates use Placement field names such as tensor_parallelism. "
+            "size_ladder returns its target_tps and sized "
             "ranks; do not derive target throughput twice. compute_sigma and "
             "check_feasibility take a whole plan dict, never a bare action. The latter "
             "returns feasible/ok plus violations. jointly_select_placements enforces "
@@ -1747,7 +1736,7 @@ class KoiAgentHarness:
             "   'rationale': str | None}\n"
             "Rank dict (each entry of ladder):\n"
             "  {'placement': {'role':'aggregate', 'cluster_id':str, 'pool_id':str, 'node_type_id':str,\n"
-            "                 'rank_id':str, # optional; Koi generates a unique ID\n"
+            "                 'rank_id':str, # optional; Koi resolves the deployment ID\n"
             "                 'tensor_parallelism':int, 'pipeline_parallelism':int,\n"
             "                 'max_chains':int, 'min_chains':int, 'rank_traffic_share':float},\n"
             "   # Placement launch settings are filled from the frozen catalogs.\n"
@@ -1756,7 +1745,8 @@ class KoiAgentHarness:
             "   # weight_dtype, kv_cache_dtype, weight_quantization_bits,\n"
             "   # prefix_cache_enabled, chunked_prefill_enabled, gpu_mem_util,\n"
             "   # kv_transfer_method, max_num_seq, max_num_batched_tokens, block_size.\n"
-            "   # Any such key you set is dropped; the engine/catalog supplies it.\n"
+            "   # Precision and scheduling/router policies are not Placement fields.\n"
+            "   # Koi assigns shares with size_ladder; preserve its returned placements.\n"
             "   # min_chains is optional inside placement: 1 online, max_chains for batch.\n"
             "   'planning': {'mechanism_id':'M_...', # defaults to the action's mechanism_id\n"
             "                'rationale':str | None}} # optional, specific to this rank\n"

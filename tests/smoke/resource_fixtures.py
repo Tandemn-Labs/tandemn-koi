@@ -26,7 +26,7 @@ def rank(
     minimum=1,
     rank_id=None,
     mechanism_id="M_test",
-    rank_traffic_share=None,
+    rank_traffic_share=1.0,
     planning=None,
     **launch,
 ):

@@ -1,4 +1,5 @@
 import unittest
+from uuid import UUID
 
 from resource_fixtures import rank as planned_rank
 from src.core.models import Plan
@@ -25,7 +26,10 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
         self.assertEqual(ack, [{"plan_id": store.plan.plan_id, "status": "created"}])
         self.assertEqual(store.plan.user_id, "user_1")
         self.assertEqual(store.plan.tick_rationale, "place one rank")
-        self.assertTrue(store.plan.actions[0].ladder[0]["placement"]["rank_id"].startswith("rank_"))
+        self.assertEqual(
+            store.plan.actions[0].ladder[0]["placement"]["rank_id"],
+            plan.actions[0].ladder[0].placement.rank_id,
+        )
         self.assertEqual(
             store.plan.actions[0].ladder[0]["planning"]["predicted_y"], {"p99_ttft_ms": 120.0}
         )
@@ -61,9 +65,9 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
         stored_action = store.plan.actions[0]
         self.assertEqual(plan.actions[0].target_tps, 100.0)
         self.assertEqual(stored_action.target_tps, 100.0)
-        self.assertEqual(stored_action.ladder[0]["placement"]["rank_traffic_share"], 1.0)
+        self.assertEqual(stored_action.ladder[0]["placement"]["rank_traffic_share"], 0.6)
 
-    def test_advisory_multi_rank_shares_are_normalized_for_full_target(self):
+    def test_executor_does_not_normalize_advisory_shares(self):
         store = _PlanStore()
         raw = _raw_place_plan()
         action = raw["actions"][0]
@@ -94,9 +98,7 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
         StorePlanExecutor("user_1", plan_store=store).send_to_executor(Plan.from_raw(raw, tick=7))
 
         shares = [rank["placement"]["rank_traffic_share"] for rank in store.plan.actions[0].ladder]
-        self.assertAlmostEqual(sum(shares), 1.0)
-        self.assertAlmostEqual(shares[0], 1.0 / 3.0)
-        self.assertAlmostEqual(shares[1], 2.0 / 3.0)
+        self.assertEqual(shares, [0.2, 0.4])
 
     def test_full_admission_metadata_keeps_required_target(self):
         store = _PlanStore()
@@ -122,7 +124,7 @@ class StorePlanExecutorSmokeTests(unittest.TestCase):
         StorePlanExecutor("user_1", plan_store=store).send_to_executor(_raw_place_plan())
 
         self.assertEqual(store.plan.actions[0].job_id, "job_1")
-        self.assertTrue(store.plan.actions[0].ladder[0]["placement"]["rank_id"].startswith("rank_"))
+        self.assertEqual(UUID(store.plan.actions[0].ladder[0]["placement"]["rank_id"]).version, 4)
 
 
 def _raw_place_plan():

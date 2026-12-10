@@ -710,8 +710,8 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             for cluster_id, job_id, rank_id, maximum, _ in rank_rows:
                 conn.execute(
                     "INSERT INTO placement (job_id, rank_id, cluster_id, pool_id, node_type_id, "
-                    "tensor_parallelism, pipeline_parallelism, max_chains) "
-                    "VALUES (%s, %s, %s, 'default', 'gpu', 2, 1, %s)",
+                    "tensor_parallelism, pipeline_parallelism, max_chains, rank_traffic_share) "
+                    "VALUES (%s, %s, %s, 'default', 'gpu', 2, 1, %s, 1)",
                     (job_id, rank_id, cluster_id, maximum),
                 )
             for tick, job_id in (
@@ -772,6 +772,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                 min_chains=1,
                 max_chains=2,
                 rank_id="gcp-rank",
+                rank_traffic_share=1.0,
             ),
         )
         self.assertEqual(manager.get_placement("batch", "batch-gcp").min_chains, 2)

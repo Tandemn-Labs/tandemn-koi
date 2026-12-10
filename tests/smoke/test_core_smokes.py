@@ -1,6 +1,7 @@
 import unittest
 from copy import deepcopy
 from datetime import UTC, datetime
+from uuid import UUID
 
 import numpy as np
 from sqlalchemy import text
@@ -73,7 +74,7 @@ def make_row(
     )
 
 
-def test_deployment_identity_normalizes_store_enrichment():
+def test_deployment_identity_includes_resolved_launch_settings():
     requested = {
         "placement": Placement("c", "default", "gpu", 8, 1, 2).to_dict(),
         "planning": {"mechanism_id": "M_requested"},
@@ -84,7 +85,7 @@ def test_deployment_identity_normalizes_store_enrichment():
         "planning": {"mechanism_id": "M_observed"},
     }
 
-    assert deployment_rank_identity(requested) == deployment_rank_identity(observed)
+    assert deployment_rank_identity(requested) != deployment_rank_identity(observed)
     assert deployment_rank_identity(requested) != deployment_rank_identity(
         {**requested, "placement": {**requested["placement"], "tensor_parallelism": 4}}
     )
@@ -433,7 +434,9 @@ class CoreSmokeTests(unittest.TestCase):
         )
 
         action = plan.actions[0]
-        self.assertTrue(action.ladder[0].placement.rank_id.startswith("rank_"))
+        generated_id = action.ladder[0].placement.rank_id
+        self.assertEqual(UUID(generated_id).version, 4)
+        self.assertEqual(str(UUID(generated_id)), generated_id)
         self.assertNotEqual(action.ladder[0].placement.rank_id, "latency_rank")
         self.assertEqual(action.ladder[1].placement.rank_id, "latency_rank")
         self.assertEqual(
@@ -502,37 +505,30 @@ class CoreSmokeTests(unittest.TestCase):
         rank_ids = [action.ladder[0].placement.rank_id for action in plan.actions]
         self.assertEqual(len(set(rank_ids)), 2)
 
-    def test_plan_rejects_rank_ids_reused_across_jobs(self):
-        with self.assertRaisesRegex(ValueError, "duplicate rank_id"):
-            Plan.from_raw(
-                {
-                    "actions": [
-                        {
-                            "job_id": "job_a",
-                            "type": "place",
-                            "ladder": [
-                                {
-                                    "placement": Placement(
-                                        "c", "default", "gpu", 1, 1, 1, rank_id="rank_shared"
-                                    ).to_dict(),
-                                }
-                            ],
-                        },
-                        {
-                            "job_id": "job_b",
-                            "type": "place",
-                            "ladder": [
-                                {
-                                    "placement": Placement(
-                                        "c", "default", "gpu", 1, 1, 1, rank_id="rank_shared"
-                                    ).to_dict(),
-                                }
-                            ],
-                        },
-                    ]
-                },
-                tick=1,
-            )
+    def test_rank_ids_are_scoped_by_job(self):
+        plan = Plan.from_raw(
+            {
+                "actions": [
+                    {
+                        "job_id": jid,
+                        "type": "place",
+                        "ladder": [
+                            {
+                                "placement": Placement(
+                                    "c", "default", "gpu", 1, 1, 1, rank_id="rank_shared"
+                                ).to_dict()
+                            }
+                        ],
+                    }
+                    for jid in ("job_a", "job_b")
+                ]
+            },
+            tick=1,
+        )
+        self.assertEqual(
+            [action.ladder[0].placement.rank_id for action in plan.actions],
+            ["rank_shared", "rank_shared"],
+        )
 
     def test_candidate_graph_indexes_and_topology(self):
         nodes = {

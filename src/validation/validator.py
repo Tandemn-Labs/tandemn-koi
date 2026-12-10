@@ -31,7 +31,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from src.config.hyperparameters import FOOTPRINT_FLEET_FRACTION
-from src.config.policy import MODEL_MAX_TP, load_config_policy
 from src.core.models import (
     LADDER_ACTIONS,
     REQUIRED_JOB_STATE,
@@ -41,7 +40,6 @@ from src.core.models import (
     Placement,
     Plan,
 )
-from src.infra.deployment_x import materialize_launch_config
 
 # Actions whose target job must already exist in the cluster snapshot. PLACE and
 # DEFER admit waiting jobs; TERMINATE may reference jobs outside the
@@ -94,60 +92,27 @@ class ValidationResult:
 
 
 def rank_configuration_error(placement: Placement, job: dict[str, Any], snapshot) -> str | None:
-    # TODO (hetarth): extend this code when a new 
-    """Model sharding and launch policy for an already-parsed rank.
-    Check whether the proposed settings can run this model on the chosen GPU.
+    # TODO (hetarth): extend this code when a new rule happens
+    """Check pod width and model sharding against captured facts."""
 
-    Available resources alone do not make a deployment valid:
-    - TP must divide the model's attention-head count, when that count is known.
-    - TP must respect the model's maximum and any GPU-specific allowed values.
-    - Weight precision must satisfy the configured model/GPU policy. Placement
-      settings override catalog defaults when determining effective precision.
-
-    Read model and GPU facts from the frozen planning snapshot. Do not modify
-    the placement or check available resource capacity here.
-
-    Return the first error message, or None if all applicable checks pass."""
-    
     model_id = job.get("model_id", "")
     try:
         node = snapshot.get_node_type(*placement.target)
-        catalog = (
-            snapshot.model_catalog(model_id, placement.engine_name)
-            if model_id in snapshot.model_catalogs
-            else {}
-        )
+        catalog = snapshot.model_catalogs.get(model_id) or {}
     except (KeyError, TypeError, ValueError) as exc:
         return str(exc)
     tp = placement.tensor_parallelism
+    if tp > node.accelerators_per_node:
+        return "TP accelerators must fit on one node"
     heads = catalog.get("num_attn_heads")
     if heads and heads % tp != 0:
         return f"tp={tp} does not divide the model's {heads} attention heads (cannot shard)"
-    if model_id in MODEL_MAX_TP and tp > MODEL_MAX_TP[model_id]:
-        return f"{model_id} policy limits TP to {MODEL_MAX_TP[model_id]} (got TP={tp})"
-    policy = load_config_policy()
-    rule = policy.rule_for(node.accelerator_model, model_id)
-    if rule is not None:
-        if tp not in rule.allowed_tp:
-            return f"{model_id} policy on {node.accelerator_model} allows TP {list(rule.allowed_tp)} (got TP={tp})"
-        precision = {
-            key: catalog[key]
-            for key in ("model_id", "weight_dtype", "weight_quantization_method")
-            if key in catalog
-        }
-        config = {
-            **materialize_launch_config(precision, node.accelerator_model),
-            **placement.launch_config(),
-        }
-        if (
-            policy.precision_matches(
-                rule, config.get("weight_dtype"), config.get("weight_quantization_method")
-            )
-            is False
-        ):
-            return (
-                f"{model_id} policy on {node.accelerator_model} requires {rule.precision} precision"
-            )
+    kv_heads = catalog.get("num_kv_heads")
+    if kv_heads and kv_heads % tp != 0:
+        return f"tp={tp} does not divide the model's {kv_heads} KV heads (cannot shard)"
+    layers = catalog.get("num_hidden_layers")
+    if layers and layers % placement.pipeline_parallelism != 0:
+        return f"pp={placement.pipeline_parallelism} does not divide the model's {layers} layers"
     return None
 
 
@@ -440,7 +405,7 @@ class Validator:
         )
         fraction = self._finite_number(action.served_fraction)
         if not accounting_present:
-            return self._check_rank_traffic_shares(action, fraction, prefix)
+            return self._check_rank_traffic_shares(action, prefix)
 
         positive: dict[str, float] = {}
         for name in ("target_tps", "achieved_tps"):
@@ -533,25 +498,14 @@ class Validator:
                     f"{prefix} advisory online partial service is disabled by the validator"
                 )
 
-        violations.extend(self._check_rank_traffic_shares(action, fraction, prefix))
+        violations.extend(self._check_rank_traffic_shares(action, prefix))
         return violations
 
     @classmethod
-    def _check_rank_traffic_shares(cls, action, fraction, prefix: str) -> list[str]:
-        """Validate explicit shares and require them for partial or multi-rank service."""
+    def _check_rank_traffic_shares(cls, action, prefix: str) -> list[str]:
+        """Validate the complete allocation independently of achieved service."""
         ranks = list(action.ladder or [])
         if not ranks:
-            return []
-        explicit_share = any(rank.placement.rank_traffic_share is not None for rank in ranks)
-        assessment = getattr(action, "prediction_assessment", None) or {}
-        if assessment.get("kind") == "exploratory" and not explicit_share and len(ranks) == 1:
-            return []
-        partial_service = fraction is not None and fraction < 1.0
-        point_estimate = assessment.get("basis") in {
-            "aic_direct_point",
-            "composed_point_estimate",
-        }
-        if len(ranks) == 1 and not explicit_share and (point_estimate or not partial_service):
             return []
 
         violations: list[str] = []
@@ -565,18 +519,10 @@ class Validator:
             else:
                 shares.append(share)
 
-        expected = 1.0 if point_estimate else fraction if fraction is not None else 1.0
-        if len(shares) == len(ranks) and not cls._admission_close(sum(shares), expected):
-            expected_name = (
-                "1 for point-estimate routing"
-                if point_estimate
-                else "served_fraction"
-                if action.served_fraction is not None
-                else "1"
-            )
-            violations.append(
-                f"{prefix} rank_traffic_share sum must approximately equal {expected_name}"
-            )
+        if len(shares) == len(ranks) and not math.isclose(
+            sum(shares), 1.0, rel_tol=1e-6, abs_tol=1e-9
+        ):
+            violations.append(f"{prefix} rank_traffic_share sum must approximately equal 1")
         return violations
 
     @staticmethod

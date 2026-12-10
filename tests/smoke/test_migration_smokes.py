@@ -201,11 +201,16 @@ def test_concurrent_and_repeated_migrations(migration_database):
             conn.execute("UPDATE jobs SET target_p99_ttft_ms = -1 WHERE job_id = 'job-1'")
         conn.execute("UPDATE jobs SET target_p99_ttft_ms = 200 WHERE job_id = 'job-1'")
         conn.execute(
-            "INSERT INTO placement (job_id, rank_id, tensor_parallelism, max_num_seq) "
-            "VALUES ('job-1', 'rank-1', 2, 64)"
+            "INSERT INTO placement (job_id, rank_id, tensor_parallelism, max_num_seq, rank_traffic_share) "
+            "VALUES ('job-1', 'rank-1', 2, 64, 1)"
         )
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
-            conn.execute("INSERT INTO placement (job_id, rank_id) VALUES ('job-1', 'rank-1')")
+            conn.execute(
+                "INSERT INTO placement (job_id, rank_id, rank_traffic_share) VALUES ('job-1', 'rank-1', 1)"
+            )
+        for share in (0, -0.1, 1.1, float("nan"), float("inf")):
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute("UPDATE placement SET rank_traffic_share = %s", (share,))
         assert conn.execute(
             "UPDATE placement SET max_num_seq = 128 "
             "WHERE job_id = 'job-1' AND rank_id = 'rank-1' RETURNING max_num_seq"

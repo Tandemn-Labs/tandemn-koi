@@ -1,6 +1,7 @@
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
-from src.core.models import Plan, PlanAction
+from src.core.models import Plan, PlanAction, RankPlanningView
+from src.infra.deployment_x import assemble_deployment_x, build_deployment_x
 from src.orchestrator.fsm_states import TickContext, TickRunner
 
 
@@ -154,7 +155,7 @@ def test_deployment_reconciliation_requires_requested_shape_for_reused_rank_id()
     assert result[0]["status"] == "deployment_pending"
 
 
-def test_deployment_reconciliation_ignores_store_enriched_runtime_fields():
+def test_deployment_reconciliation_requires_evaluated_runtime_fields():
     runner = _runner()
     requested_shape = planned_rank(
         cluster="reserved|aws|r1|z1|H100", node="p5", tp=8, mechanism_id=None
@@ -201,8 +202,8 @@ def test_deployment_reconciliation_ignores_store_enriched_runtime_fields():
         )
     )
 
-    assert result[0]["status"] == "active"
-    assert "job-1" not in runner._deployment_ledger
+    assert result[0]["status"] == "deployment_pending"
+    assert "job-1" in runner._deployment_ledger
 
 
 def test_timed_out_deployment_becomes_retryable_after_backoff():
@@ -315,6 +316,23 @@ def test_swap_cooldown_starts_when_swap_materializes():
 
 def test_prediction_identity_retains_runtime_configuration():
     runner = _runner()
+    env = "reserved|aws|r1|z1|H100"
+    snap = ClusterResourceSnapshot(
+        1,
+        {env: {"pools": [{"instance_type": "p5", "gpus_per_instance": 8, "free": 8}]}},
+        [],
+        [{"job_id": "job"}],
+        model_catalogs={},
+        hardware_catalog={},
+    )
+
+    def features(raw):
+        return build_deployment_x(
+            assemble_deployment_x(
+                snapshot=snap, job_id="job", placement=RankPlanningView.from_dict(raw).placement
+            )
+        )
+
     base = planned_rank(
         cluster="reserved|aws|r1|z1|H100",
         node="p5",
@@ -326,7 +344,7 @@ def test_prediction_identity_retains_runtime_configuration():
         mechanism_id=None,
     ).to_dict()
 
-    assert runner._deployment_shape_signature(base) == runner._deployment_shape_signature(
+    assert runner._deployment_shape_signature(base) != runner._deployment_shape_signature(
         {**base, "placement": {**base["placement"], "engine_version": "0.17.0"}}
     )
     for field, value in (
@@ -334,7 +352,7 @@ def test_prediction_identity_retains_runtime_configuration():
         ("kv_cache_dtype", "fp8"),
         ("chunked_prefill_enabled", False),
     ):
-        assert runner._prediction_shape_signature(base) != runner._prediction_shape_signature(
+        assert features(base) != features(
             {**base, "placement": {**base["placement"], field: value}}
         )
 
