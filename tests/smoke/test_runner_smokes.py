@@ -89,9 +89,8 @@ class RunnerSmokeTests(unittest.TestCase):
             runner.build_runner(args, pool=self.pool)
 
         dependencies["init_causal_graph"].assert_called_once_with(self.pool)
-        self.assertIs(
-            dependencies["ResourceMapManager"].call_args.kwargs["postgres_client"],
-            dependencies["PostgresClient"].return_value,
+        dependencies["ResourceMapManager"].assert_called_once_with(
+            pool=self.pool, resource_map_stub=None
         )
         dependencies["Validator"].assert_called_once_with(
             candidate_graph=candidate_graph,
@@ -589,7 +588,7 @@ class RunnerSmokeTests(unittest.TestCase):
                                 "L40S",
                             ],
                             config={"gpu_count": 1, "tp": 1},
-                            n_replicas=2,
+                            max_chains=2,
                         )
                     ],
                 )
@@ -609,7 +608,7 @@ class RunnerSmokeTests(unittest.TestCase):
         self.assertEqual(len(events[0]["payload"]["cluster_snapshot"]["long_value"]), 5001)
         ladder = events[1]["payload"]["candidate_plan"]["actions"][0]["ladder"][0]
         self.assertEqual(ladder["config"], {"gpu_count": 1, "tp": 1})
-        self.assertEqual(ladder["n_replicas"], 2)
+        self.assertEqual(ladder["max_chains"], 2)
 
     def test_tick_runner_persist_state_uses_trace_logger(self):
         """TickRunner forwards state events to trace_logger.persist_state."""

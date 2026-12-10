@@ -34,7 +34,7 @@ Safety invariants enforced here, not in the prompt:
     - Trajectories are bounded by K_MAX turns, a wall-clock timeout, and
       a consecutive REPL-error limit.
 
-v0 scope: reserved market only; K_P = 1 (code supports more).
+K_P = 1 (code supports more); one planner covers all visible clusters.
 """
 
 import contextlib
@@ -52,7 +52,6 @@ from typing import Any
 
 import src.agent.tools.agent_tools as agent_tools
 from src.config.hyperparameters import K_MAX, K_P
-from src.config.policy import SUPPORTED_EP
 from src.core.models import (
     LADDER_ACTIONS,
     REQUIRED_JOB_STATE,
@@ -60,9 +59,9 @@ from src.core.models import (
     Plan,
     PlanAction,
     deployment_ladder_identity,
-    env_gpu_type,
+    target_key,
 )
-from src.infra.deployment_x import materialize_launch_config
+from src.infra.deployment_x import assemble_deployment_x
 
 log = logging.getLogger("koi.agent")
 
@@ -230,14 +229,13 @@ class SpecialistRunner:
             "bandwidth, compute, instance size, and cost; do not choose merely the "
             "smallest frame that fits or reserve premium GPUs for other jobs. Explain "
             "the target, GPU/instance, parallelism, replicas, and fitness briefly.\n\n"
-            "The Job brief's placement_policy is a hard baseline constraint: use only "
-            "the listed TP degrees for a matching model/GPU pair. Its precision is "
+            "TP must divide the model's attention and KV head counts when known. Precision is "
             "catalog-owned; do not invent engine or dtype overrides.\n\n"
             "EP is fixed at 1, and TP shards MoE expert tensors in Koi's AIC topology. "
             "If the model's TP-sharded weights still exceed one GPU at pp=1, propose "
             "the smallest pp in {2, 4} "
-            "that fits, with gpu_count=tp*pp, pp dividing num_hidden_layers, and "
-            "tp*pp within one instance; expect a pipeline-bubble cost that grows "
+            "that fits, with pp dividing num_hidden_layers and each TP pod fitting "
+            "one node; expect a pipeline-bubble cost that grows "
             "with pp in exchange for fitting. Pipelines deeper than 4 are "
             "unsupported.\n\n"
             "If the Job brief carries observed_dead_shapes, those (gpu_type, tp, pp) "
@@ -252,40 +250,35 @@ class SpecialistRunner:
             "overprovisioned, or blocked.\n"
             "- used_capacity, unused_capacity, marginal_value_of_more, and "
             "budget_utilization must always be JSON objects. Use {} when a map is not "
-            "applicable. Every nonempty key must be a canonical "
-            "market|cloud|region|zone|gpu_type env.\n"
+            "applicable. Keys are the JSON-encoded [cluster_id,pool_id,node_type_id] "
+            "target keys from the brief.\n"
             "- Mechanism IDs are opaque: use exact mechanism_candidates first, then "
             "partial matches. If none applies, propose one without inventing an ID.\n"
             "- Every ladder rank's mechanism_id must also appear in the top-level "
             "mechanism_ids list.\n"
-            "- Every env is [market,cloud,region,zone,gpu_type]. Every ladder rank is "
-            "{'role':'aggregate','env':[...],'config':{'instance_type':str,"
-            "'gpu_count':int,'tp':int,'pp':int,'sp':int,'cp':int},"
-            "'n_replicas':int,'mechanism_id':'M_...'}. Do not use shorthand ranks.\n"
+            "- Every rank is {'placement':{'role':'aggregate','cluster_id':str,"
+            "'pool_id':str,'node_type_id':str,'tensor_parallelism':int,'pipeline_parallelism':int,"
+            "'min_chains':int,'max_chains':int},'planning':{'mechanism_id':'M_...'}}.\n"
+            "- Online ranks require 1 <= min_chains <= max_chains; omitted min_chains defaults "
+            "to 1. Batch ranks use a fixed count: min_chains = max_chains.\n"
             "- Ladder ranks are simultaneous deployment components, not alternatives. "
             "For place or swap, return exactly one ladder rank; the deterministic "
             "candidate builder owns alternatives and composites.\n"
-            "- gpu_count, tp, pp, and n_replicas are positive integers. gpu_count must "
-            "equal tp*pp exactly. EP is unsupported in this version; omit it and Koi "
-            "will fix it to 1. At EP=1, TP shards an MoE model's per-GPU expert "
-            "weights. An MoE model that still misses memory at pp=1 needs the smallest "
-            "pp in {2, 4} that fits (pp must divide its "
-            "layer count, tp*pp within one instance), which the candidate builder "
-            "also generates; pipelines deeper than 4 are unsupported. A job's "
+            "- TP, PP, and max_chains are positive integers. Each chain has PP pods, "
+            "each requesting TP accelerators on one node. Pods may share a node when they fit. "
+            "EP, CP, SP, engine-internal DP, and disaggregated layouts are not proposal knobs. A job's "
             "observed_dead_shapes lists "
             "(gpu_type, tp, pp) shapes that already ran for its model this run and "
             "served nothing under load, or failed to launch: never propose them. "
-            "The engine demand must fit gpus_per_instance unless "
-            "num_nodes_per_chain spans multiple instances. pool_budget counts whole "
-            "instances, not GPUs.\n"
-            "- Set only instance_type, parallelism, optional num_nodes_per_chain/"
-            "interconnect_type, and replicas. Omit model_id/gpu_type (derived) and "
+            "TP must fit accelerators_per_node. Budgets count accelerators, and all "
+            "max_chains copies are committed even when fewer are running. SWAP replaces the job's old commitment.\n"
+            "- Set only placement IDs, TP/PP, and chain bounds. Omit model_id/gpu_type (derived) and "
             "all engine, dtype, quantization, cache, batching, routing, and scheduling knobs.\n\n"
-            "Output only one JSON object with keys: job_id, user_id, type, ladder, "
+            "Output only one JSON object with keys: job_id, type, ladder, "
             "budget_utilization, used_capacity, fitness, marginal_value_of_more, "
             "unused_capacity, mechanism_ids, new_mechanism_proposals, reasoning. "
-            "For starved fitness report marginal capacity by canonical env; for "
-            "overprovisioned fitness report unused capacity by canonical env."
+            "For starved fitness report marginal capacity by target key; for "
+            "overprovisioned fitness report unused capacity by target key."
         )
 
     def run_many(
@@ -372,10 +365,9 @@ class SpecialistRunner:
                     }
                 )
 
-        is_active = brief.get("current_ladder") is not None
+        is_active = (brief.get("job") or {}).get("status") in {"pending", "running"}
         fallback: dict[str, Any] = {
             "job_id": job_id,
-            "user_id": slice_.get("user_id"),
             "type": "keep" if is_active else "defer",
             "ladder": [],
             "budget_utilization": {},
@@ -397,10 +389,6 @@ class SpecialistRunner:
     def _backfill_derived_fields(result: dict[str, Any], brief: dict[str, Any]) -> None:
         """Fill deterministic fields the specialist may safely omit.
 
-        gpu_type comes from env[4]; model_id from the job brief. Downstream
-        (deployment_x, the surrogate) derives these regardless; backfilling
-        keeps the committed rank config self-describing and lets validation
-        pass without asking a weak model for redundant, error-prone fields.
         Missing diagnostic maps default to empty objects. A sole valid top-level
         mechanism id is unambiguous, so ranks may inherit it.
         """
@@ -420,23 +408,19 @@ class SpecialistRunner:
             if isinstance(candidate, str) and candidate.strip():
                 sole_mechanism_id = candidate
 
-        model_id = ((brief or {}).get("job_features") or {}).get("model_id")
         ladder = result.get("ladder")
         if not isinstance(ladder, list):
             return
         for rank in ladder:
             if not isinstance(rank, dict):
                 continue
-            if sole_mechanism_id is not None and "mechanism_id" not in rank:
-                rank["mechanism_id"] = sole_mechanism_id
-            config = rank.get("config")
-            if not isinstance(config, dict):
-                continue
-            env = rank.get("env")
-            if not config.get("gpu_type") and isinstance(env, (list, tuple)) and len(env) == 5:
-                config["gpu_type"] = env[4]
-            if not config.get("model_id") and model_id:
-                config["model_id"] = model_id
+            planning = rank.setdefault("planning", {})
+            if (
+                isinstance(planning, dict)
+                and sole_mechanism_id is not None
+                and "mechanism_id" not in planning
+            ):
+                planning["mechanism_id"] = sole_mechanism_id
 
     @staticmethod
     def _parse_json(response: str) -> dict[str, Any] | None:
@@ -481,14 +465,13 @@ class SpecialistRunner:
         ):
             value = result.get(field)
             if not isinstance(value, dict):
-                violations.append(f"{field} must be a dict keyed by canonical env")
+                violations.append(f"{field} must be a dict keyed by resource target")
                 continue
             for env in value:
-                parts = env.split("|") if isinstance(env, str) else []
-                if len(parts) != 5 or any(not part.strip() for part in parts):
-                    violations.append(
-                        f"{field} env {env!r} must be market|cloud|region|zone|gpu_type"
-                    )
+                try:
+                    target_key(env)
+                except (ValueError, TypeError, KeyError):
+                    violations.append(f"{field} key must identify cluster, pool, and node type")
 
         ladder = result.get("ladder")
         mechanism_ids = result.get("mechanism_ids") or []
@@ -508,131 +491,45 @@ class SpecialistRunner:
                         f"{action_name} must return exactly one ladder rank; "
                         "ladder ranks are simultaneous deployment components"
                     )
-                for i, rank in enumerate(ladder):
-                    violations.extend(
-                        SpecialistRunner._validate_rank_schema(
-                            rank,
-                            i,
-                            mechanism_ids,
-                        )
-                    )
         elif ladder not in (None, []):
             violations.append(f"{action_name} must not include ladder")
 
-        if action_name in (ActionType.PLACE.value, ActionType.SWAP.value) and isinstance(
-            ladder, list
-        ):
-            try:
-                action_obj = PlanAction.from_dict(result)
-                violations.extend(agent_tools._budget_violations(action_obj, slice_))
-            except (TypeError, ValueError):
-                pass  # Schema violations above already describe malformed ladders.
-            # Physical capacity: a rank's gpu_count must fit the chosen instance's
-            # GPUs (gpus_per_instance * num_nodes_per_chain). The specialist cannot
-            # know gpus_per_instance from training, so reject with the FACT and let
-            # the retry self-correct (pick an instance_type whose gpus_per_instance
-            # covers the frame, or raise num_nodes_per_chain to span instances).
-            try:
-                catalog = agent_tools.instance_catalog()
-            except Exception:
-                catalog = {}
-            for i, rank in enumerate(ladder if isinstance(ladder, list) else []):
-                if not isinstance(rank, dict):
-                    continue
-                cfg = rank.get("config") or {}
-                env = rank.get("env")
-                instance_type = cfg.get("instance_type")
-                if env is None or not instance_type:
-                    continue
-                spec = (catalog.get(agent_tools._env_key(env)) or {}).get(str(instance_type))
-                if not spec:
-                    continue
-                gpus_per_instance = int(spec.get("gpus_per_instance", 0) or 0)
-                try:
-                    gpu_count = int(cfg.get("gpu_count", 0) or 0)
-                    nodes = max(1, int(cfg.get("num_nodes_per_chain", 1) or 1))
-                except (TypeError, ValueError):
-                    continue
-                if gpus_per_instance > 0 and gpu_count > gpus_per_instance * nodes:
-                    violations.append(
-                        f"ladder[{i}]: gpu_count={gpu_count} exceeds {instance_type}'s "
-                        f"{gpus_per_instance} GPU(s)/instance x num_nodes_per_chain={nodes}. "
-                        f"Pick an instance_type with gpus_per_instance>={gpu_count} (see the "
-                        f"brief's instance_catalog) or raise num_nodes_per_chain."
-                    )
-        return violations
-
-    @staticmethod
-    def _validate_rank_schema(rank: Any, index: int, mechanism_ids: list[Any]) -> list[str]:
-        violations: list[str] = []
-        prefix = f"ladder[{index}]"
-        if not isinstance(rank, dict):
-            return [f"{prefix} must be a dict"]
-        if rank.get("role") != "aggregate":
-            violations.append(f"{prefix}.role must be 'aggregate'")
-
-        env = rank.get("env")
-        if not isinstance(env, (list, tuple)) or len(env) != 5:
-            violations.append(f"{prefix}.env must be [market, cloud, region, zone, gpu_type]")
-        elif any(not isinstance(part, str) or not part for part in env):
-            violations.append(f"{prefix}.env entries must be non-empty strings")
-
-        config = rank.get("config")
-        if not isinstance(config, dict):
-            violations.append(f"{prefix}.config must be a dict")
-            config = {}
-        # Only instance_type is required in config: gpu_type is derived from
-        # env[4] and model_id from the job (both backfilled in run_one and
-        # re-derived downstream), so we do not reject a rank for omitting them.
-        for key in ("instance_type",):
-            if not config.get(key):
-                violations.append(f"{prefix}.config.{key} is required")
-        # engine_name is engine/catalog-owned, not a knob the planner must set;
-        # only reject a PRESENT-but-invalid value, never a missing one.
-        if config.get("engine_name") is not None and config.get("engine_name") not in {
-            "vllm",
-            "sglang",
-        }:
-            violations.append(f"{prefix}.config.engine_name must be 'vllm' or 'sglang'")
-        for key in ("gpu_count", "tp", "pp"):
-            value = config.get(key)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                violations.append(f"{prefix}.config.{key} must be a positive int")
-        ep = config.get("ep", SUPPORTED_EP)
-        if type(ep) is not int or ep != SUPPORTED_EP:
-            violations.append(f"{prefix}.config.ep must be exactly {SUPPORTED_EP}")
-        gpu_count = config.get("gpu_count")
-        tp = config.get("tp")
-        pp = config.get("pp")
-        if (
-            isinstance(gpu_count, int)
-            and not isinstance(gpu_count, bool)
-            and isinstance(tp, int)
-            and not isinstance(tp, bool)
-            and isinstance(pp, int)
-            and not isinstance(pp, bool)
-        ):
-            expected_gpu_count = tp * pp
-            if gpu_count != expected_gpu_count:
-                violations.append(
-                    f"{prefix}.config.gpu_count must equal tp*pp={expected_gpu_count}"
-                )
-
-        replicas = rank.get("n_replicas")
-        if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas <= 0:
-            violations.append(f"{prefix}.n_replicas must be a positive int")
-        mechanism_id = rank.get("mechanism_id")
-        if not mechanism_id:
-            violations.append(f"{prefix}.mechanism_id is required")
-        elif not isinstance(mechanism_id, str):
-            violations.append(f"{prefix}.mechanism_id must be a non-empty string")
-        elif not isinstance(mechanism_ids, list) or mechanism_id not in mechanism_ids:
-            violations.append(f"{prefix}.mechanism_id must be present in mechanism_ids")
+        snapshot = (
+            agent_tools._snapshot()
+            if action_name in (ActionType.PLACE.value, ActionType.SWAP.value)
+            else None
+        )
+        try:
+            action_obj = PlanAction.from_dict(
+                result,
+                job_kind=snapshot.get_job_detail(job_id).job["kind"]
+                if snapshot is not None
+                else None,
+            )
+        except (TypeError, ValueError, KeyError) as exc:
+            return [*violations, str(exc)]
+        if snapshot is not None:
+            for i, rank in enumerate(action_obj.ladder or []):
+                if (
+                    not isinstance(rank.planning.mechanism_id, str)
+                    or not rank.planning.mechanism_id
+                ):
+                    violations.append(f"ladder[{i}].mechanism_id must be a non-empty string")
+                elif (
+                    not isinstance(mechanism_ids, list)
+                    or rank.planning.mechanism_id not in mechanism_ids
+                ):
+                    violations.append(f"ladder[{i}].mechanism_id must be present in mechanism_ids")
+            violations.extend(agent_tools._budget_violations(action_obj, slice_))
+            simulation = agent_tools._CTX.resource_map.simulate_plan_resources(
+                Plan(snapshot.tick, [action_obj]), snapshot
+            )
+            violations.extend(item["message"] for item in simulation.violations)
         return violations
 
 
 class KoiAgentHarness:
-    """The S4 root planner. One instance per cluster, built at boot.
+    """The single S4 planner for all clusters, built at boot.
 
     Construction wires the LLM client and the deterministic services the
     REPL exposes. Per tick, fsm_states.TickRunner.S4 calls
@@ -658,8 +555,6 @@ class KoiAgentHarness:
             model here cuts cost where quality matters least.
         resource_map: Cluster resource service (snapshot, simulation,
             keep-all plan builder). Also reachable via agent_tools.
-        user_registry: Optional user policy service for envelopes. None
-            means Store user owns all visible capacity in v0.
         plan_validator: Optional validator with val_plan(...) used to
             pre-screen K_P candidates before scoring. S5 still runs the
             authoritative validation.
@@ -683,7 +578,6 @@ class KoiAgentHarness:
         llm_client,
         specialist_llm_client=None,
         resource_map=None,
-        user_registry=None,
         plan_validator=None,
         tool_dependencies: dict[str, Any] | None = None,
         config: dict[str, Any] | None = None,
@@ -691,7 +585,6 @@ class KoiAgentHarness:
         cfg = config or {}
         self.llm = llm_client
         self.resource_map = resource_map
-        self.user_registry = user_registry
         self.plan_validator = plan_validator
         self.k_p = int(cfg.get("k_p", K_P))
         self.k_max = int(cfg.get("k_max", K_MAX))
@@ -716,7 +609,6 @@ class KoiAgentHarness:
             agent_tools.bind_tools(**tool_dependencies)
         agent_tools.bind_tools(
             specialist_runner=self.specialist_runner,
-            user_registry=user_registry,
             resource_map=resource_map,
             plan_validator=plan_validator,
         )
@@ -883,14 +775,13 @@ class KoiAgentHarness:
                 return result
 
             callables["plan_tick"] = _plan_tick_capture
+        repl_snapshot = copy.deepcopy(cluster_snapshot)
         runtime.bind(
-            cluster_snapshot=cluster_snapshot,
-            state=cluster_snapshot,
+            cluster_snapshot=repl_snapshot,
+            state=repl_snapshot,
             slow_state=slow_state,
             evidence_store=evidence_store,
             mechanism_registry=mechanism_registry,
-            resource_map=self.resource_map,
-            user_registry=self.user_registry,
             plan=None,
             tick=tick,
             **callables,
@@ -1042,7 +933,7 @@ class KoiAgentHarness:
             - Action is legal for the job's current state (PLACE only on
               waiting, SWAP only on running, ...).
             - Ladder actions carry a non-empty ladder; every rank has a
-              5-tuple env (launch target + ICP key), >= 1 replica, and a
+              scoped Placement, valid chain bounds, and a
               mechanism_id (rank-level or inherited from the action).
             - budget_ref present on ladder actions when a BudgetBook was
               validated this tick.
@@ -1055,18 +946,25 @@ class KoiAgentHarness:
             cluster_snapshot: This tick's snapshot, for existence/state.
 
         Returns:
-            A validated Plan.
+            A typed Plan ready for the shared S4/S5 feasibility validator.
 
         Raises:
             PlanMaterializationError: On any unrecoverable shape/semantic
                 violation.
         """
         try:
-            plan = Plan.from_raw(raw_plan, tick=self._current_tick)
-        except ValueError as exc:
+            plan = Plan.from_raw(
+                raw_plan, tick=self._current_tick, job_kinds=cluster_snapshot.job_kinds()
+            )
+        except (ValueError, TypeError) as exc:
             raise PlanMaterializationError(str(exc)) from exc
-        self._materialize_launch_configs(plan, cluster_snapshot)
-        states = self._job_states(cluster_snapshot)
+        try:
+            self._materialize_launch_configs(plan, cluster_snapshot)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise PlanMaterializationError(str(exc)) from exc
+        states = (
+            cluster_snapshot.get_canonical_job_states() if cluster_snapshot is not None else None
+        )
         book = agent_tools._CTX.validated_budget_book
         trusted_joint = {
             str(candidate.get("job_id")): candidate
@@ -1125,17 +1023,7 @@ class KoiAgentHarness:
     def _materialize_launch_configs(self, plan: Plan, cluster_snapshot) -> None:
         """Copy catalog-owned engine settings into every deployable rank."""
         for action in plan.actions:
-            if action.type not in LADDER_ACTIONS or not action.ladder:
-                continue
-            job_features = agent_tools._job_features_for(cluster_snapshot, action.job_id)
-            model_id = job_features.get("model_id")
-            if not model_id:
-                raise PlanMaterializationError(f"job {action.job_id}: model_id is required")
-            catalog = self.resource_map.model_catalog(str(model_id))
-            for rank in action.ladder:
-                if rank.env is None or len(rank.env) != 5:
-                    continue
-                rank.config.update(materialize_launch_config(catalog, rank.env[4]))
+            agent_tools._materialize_action_placements(action, cluster_snapshot)
 
     def _validate_ladder(
         self,
@@ -1151,19 +1039,8 @@ class KoiAgentHarness:
         if not action.ladder:
             raise PlanMaterializationError(f"job {jid}: ladder is empty")
 
-        descriptor = None
-        if cluster_snapshot is not None:
-            for accessor in ("active_jobs_summary", "pending_jobs_summary"):
-                if not hasattr(cluster_snapshot, accessor):
-                    continue
-                descriptor = next(
-                    (
-                        job
-                        for job in getattr(cluster_snapshot, accessor)() or []
-                        if str(job.get("job_id", job.get("id"))) == jid
-                    ),
-                    descriptor,
-                )
+        job_features = agent_tools._job_features_for(cluster_snapshot, jid)
+        descriptor = cluster_snapshot.get_job_detail(jid).job
         if descriptor is not None and action.type in (ActionType.PLACE, ActionType.SWAP):
             dead = {
                 (str(d.get("gpu_type") or ""), int(d.get("tp") or 1), int(d.get("pp") or 1))
@@ -1172,9 +1049,9 @@ class KoiAgentHarness:
             }
             for i, rank in enumerate(action.ladder):
                 key = (
-                    str(env_gpu_type(rank.env) or ""),
-                    int(rank.config.get("tp") or 1),
-                    int(rank.config.get("pp") or 1),
+                    cluster_snapshot.get_node_type(*rank.placement.target).accelerator_model,
+                    rank.placement.tensor_parallelism,
+                    rank.placement.pipeline_parallelism,
                 )
                 if key in dead:
                     raise PlanMaterializationError(
@@ -1295,7 +1172,6 @@ class KoiAgentHarness:
                 ]
                 accounting_fields = (
                     "type",
-                    "user_id",
                     "target_tps",
                     "target_p99_ttft_ms",
                     "target_p99_tpot_ms",
@@ -1329,42 +1205,40 @@ class KoiAgentHarness:
                     )
 
         try:
-            PlanAction.assign_rank_ids(jid, action.ladder)
+            agent_tools._assign_deployment_rank_ids(action, cluster_snapshot)
         except ValueError as exc:
             raise PlanMaterializationError(str(exc)) from exc
 
-        job_features = agent_tools._job_features_for(cluster_snapshot, jid)
         for i, rank in enumerate(action.ladder):
-            if rank.env is None or len(rank.env) != 5:
-                raise PlanMaterializationError(
-                    f"job {jid} rank {i}: env must be a 5-tuple "
-                    "(market, cloud, region, zone, gpu_type) to be launchable"
-                )
-            if rank.n_replicas < 1:
-                raise PlanMaterializationError(f"job {jid} rank {i}: n_replicas must be >= 1")
-            if rank.mechanism_id is None:
-                rank.mechanism_id = action.mechanism_id
-            if rank.mechanism_id is None:
+            if rank.planning.mechanism_id is None:
+                rank.planning.mechanism_id = action.mechanism_id
+            if rank.planning.mechanism_id is None:
                 raise PlanMaterializationError(f"job {jid} rank {i}: mechanism_id is required")
             registry = agent_tools._CTX.mechanism_registry
             if registry is None:
                 raise PlanMaterializationError("mechanism registry is unavailable")
             try:
-                mechanism = registry.get_mechanism(rank.mechanism_id)
+                mechanism = registry.get_mechanism(rank.planning.mechanism_id)
             except KeyError:
                 raise PlanMaterializationError(
-                    f"job {jid} rank {i}: unknown mechanism_id {rank.mechanism_id!r}"
+                    f"job {jid} rank {i}: unknown mechanism_id {rank.planning.mechanism_id!r}"
                 ) from None
             runnable, policy_reason = agent_tools.config_runnable(
-                dict(rank.config), job_features, gpu_type=env_gpu_type(rank.env)
+                rank,
+                job_features,
+                snapshot=cluster_snapshot,
             )
             if not runnable:
                 raise PlanMaterializationError(f"job {jid} rank {i}: {policy_reason}")
-            context = agent_tools._rank_mechanism_context(rank, job_features)
+            context = agent_tools._rank_mechanism_context(
+                assemble_deployment_x(
+                    snapshot=cluster_snapshot, job_id=jid, placement=rank.placement
+                )
+            )
             match = registry.match_scope(mechanism, context)
             if match["quality"] == "reject":
                 raise PlanMaterializationError(
-                    f"job {jid} rank {i}: mechanism {rank.mechanism_id!r} does not apply "
+                    f"job {jid} rank {i}: mechanism {rank.planning.mechanism_id!r} does not apply "
                     f"({'; '.join(match['reasons'])})"
                 )
 
@@ -1372,12 +1246,7 @@ class KoiAgentHarness:
             slice_ = (book.get("job_budgets") or {}).get(jid)
             if slice_ is None or action.budget_ref != slice_.get("slice_id"):
                 raise PlanMaterializationError(f"job {jid}: invalid BudgetSlice reference")
-            resources = (
-                cluster_snapshot.resources_summary()
-                if cluster_snapshot is not None and hasattr(cluster_snapshot, "resources_summary")
-                else None
-            )
-            violations = agent_tools._budget_violations(action, slice_, resources)
+            violations = agent_tools._budget_violations(action, slice_)
             if violations:
                 raise PlanMaterializationError(f"job {jid}: {'; '.join(violations)}")
 
@@ -1450,7 +1319,9 @@ class KoiAgentHarness:
         }
         if not unexplained_ids:
             return
-        recommended_plan = Plan.from_raw(chosen, tick=self._current_tick)
+        recommended_plan = Plan.from_raw(
+            chosen, tick=self._current_tick, job_kinds=cluster_snapshot.job_kinds()
+        )
         self._materialize_launch_configs(recommended_plan, cluster_snapshot)
         book = agent_tools._CTX.validated_budget_book
         raw_by_job = {
@@ -1511,31 +1382,6 @@ class KoiAgentHarness:
         plan.tick_rationale = ((plan.tick_rationale or "") + " " + note).strip()
         log.warning("placement floor applied: %s", note)
 
-    @staticmethod
-    def _job_states(cluster_snapshot) -> dict[str, str] | None:
-        """Map job_id -> state from the snapshot, or None if unavailable.
-
-        Prefers an explicit job_states() method; else infers from the
-        active/pending summaries (active -> running, pending -> waiting).
-        None means the snapshot exposes no job inventory, so existence,
-        state, and coverage checks are skipped.
-        """
-        if cluster_snapshot is None:
-            return None
-        if hasattr(cluster_snapshot, "job_states"):
-            return dict(cluster_snapshot.job_states())
-        states: dict[str, str] = {}
-        has_any = False
-        if hasattr(cluster_snapshot, "active_jobs_summary"):
-            has_any = True
-            for j in cluster_snapshot.active_jobs_summary():
-                states[j.get("job_id", j.get("id"))] = j.get("state", "running")
-        if hasattr(cluster_snapshot, "pending_jobs_summary"):
-            has_any = True
-            for j in cluster_snapshot.pending_jobs_summary():
-                states[j.get("job_id", j.get("id"))] = j.get("state", "waiting")
-        return states if has_any else None
-
     def _score_plan(self, plan: Plan) -> float | None:
         """Score a plan by aggregate sigma, or return None when unscorable."""
         try:
@@ -1567,7 +1413,7 @@ class KoiAgentHarness:
         """Build the typed keep-all / defer-pending fallback Plan.
 
         Uses the resource map's builder when present (normalized through
-        Plan.from_raw); otherwise synthesizes from the snapshot summaries.
+        Plan.from_raw); otherwise synthesizes from the snapshot's planning views.
         Keeping the running cluster untouched is feasible by construction.
         """
         if self.resource_map is not None and hasattr(self.resource_map, "build_keep_all_plan"):
@@ -1578,7 +1424,7 @@ class KoiAgentHarness:
                 log.exception("resource_map keep-all plan was malformed")
 
         actions: list[PlanAction] = []
-        states = self._job_states(cluster_snapshot) or {}
+        states = cluster_snapshot.get_canonical_job_states() if cluster_snapshot is not None else {}
         for job_id, state in states.items():
             kind = ActionType.DEFER if state == "waiting" else ActionType.KEEP
             actions.append(PlanAction(job_id=job_id, type=kind))
@@ -1627,14 +1473,15 @@ class KoiAgentHarness:
             "Full cluster state is loaded in the REPL - do NOT ask for it in "
             "the prompt; inspect it with code and print summaries only. REPL "
             "variables: cluster_snapshot, slow_state, evidence_store, "
-            "mechanism_registry, resource_map, user_registry, plan, tick. "
+            "mechanism_registry, plan, tick. "
             "These are live OBJECTS, not dicts: do NOT subscript them "
             "(cluster_snapshot['resources'] raises) and do NOT print them raw "
             "(you get a useless '<...object at 0x...>' repr, not the contents). "
             "To read cluster state call get_cluster_state() - it returns a dict "
             "with keys 'resources', 'active_jobs', 'pending_jobs' - or use the "
             "snapshot's accessor methods cluster_snapshot.resources_summary(), "
-            ".active_jobs_summary(), .pending_jobs_summary(). "
+            ".active_jobs(), .pending_jobs(). These return JobPlanningView objects "
+            "with .job and .ranks; tools serialize them for display. "
             "Every agent tool is bound as a function (get_cluster_state, "
             "get_priority, build_user_envelopes, allocate_budget_book, "
             "validate_budget_book, run_job_specialists, predict_outcome, "
@@ -1643,12 +1490,11 @@ class KoiAgentHarness:
             "get_z_star, size_ladder, check_feasibility, ...).\n\n"
             # ---------- YOUR JOB THIS TICK ----------
             "YOUR JOB: produce one cluster-wide plan that maximizes aggregate "
-            "sigma, subject to user policy/quota, reserved GPU capacity, "
+            "sigma, subject to the shared budget envelope, reserved GPU capacity, "
             "physical chain feasibility and the swap budget B_t, while using "
             "point-capacity, base-latency, and DRO estimates to rank risk. Direct "
-            "does not model request queues. Only the "
-            "reserved market exists this version - never plan spot or "
-            "on-demand capacity.\n\n"
+            "does not model request queues. Use only targets present in the "
+            "frozen global resource map.\n\n"
             # ---------- THE OBJECTIVE, EXACTLY ----------
             "THE OBJECTIVE, EXACTLY. PLACE contributes sigma_i; SWAP contributes "
             "swap_gain_over_keep = sigma_i - keep_baseline_sigma; keep / defer / "
@@ -1745,7 +1591,7 @@ class KoiAgentHarness:
             "BUDGET CONTRACT. budget_book is created by allocate_budget_book; it is a "
             "dict, not a pre-existing object. Never call budget_book.allocate() and never "
             "pass cluster_snapshot to budget tools or run_job_specialists. A validated "
-            "job slice supplies env_budget, pool_budget, allowed_actions, and slice_id; "
+            "job slice supplies target-keyed env_budget, allowed_actions, and slice_id; "
             "place/swap actions must copy their job's slice_id into budget_ref. Slices are "
             "permissive upper bounds and may overlap, so shared contention is reconciled "
             "jointly after specialists propose job-local placements.\n\n"
@@ -1789,7 +1635,7 @@ class KoiAgentHarness:
             "CAPACITY RECLAMATION. When waiting jobs sit in exhausted with reason "
             "no_pool_capacity while healthy active jobs hold multi-replica "
             "deployments, the scored candidates may include capacity_reclaim SWAPs: "
-            "the same deployment with fewer replicas, freeing whole instances so a "
+            "the same deployment with fewer chains, releasing its commitment so a "
             "blocked job can be placed next tick. Such a swap carries a negative "
             "swap_gain_over_keep (it gives up throughput); select it only when that "
             "loss is smaller than the unserved-demand penalty of a blocked waiting "
@@ -1797,11 +1643,14 @@ class KoiAgentHarness:
             "per tick, and name the blocked job in your rationale. Never reclaim "
             "from a critical job or one inside a swap cooldown.\n\n"
             "TOOL CONTRACTS. Guard outputs before indexing. predict_outcome scores one "
-            "config dict, never a ladder. size_ladder returns its target_tps and sized "
+            "Placement-based rank dict, never flat X or a ladder. Pass job_id explicitly "
+            "to predict_outcome, optimize_config, and get_applicable_mechanisms. "
+            "optimize_config candidates use Placement field names such as tensor_parallelism. "
+            "size_ladder returns its target_tps and sized "
             "ranks; do not derive target throughput twice. compute_sigma and "
             "check_feasibility take a whole plan dict, never a bare action. The latter "
             "returns feasible/ok plus violations. jointly_select_placements enforces "
-            "per-env GPU and per-pool instance capacity across all waiting jobs and returns "
+            "target-scoped commitments and per-node pod fitting across all jobs and returns "
             "chosen, deferred, and objective. These deterministic checks are guardrails; "
             "they do not transfer final plan ownership away from you.\n\n"
             f"{self._plan_schema_section()}"
@@ -1864,7 +1713,7 @@ class KoiAgentHarness:
             "    'actions': [ <one action dict per job you decide> ],\n"
             "  }\n"
             "Action dict:\n"
-            "  {'job_id': str, 'type': <action>, 'user_id': str,\n"
+            "  {'job_id': str, 'type': <action>,\n"
             "   'ladder': [<rank>, ...],            # only for place/swap\n"
             "   'service_class': 'supported|partial|exploratory|idle_capacity_fallback',\n"
             "                                            # optional; place/swap only\n"
@@ -1886,21 +1735,21 @@ class KoiAgentHarness:
             "   'budget_ref': '<BudgetSlice id>',   # required if a BudgetBook was validated\n"
             "   'rationale': str | None}\n"
             "Rank dict (each entry of ladder):\n"
-            "  {'role': 'aggregate',     # v0: AGGREGATE ONLY - one engine does prefill+decode\n"
-            "   'rank_id': 'rank_<ULID>', # omit rank_id; Koi generates a Store-compatible ID\n"
-            "   'env': [market, cloud, region, zone, gpu_type],   # REQUIRED - launch target + ICP key\n"
-            "   'config': {instance_type, gpu_count, tp, pp, sp, cp,\n"
-            "              num_nodes_per_chain, interconnect_type},  # the ONLY config knobs you set\n"
+            "  {'placement': {'role':'aggregate', 'cluster_id':str, 'pool_id':str, 'node_type_id':str,\n"
+            "                 'rank_id':str, # optional; Koi resolves the deployment ID\n"
+            "                 'tensor_parallelism':int, 'pipeline_parallelism':int,\n"
+            "                 'max_chains':int, 'min_chains':int, 'rank_traffic_share':float},\n"
+            "   # Placement launch settings are filled from the frozen catalogs.\n"
             "   # Koi/the engine own everything else - do NOT set engine_name,\n"
             "   # engine_version, router_policy, scheduling_policy, preemption_policy,\n"
             "   # weight_dtype, kv_cache_dtype, weight_quantization_bits,\n"
             "   # prefix_cache_enabled, chunked_prefill_enabled, gpu_mem_util,\n"
             "   # kv_transfer_method, max_num_seq, max_num_batched_tokens, block_size.\n"
-            "   # Any such key you set is dropped; the engine/catalog supplies it.\n"
-            "   'n_replicas': int,       # rank DP / max endpoint count; do NOT put dp in config\n"
-            "   'rank_traffic_share': float,        # optional partial-admission traffic share\n"
-            "   'mechanism_id': 'M_...',           # defaults to the action's mechanism_id\n"
-            "   'rationale': str | None}            # optional, specific to this rank\n"
+            "   # Precision and scheduling/router policies are not Placement fields.\n"
+            "   # Koi assigns shares with size_ladder; preserve its returned placements.\n"
+            "   # min_chains is optional inside placement: 1 online, max_chains for batch.\n"
+            "   'planning': {'mechanism_id':'M_...', # defaults to the action's mechanism_id\n"
+            "                'rationale':str | None}} # optional, specific to this rank\n"
             "Plan, action, and rank rationales are independent. Koi does not copy "
             "rationales between them. An omitted rank rationale remains None.\n"
             "v0 is AGGREGATE-ONLY per rank: every rank is one full "
@@ -1916,16 +1765,12 @@ class KoiAgentHarness:
             "  defer    waiting->waiting    (no ladder)\n"
             "  terminate any->stopped       (no ladder; give up after budget/policy exhaustion)\n"
             "Every ladder rank MUST carry a unique rank_id (or let Koi auto-fill one), "
-            "MUST carry a 5-element env, and MUST resolve a "
+            "MUST carry an explicit cluster/pool/node-type Placement, and MUST resolve a "
             "mechanism_id, either on the rank or inherited from the action. "
-            "config.instance_type, gpu_count, tp, and pp are required; sp/cp default "
-            "to 1 when omitted and EP is fixed to 1. gpu_count MUST equal tp*pp. "
-            "For cloud instance pools, "
-            "config.instance_type is required when the env has multiple pools. "
-            "gpu_count is engine GPU demand, not "
-            "reserved capacity; Koi reserves and charges one full instance per "
-            "n_replicas. n_replicas is the rank's DP/max endpoint count; do not "
-            "set dp separately. Discrete on-prem GPU pools may remain GPU-granular. "
+            "One chain is PP ordered pods of TP accelerators. TP cannot span nodes; "
+            "PP pods may share nodes when they fit. Koi commits the full max_chains "
+            "footprint and uses dp=max_chains for predictions. SWAP replaces the old "
+            "commitment; it never requires old and new capacity concurrently. "
             "Jobs without a joint-chosen placement may be omitted and are auto-kept "
             "(running) or auto-deferred (waiting). Overriding a joint-chosen job still "
             "requires an explicit defer with rationale.\n"

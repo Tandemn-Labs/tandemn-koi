@@ -1,12 +1,14 @@
 """Footprint-cap and growth-swap smokes: the per-job GPU cap math, fleet
 capacity accounting, composite trimming, the observe-side traffic-share
-fallback, predicted-throughput baselines, and the joint solver's delta
+    contract, predicted-throughput baselines, and the joint solver's delta
 charge for growth swaps on a fully committed fleet."""
 
 import unittest
 from unittest.mock import patch
 
 import src.agent.tools.agent_tools as agent_tools
+from resource_fixtures import live_resources, rank, snapshot
+from resource_fixtures import rank as planned_rank
 from src.infra import deployment_x
 
 ENV = "reserved|aws|r1|z1|H100"
@@ -28,20 +30,22 @@ class PerJobGpuCapSmokeTests(unittest.TestCase):
 
 
 class FleetGpuCapacitySmokeTests(unittest.TestCase):
-    def test_totals_from_merged_pool_sources_with_free_fallback(self):
+    def test_totals_from_visible_nodes(self):
         resources = {
             "reserved|gcp|r|z|H100": {
                 "free": 24,
+                "total": 32,
                 "pools": [
                     {"free": 24, "merged_pool_sources": [{"total": 24}]},
                 ],
             },
             "reserved|gcp|r|z|A100": {
                 "free": 8,
+                "total": 8,
                 "pools": [{"free": 8}],  # no sources -> contributes free
             },
         }
-        self.assertEqual(agent_tools._fleet_gpu_capacity(resources), (32, 32))
+        self.assertEqual(agent_tools._fleet_gpu_capacity(resources), (32, 40))
 
     def test_empty_resources(self):
         self.assertEqual(agent_tools._fleet_gpu_capacity({}), (0, 0))
@@ -49,84 +53,93 @@ class FleetGpuCapacitySmokeTests(unittest.TestCase):
 
 class CapCompositeRanksSmokeTests(unittest.TestCase):
     def _rank(self, gpus: int, replicas: int) -> dict:
-        return {"config": {"gpu_count": gpus}, "n_replicas": replicas}
+        return planned_rank(
+            node="gpu", tp=gpus, minimum=replicas, maximum=replicas, mechanism_id=None
+        ).to_dict()
 
     def test_first_rank_is_shrunk_to_fit_the_cap(self):
         ranks = [self._rank(8, 5), self._rank(8, 2), self._rank(4, 2)]
         capped = agent_tools._cap_composite_ranks(ranks, 32)
-        self.assertEqual([(r["config"]["gpu_count"], r["n_replicas"]) for r in capped], [(8, 4)])
+        self.assertEqual(
+            [(r["placement"]["tensor_parallelism"], r["placement"]["max_chains"]) for r in capped],
+            [(8, 4)],
+        )
+        self.assertEqual(capped[0]["placement"]["min_chains"], 4)
 
     def test_later_ranks_fill_remaining_room(self):
         ranks = [self._rank(8, 5), self._rank(8, 2), self._rank(4, 2)]
         capped = agent_tools._cap_composite_ranks(ranks, 48)
         self.assertEqual(
-            [(r["config"]["gpu_count"], r["n_replicas"]) for r in capped],
+            [(r["placement"]["tensor_parallelism"], r["placement"]["max_chains"]) for r in capped],
             [(8, 5), (8, 1)],
         )
 
     def test_inputs_are_not_mutated(self):
         ranks = [self._rank(8, 5)]
         agent_tools._cap_composite_ranks(ranks, 16)
-        self.assertEqual(ranks[0]["n_replicas"], 5)
+        self.assertEqual(ranks[0]["placement"]["max_chains"], 5)
+        self.assertEqual(ranks[0]["placement"]["min_chains"], 5)
 
 
-class RankTrafficShareFallbackSmokeTests(unittest.TestCase):
-    def test_explicit_share_is_honored(self):
-        self.assertAlmostEqual(
-            deployment_x._rank_traffic_share({"rank_traffic_share": 0.3}, 2, 11), 0.3
+class RankTrafficShareSmokeTests(unittest.TestCase):
+    def export(self, proposed):
+        return deployment_x.build_deployment_x(
+            deployment_x.assemble_deployment_x(
+                snapshot=snapshot(), job_id="job", placement=proposed.placement
+            )
         )
 
-    def test_single_rank_defaults_to_full_share(self):
-        self.assertEqual(deployment_x._rank_traffic_share({}, 3, 3), 1.0)
+    def test_explicit_share_is_honored(self):
+        self.assertAlmostEqual(
+            self.export(rank(maximum=2, rank_traffic_share=0.3))["request_arrival_rate"], 0.3
+        )
 
-    def test_multi_rank_missing_share_falls_back_to_replica_proportion(self):
-        # koi_debug_run_v4 regression: this raised and wedged S1_OBSERVE.
-        self.assertAlmostEqual(deployment_x._rank_traffic_share({}, 2, 11), 2 / 11)
+    def test_single_rank_uses_assigned_full_share(self):
+        self.assertEqual(self.export(rank(maximum=3))["request_arrival_rate"], 1.0)
 
-    def test_degenerate_counts_fall_back_to_full_share(self):
-        self.assertEqual(deployment_x._rank_traffic_share({}, 0, 11), 1.0)
+    def test_missing_share_is_not_inferred_from_chain_count(self):
+        with self.assertRaisesRegex(ValueError, "rank_traffic_share must be assigned"):
+            self.export(rank(maximum=2, rank_traffic_share=None))
 
-
-class _FakeSnapshot:
-    def __init__(self, jobs):
-        self._jobs = jobs
-
-    def active_jobs_summary(self):
-        return self._jobs
+    def test_degenerate_counts_are_rejected_at_construction(self):
+        with self.assertRaises(ValueError):
+            rank(maximum=0)
 
 
 class PredictedActiveTpsSmokeTests(unittest.TestCase):
-    def _chain(self, tps):
-        return {
-            "chain_id": "r1_chain_x",
-            "shape_json": {"rank_id": "r1", "predicted_y": {"throughput_token_per_sec": tps}},
-        }
+    def test_sums_canonical_rank_predictions(self):
+        from resource_fixtures import observe, rank, resource_map, snapshot
 
-    def test_sums_per_chain_predicted_throughput(self):
-        snap = _FakeSnapshot(
-            [{"job_id": "j1", "current_ladder": [self._chain(100.0), self._chain(150.0)]}]
-        )
+        rm = resource_map()
+        observe(rm, "j1", rank(rank_id="r1", maximum=3))
+        observe(rm, "j1", rank(rank_id="r2", maximum=2))
+        snap = snapshot({"j1": {}}, rm=rm)
+        for rank_id, tps in (("r1", 100), ("r2", 150)):
+            snap.job_intents["j1"].ranks[rank_id].planning.predicted_y = {
+                "throughput_token_per_sec": tps
+            }
         self.assertAlmostEqual(agent_tools._predicted_active_tps(snap, "j1"), 250.0)
 
     def test_missing_predictions_return_none(self):
-        snap = _FakeSnapshot([{"job_id": "j1", "current_ladder": [{"shape_json": {}}]}])
+        from resource_fixtures import snapshot
+
+        snap = snapshot({"j1": {"status": "running"}})
         self.assertIsNone(agent_tools._predicted_active_tps(snap, "j1"))
         self.assertIsNone(agent_tools._predicted_active_tps(None, "j1"))
 
 
 def _chain_row(rank_id: str = "r1", tp: int = 8) -> dict:
     return {
-        "chain_id": f"{rank_id}_chain_x",
-        "chain_status": "running",
-        "shape_json": {
-            "rank_id": rank_id,
-            "env": ENV.split("|"),
-            "instance_type": "p5",
-            "gpu_count": tp,
-            "count": tp,
-            "tp": tp,
-            "pp": 1,
-        },
+        "placement": planned_rank(
+            cluster=ENV,
+            node="p5",
+            tp=tp,
+            rank_id=rank_id,
+            mechanism_id=None,
+        ).placement.to_dict(),
+        "observed_chains": 1,
+        "bound_chains": 1,
+        "chain_ids": [f"{rank_id}_chain_x"],
     }
 
 
@@ -136,12 +149,14 @@ def _growth_swap(job_id: str, replicas: int, tagged: bool = True) -> dict:
         "type": "swap",
         "rehabilitation_status": None,
         "ladder": [
-            {
-                "role": "aggregate",
-                "env": ENV.split("|"),
-                "config": {"instance_type": "p5", "gpu_count": 8, "tp": 8, "pp": 1},
-                "n_replicas": replicas,
-            }
+            planned_rank(
+                cluster=ENV,
+                node="p5",
+                tp=8,
+                maximum=replicas,
+                minimum=replicas,
+                mechanism_id=None,
+            ).to_dict()
         ],
         "target_tps": 100.0,
         "achieved_tps": 90.0,
@@ -164,7 +179,15 @@ def _growth_swap(job_id: str, replicas: int, tagged: bool = True) -> dict:
 
 def _joint(candidates, free_instances=0, free_gpus=0, actives=()):
     resources = {ENV: {"free": free_gpus, "gpu_type": "H100"}}
-    specs = {ENV: {"p5": {"gpus_per_instance": 8, "free_instances": free_instances}}}
+    specs = {
+        ENV: {
+            "p5": {
+                "gpus_per_instance": 8,
+                "free_instances": free_instances,
+                "total_instances": free_instances + 2,
+            }
+        }
+    }
     slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: 2})()
     with (
         patch.object(agent_tools._CTX, "resource_map", object()),
@@ -174,6 +197,7 @@ def _joint(candidates, free_instances=0, free_gpus=0, actives=()):
         patch.object(agent_tools, "get_pending_jobs", return_value=[]),
         patch.object(agent_tools, "get_priority", return_value=[]),
         patch.object(agent_tools, "get_active_jobs", return_value=list(actives)),
+        live_resources(resources, specs, candidates),
     ):
         return agent_tools.jointly_select_placements(candidates)
 
@@ -187,7 +211,19 @@ class GrowthSwapJointSmokeTests(unittest.TestCase):
         return {
             "job_id": "busy",
             "status": "running",
-            "current_ladder": [_chain_row(), _chain_row()],
+            "ranks": [
+                {
+                    **_chain_row(),
+                    "placement": {
+                        **_chain_row()["placement"],
+                        "max_chains": 2,
+                        "min_chains": 2,
+                    },
+                    "observed_chains": 2,
+                    "bound_chains": 2,
+                    "chain_ids": ["r1_chain_0", "r1_chain_1"],
+                }
+            ],
         }
 
     def test_growth_swap_charged_only_the_delta(self):
@@ -198,14 +234,14 @@ class GrowthSwapJointSmokeTests(unittest.TestCase):
         self.assertEqual(len(chosen), 1)
         self.assertTrue(chosen[0].get("growth_swap"))
 
-    def test_untagged_swap_pays_full_footprint_and_is_dropped(self):
+    def test_untagged_swap_also_replaces_its_own_commitment(self):
         result = _joint(
             [_growth_swap("busy", 3, tagged=False)],
             free_instances=1,
             free_gpus=8,
             actives=[self._active()],
         )
-        self.assertEqual([c.get("job_id") for c in result["chosen"]], [])
+        self.assertEqual([c.get("job_id") for c in result["chosen"]], ["busy"])
 
 
 if __name__ == "__main__":

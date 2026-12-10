@@ -1,576 +1,494 @@
-"""Build rank-level deployment X from Store snapshots and hardware catalog.
-
-Telemetry owns runtime V/Y. This module owns deployment-time X and is strict:
-missing rank identity, mixed replica shapes, missing resources, or missing
-hardware facts are contract errors rather than values to guess.
-"""
+"""Compile deployment X from a proposed Placement and one frozen global snapshot."""
 
 from __future__ import annotations
 
-import logging
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from src.config.policy import load_config_policy
-from src.core.models import EnvLabel
+from pydantic import BaseModel, ConfigDict
+from src.api.schemas import JobEngineArguments, JobIntent, JobSpec, JobSubmission
+from src.core.models import PLACEMENT_LAUNCH_FIELDS, Placement
+from src.infra.resource_map import _MARKETS, GlobalPlanningSnapshot
+from tdcp import resource_map_pb2
+
+type XValue = str | int | float | bool
+type XFeatures = dict[str, XValue]
+
+
+class ModelArchitecture(BaseModel):
+    """Captured model-catalog facts, excluding engine defaults and bookkeeping."""
+
+    model_config = ConfigDict(frozen=True, strict=True, allow_inf_nan=False)
+
+    model_params_b: float | None = None
+    model_size_gb: float | None = None
+    num_hidden_layers: int | None = None
+    hidden_size: int | None = None
+    num_attn_heads: int | None = None
+    num_kv_heads: int | None = None
+    attn_heads_per_kv_head: float | None = None
+    intermediate_size: int | None = None
+    max_pos_embeddings: int | None = None
+    vocab_size: int | None = None
+    is_moe: bool | None = None
+    num_routed_experts: int | None = None
+    num_active_experts: int | None = None
+    weight_dtype: str | None = None
+    weight_quantization_method: str | None = None
+    weight_quantization_bits: int | None = None
+    sliding_window_size: int | None = None
+    min_chain_warmup_time: float | None = None
+
+
+# TODO (hetarth) - these fields NEED to exist in the hardware catalog
+# which has been left unchanged, so we can keep it unchanged
+class GpuHardware(BaseModel):
+    """Specifications of the selected accelerator, when reported."""
+
+    model_config = ConfigDict(frozen=True, strict=True, allow_inf_nan=False)
+
+    memory_mib_each: float | None = None
+    gpu_bandwidth_gbps: float | None = None
+    gpu_tflops_fp16: float | None = None
+    cuda_compute_capability: str | float | None = None
+    gpu_generation: str | None = None
+    nvlink_bandwidth_gbps: float | None = None
+    pcie_bandwidth_gbps: float | None = None
+    gpu_watts: float | None = None
+
+
+class NetworkCard(BaseModel):
+    """The network-card fact used by the existing bandwidth estimate."""
+
+    model_config = ConfigDict(frozen=True, strict=True, allow_inf_nan=False)
+
+    peak_bandwidth_gbps: float | None = None
+
+
+@dataclass(frozen=True)
+class InstanceHardware:
+    gpu: GpuHardware
+    network_cards: tuple[NetworkCard, ...]
+
+
+@dataclass(frozen=True)
+class DeploymentX:
+    """One resolved rank and its workload context from a single planning snapshot."""
+
+    job: JobSubmission
+    placement: Placement
+    model: ModelArchitecture
+    cluster: resource_map_pb2.ClusterIdentity
+    node: resource_map_pb2.NodeType
+    fabric: resource_map_pb2.Fabric | None
+    hardware: InstanceHardware
+
+
+def assemble_deployment_x(
+    *, snapshot: GlobalPlanningSnapshot, job_id: str, placement: Placement
+) -> DeploymentX:
+    """Select captured inputs without resolving settings or evaluating a deployment."""
+    record = snapshot.get_job_detail(job_id).job
+    intent = JobIntent.model_validate(
+        _without_missing_values(
+            {
+                "target_p99_ttft_ms": record.get("target_p99_ttft_ms"),
+                "target_p99_tpot_ms": record.get("target_p99_tpot_ms"),
+                "deadline_hrs": record.get("deadline_hrs"),
+                "isl_token_avg": record.get("isl_token_avg"),
+                "isl_token_min": record.get("isl_token_min"),
+                "isl_token_max": record.get("isl_token_max"),
+                "isl_distribution_type": record.get("isl_distribution_type"),
+                "osl_token_avg": record.get("osl_token_avg"),
+                "osl_token_min": record.get("osl_token_min"),
+                "osl_token_max": record.get("osl_token_max"),
+                "osl_distribution_type": record.get("osl_distribution_type"),
+                "request_arrival_rate": record.get("request_arrival_rate"),
+                "max_concurrent_streaming": record.get("max_concurrent_streaming"),
+                "request_arrival_pattern": record.get("request_arrival_pattern"),
+                "peak_to_mean_ratio": record.get("peak_to_mean_ratio"),
+                "workload_prefix_concentration": record.get("workload_prefix_concentration"),
+                "multi_turn_ratio": record.get("multi_turn_ratio"),
+                "shared_prefix_length_avg": record.get("shared_prefix_length_avg"),
+                "is_session_affinity": record.get("is_session_affinity"),
+                "total_token_budget": record.get("total_token_budget"),
+                "priority_class": record.get("priority_class"),
+                "scheduling_policy": record.get("scheduling_policy"),
+                "router_policy": record.get("router_policy"),
+            }
+        )
+    )
+    job = JobSubmission(
+        kind=record["kind"],
+        spec=JobSpec(
+            model_id=record["model_id"],
+            job_intent=intent,
+            engine_config=(
+                JobEngineArguments(extra_args=record["extra_args"])
+                if record.get("extra_args") is not None
+                else None
+            ),
+        ),
+    )
+    cluster = snapshot.get_cluster(placement.cluster_id)
+    node = snapshot.get_node_type(*placement.target)
+    if placement.tensor_parallelism > node.accelerators_per_node:
+        raise ValueError("TP accelerators must fit on one node")
+    provider = snapshot.hardware_catalog.get(cluster.cluster.provider) or {}
+    region: dict[str, Any] = next(
+        (
+            region
+            for region in provider.get("regions") or []
+            if region["region"] == cluster.cluster.region
+        ),
+        {},
+    )
+    instance: dict[str, Any] = next(
+        (
+            instance
+            for instance in region.get("instance_types") or []
+            if instance["instance_type"] == node.instance_type
+        ),
+        {},
+    )
+    accelerator: dict[str, Any] = next(
+        (
+            gpu
+            for gpu in instance.get("accelerators") or []
+            if gpu.get("kind") == "gpu"
+            and _gpu_name(node.accelerator_model)
+            in {_gpu_name(gpu.get("name")), _gpu_name(gpu.get("canonical_gpu_name"))}
+        ),
+        {},
+    )
+    return DeploymentX(
+        job=job,
+        placement=placement,
+        model=ModelArchitecture.model_validate(
+            _without_missing_values(snapshot.model_catalogs.get(job.spec.model_id) or {})
+        ),
+        cluster=cluster.cluster,
+        node=node,
+        fabric=next((fabric for fabric in cluster.fabrics if fabric.id == node.fabric_id), None),
+        hardware=InstanceHardware(
+            gpu=GpuHardware.model_validate(_without_missing_values(accelerator)),
+            network_cards=tuple(
+                NetworkCard.model_validate(_without_missing_values(card))
+                for card in (instance.get("network") or {}).get("network_cards") or []
+            ),
+        ),
+    )
+
+
+def _ratio(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None:
+        return None
+    if denominator == 0:
+        raise ValueError("cannot calculate a ratio with a zero denominator")
+    return numerator / denominator
+
+
+def build_deployment_x(x: DeploymentX) -> XFeatures:
+    """Export explicit scalar facts; do not fetch data, choose settings, or mutate X."""
+    workload = x.job.spec.job_intent
+    placement, model, node, gpu = x.placement, x.model, x.node, x.hardware.gpu
+    share = placement.rank_traffic_share
+    if (
+        isinstance(share, bool)
+        or not isinstance(share, int | float)
+        or not math.isfinite(share)
+        or not 0 < share <= 1
+    ):
+        raise ValueError("rank_traffic_share must be assigned, finite and in (0, 1]")
+
+    head_ratio = _ratio(model.num_attn_heads, model.num_kv_heads)
+    internode_bandwidth = max(
+        (
+            card.peak_bandwidth_gbps
+            for card in x.hardware.network_cards
+            if card.peak_bandwidth_gbps is not None
+        ),
+        default=None,
+    )
+    interconnect_type = node.intra_node_interconnect
+    if x.fabric is not None:
+        interconnect_type = x.fabric.transport
+        if x.fabric.HasField("bandwidth_per_node_bps"):
+            internode_bandwidth = x.fabric.bandwidth_per_node_bps / 1e9
+    pods_per_node = node.accelerators_per_node // placement.tensor_parallelism
+    values = {
+        "model_id": x.job.spec.model_id,
+        # TODO (hetarth) - code smell, why is type and kind the same?  huh?
+        "type": x.job.kind,
+        "workload_type": x.job.kind,
+        "model_params_b": model.model_params_b,
+        "model_size_gb": model.model_size_gb,
+        "num_hidden_layers": model.num_hidden_layers,
+        "hidden_size": model.hidden_size,
+        "num_attn_heads": model.num_attn_heads,
+        "num_kv_heads": model.num_kv_heads,
+        "attn_heads_per_kv_head": (
+            head_ratio if head_ratio is not None else model.attn_heads_per_kv_head
+        ),
+        "intermediate_size": model.intermediate_size,
+        "max_pos_embeddings": model.max_pos_embeddings,
+        "vocab_size": model.vocab_size,
+        "is_moe": model.is_moe,
+        "num_routed_experts": model.num_routed_experts,
+        "num_active_experts": model.num_active_experts,
+        "sliding_window_size": model.sliding_window_size,
+        "min_chain_warmup_time": model.min_chain_warmup_time,
+        "weight_dtype": model.weight_dtype,
+        "weight_quantization_method": model.weight_quantization_method,
+        "weight_quantization_bits": model.weight_quantization_bits,
+        "cloud": x.cluster.provider or None,
+        "region": x.cluster.region or None,
+        "zone": node.zone or None,
+        "market": (
+            _MARKETS[node.availability_model]
+            if node.availability_model != resource_map_pb2.AVAILABILITY_MODEL_UNSPECIFIED
+            else None
+        ),
+        "gpu_type": node.accelerator_model or None,
+        "instance_type": node.instance_type or None,
+        "interconnect_type": interconnect_type or None,
+        # TODO: definition of price per hour should be reasoned correctly - per node or per resource?
+        "price_per_hour": float(node.price_per_node_hour) if node.price_per_node_hour else None,
+        "tp": placement.tensor_parallelism,
+        "pp": placement.pipeline_parallelism,
+        "dp": placement.max_chains,
+        "gpu_count": placement.gpus_per_chain(),
+        "gpu_per_node": node.accelerators_per_node,
+        "num_nodes_per_chain": math.ceil(placement.pipeline_parallelism / pods_per_node),
+        "sp": 1,
+        "cp": 1,
+        "ep": 1,
+        "pd_enabled": False,
+        "prefill_worker_count": 0,
+        "decode_worker_count": 0,
+        "gpu_mem_gb": gpu.memory_mib_each / 1024 if gpu.memory_mib_each is not None else None,
+        "gpu_bandwidth_gbps": gpu.gpu_bandwidth_gbps,
+        "gpu_tflops_fp16": gpu.gpu_tflops_fp16,
+        "cuda_compute_capability": gpu.cuda_compute_capability,
+        "gpu_generation": gpu.gpu_generation,
+        "nvlink_bandwidth_gbps": gpu.nvlink_bandwidth_gbps,
+        "pcie_bandwidth_gbps": gpu.pcie_bandwidth_gbps,
+        "gpu_watts": gpu.gpu_watts,
+        "internode_bandwidth_gbps": internode_bandwidth,
+        "bandwidth_per_param": _ratio(gpu.gpu_bandwidth_gbps, model.model_params_b),
+        "flops_per_param": _ratio(gpu.gpu_tflops_fp16, model.model_params_b),
+        "engine_name": placement.engine_name,
+        "engine_version": placement.engine_version,
+        "inference_framework": placement.inference_framework,
+        "moe_expert_parallelism": placement.moe_expert_parallelism,
+        "moe_tensor_parallelism": placement.moe_tensor_parallelism,
+        "max_model_len": placement.max_model_len,
+        "gpu_mem_util": placement.gpu_mem_util,
+        "max_num_seq": placement.max_num_seq,
+        "max_num_batched_tokens": placement.max_num_batched_tokens,
+        "block_size": placement.block_size,
+        "kv_cache_dtype": placement.kv_cache_dtype,
+        "attn_backend": placement.attn_backend,
+        "activation_quantization_method": placement.activation_quantization_method,
+        "activation_dtype": placement.activation_dtype,
+        "prefix_cache_enabled": placement.prefix_cache_enabled,
+        "chunked_prefill_enabled": placement.chunked_prefill_enabled,
+        "lmcache_enabled": placement.lmcache_enabled,
+        "spec_decoding_enabled": placement.spec_decoding_enabled,
+        "draft_model_id": placement.draft_model_id,
+        "spec_decoding_method": placement.spec_decoding_method,
+        "num_speculative_tokens": placement.num_speculative_tokens,
+        "spec_acceptance_threshold": placement.spec_acceptance_threshold,
+        "cuda_graph_enabled": placement.cuda_graph_enabled,
+        "torch_compile_enabled": placement.torch_compile_enabled,
+        "preemption_policy": placement.preemption_policy,
+        "kv_transfer_method": placement.kv_transfer_method,
+        "chunk_size": placement.chunk_size,
+        "max_chunked_steps_per_request": placement.max_chunked_steps_per_request,
+    }
+    workload_values = {
+        "target_p99_ttft_ms": workload.target_p99_ttft_ms,
+        "target_p99_tpot_ms": workload.target_p99_tpot_ms,
+        "deadline_hrs": workload.deadline_hrs,
+        "isl_token_avg": workload.isl_token_avg,
+        "isl_token_min": workload.isl_token_min,
+        "isl_token_max": workload.isl_token_max,
+        "isl_distribution_type": workload.isl_distribution_type,
+        "osl_token_avg": workload.osl_token_avg,
+        "osl_token_min": workload.osl_token_min,
+        "osl_token_max": workload.osl_token_max,
+        "osl_distribution_type": workload.osl_distribution_type,
+        "request_arrival_rate": (
+            workload.request_arrival_rate * share
+            if workload.request_arrival_rate is not None
+            else None
+        ),
+        "max_concurrent_streaming": workload.max_concurrent_streaming,
+        "request_arrival_pattern": workload.request_arrival_pattern,
+        "peak_to_mean_ratio": workload.peak_to_mean_ratio,
+        "workload_prefix_concentration": workload.workload_prefix_concentration,
+        "multi_turn_ratio": workload.multi_turn_ratio,
+        "shared_prefix_length_avg": workload.shared_prefix_length_avg,
+        "is_session_affinity": workload.is_session_affinity,
+        "total_token_budget": workload.total_token_budget * share,
+        "priority_class": workload.priority_class,
+        "scheduling_policy": workload.scheduling_policy,
+        "router_policy": workload.router_policy,
+    }
+    # Reconstruction must not export request-schema defaults for unreported SQL facts.
+    values.update(
+        {
+            name: value
+            for name, value in workload_values.items()
+            if name in workload.model_fields_set
+        }
+    )
+    features: XFeatures = {}
+    for name, value in values.items():
+        if _is_missing_x_value(value):
+            continue
+        if not isinstance(value, str | int | float | bool):
+            raise ValueError(f"deployment X feature {name!r} requires a resolved scalar")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"deployment X feature {name!r} must be finite")
+        features[name] = value
+    return features
+
 
 RankKey = tuple[str, str]
-
-log = logging.getLogger(__name__)
-
-# ponytail: predictions ride in shape_json, but they are evidence inputs, not X.
-_X_SKIP = {
-    "env",
-    "rank_id",
-    "replica_index",
-    "mechanism_id",
-    "rationale",
-    "predicted_y",
-    "predicted_v",
-    "prediction_lineage",
-}
-_LOAD_FIELDS = ("request_arrival_rate", "total_token_budget")
-_MODEL_IDENTITY_FIELDS = {"model_id", "updated_at"}
+# TODO (hetarth): what are these needed for?
 _PER_GPU_MODEL_FIELDS = {"max_num_seq", "max_num_batched_tokens", "block_size", "kv_cache_dtype"}
-_LAUNCH_CONFIG_FIELDS = frozenset(
-    {
-        "engine_name",
-        "engine_version",
-        "max_num_seq",
-        "max_num_batched_tokens",
-        "gpu_mem_util",
-        "max_model_len",
-        "block_size",
-        "kv_cache_dtype",
-        "weight_dtype",
-        "activation_dtype",
-        "weight_quantization_method",
-        "weight_quantization_bits",
-        "prefix_cache_enabled",
-        "chunked_prefill_enabled",
-        "scheduling_policy",
-        "preemption_policy",
-        "router_policy",
-    }
-)
-_GPU_FIELDS = (
-    "gpu_bandwidth_gbps",
-    "gpu_tflops_fp16",
-    "cuda_compute_capability",
-    "gpu_generation",
-    "nvlink_bandwidth_gbps",
-    "pcie_bandwidth_gbps",
-    "gpu_watts",
-)
-_GPU_NAME_ALIASES = {
-    "MI300": "MI300X",
-    "MI300-X": "MI300X",
-    # ponytail: local Store/catalog bridge; centralize GPU identity if aliases expand.
-    "RTX-PRO-6000": "RTXPRO6000",
-    "RTX-PRO-6000-BSE": "RTXPRO6000",
-    "RTX PRO 6000": "RTXPRO6000",
-}
-_ALIASES = {
-    "deadline_hrs": ("deadline_hrs", "deadline_hours"),
-    "isl_token_avg": ("isl_token_avg", "input_len_tokens_avg"),
-    "isl_token_min": ("isl_token_min", "input_len_tokens_min"),
-    "isl_token_max": ("isl_token_max", "input_len_tokens_max"),
-    "osl_token_avg": ("osl_token_avg", "output_len_tokens_avg"),
-    "osl_token_min": ("osl_token_min", "output_len_tokens_min"),
-    "osl_token_max": ("osl_token_max", "output_len_tokens_max"),
-}
-_USER_JOB_X = {
-    "model_id",
-    "type",
-    "workload_type",
-    "isl_token_avg",
-    "isl_token_min",
-    "isl_token_max",
-    "isl_distribution_type",
-    "osl_token_avg",
-    "osl_token_min",
-    "osl_token_max",
-    "osl_distribution_type",
-    "pd_ratio",
-    "request_arrival_rate",
-    "request_arrival_pattern",
-    "peak_to_mean_ratio",
-    "workload_prefix_concentration",
-    "multi_turn_ratio",
-    "multi_turn_avg_turns",
-    "shared_prefix_length_avg",
-    "is_session_affinity",
-    "total_token_budget",
-    "deadline_hrs",
-    "target_p99_ttft_ms",
-    "target_p99_tpot_ms",
-    "priority_class",
-    "max_concurrent_streaming",
-    *(alias for aliases in _ALIASES.values() for alias in aliases),
-}
-
-
-@dataclass
-class RankDeployment:
-    """Deployment X for one homogeneous rank of chain replicas."""
-
-    job_id: str
-    rank_id: str
-    env_label: EnvLabel
-    x: dict[str, object]
-    v_predicted: dict[str, float]
-    y_predicted: dict[str, float]
-    prediction_lineage: dict | None = None
 
 
 @dataclass
 class DeploymentXIndex:
-    """Lookup table from telemetry rank identity to deployment X."""
+    by_rank: dict[RankKey, XFeatures]
 
-    by_rank: dict[RankKey, RankDeployment]
-
-    def resolve(self, job_id: str, rank_id: str | None = None) -> RankDeployment:
-        """Resolve deployment X by required ``(job_id, rank_id)``."""
+    def resolve(self, job_id: str, rank_id: str | None = None) -> XFeatures:
         if rank_id is None:
             raise ValueError("rank_id is required to resolve deployment X")
-        key = (str(job_id), str(rank_id))
-        if key not in self.by_rank:
-            raise KeyError(f"deployment X missing for job_id={key[0]!r}, rank_id={key[1]!r}")
-        return self.by_rank[key]
+        return self.by_rank[(job_id, rank_id)]
 
 
-def build_deployment_x_index(
-    snapshot: Any,
-    *,
-    hardware_catalog: dict[str, Any],
-    model_catalogs: dict[str, dict[str, Any]],
-    x_fields: list[str] | tuple[str, ...],
-) -> DeploymentXIndex:
-    """Return the rank-level X index consumed by S2 evidence creation."""
+def build_deployment_x_index(snapshot, *, x_fields) -> DeploymentXIndex:
     if not x_fields:
         raise ValueError("candidate graph X fields are required")
-
-    active_jobs = list(snapshot.active_jobs_summary())
-    if not any(job.get("active_chains") for job in active_jobs):
-        return DeploymentXIndex({})
-    if not hardware_catalog:
-        raise ValueError("hardware catalog is required to build deployment X")
-
-    resources = dict(snapshot.resources_summary())
-    catalog = _catalog_by_instance(hardware_catalog)
-    by_rank: dict[RankKey, RankDeployment] = {}
-
-    for job in active_jobs:
-        job_id = str(job["job_id"])
-        groups = _groups_by_rank(job["active_chains"])
-        total_replicas = sum(len(chains) for chains in groups.values())
-        for rank_id, chains in groups.items():
-            by_rank[(job_id, rank_id)] = _rank_deployment(
-                job=job,
-                job_id=job_id,
-                rank_id=rank_id,
-                chains=chains,
-                total_replicas=total_replicas,
-                resources=resources,
-                catalog=catalog,
-                model_catalogs=model_catalogs,
-                x_fields=x_fields,
+    by_rank: dict[RankKey, XFeatures] = {}
+    for jid, job in snapshot.job_intents.items():
+        ranks = [view for view in job.ranks.values() if view.resource_state is not None]
+        for rank in ranks:
+            if not rank.placement.rank_id:
+                raise ValueError("observed rank requires rank_id")
+            by_rank[(jid, rank.placement.rank_id)] = build_deployment_x(
+                assemble_deployment_x(snapshot=snapshot, job_id=jid, placement=rank.placement)
             )
     return DeploymentXIndex(by_rank)
 
 
-def build_rank_x(
-    *,
-    job_values: dict[str, Any],
-    shape: dict[str, Any],
-    env: EnvLabel,
-    resources: dict[str, Any],
-    hardware_catalog: dict[str, Any],
-    model_catalog: dict[str, Any],
-    replica_count: int,
-    total_replicas: int | None = None,
-) -> dict[str, Any]:
-    """Build one rank's unprojected X from the same sources S2 uses."""
-    return _rank_x(
-        job_values=job_values,
-        shape=shape,
-        env=env,
-        resources=resources,
-        catalog=_catalog_by_instance(hardware_catalog),
-        model_catalog=model_catalog,
-        replica_count=replica_count,
-        total_replicas=total_replicas or replica_count,
+# TODO (hetarth) - this will move around when we choose to add / remove stuff from catalog
+# and dump them into the hands of the agent to plan for
+def materialize_placement(
+    *, snapshot: GlobalPlanningSnapshot, job_id: str, placement: Placement
+) -> Placement:
+    """Resolve a proposal's launch defaults before it is evaluated or submitted."""
+    job = snapshot.get_job_detail(job_id).job
+    architecture = _without_missing_values(snapshot.model_catalogs.get(job["model_id"]) or {})
+    catalog = (
+        snapshot.model_catalog(job["model_id"], placement.engine_name)
+        if architecture.get("engine_defaults")
+        else architecture
     )
+    node = snapshot.get_node_type(*placement.target)
+    settings = materialize_launch_config(catalog, node.accelerator_model)
+    settings.update(placement.launch_config())
+    settings.setdefault("extra_args", job.get("extra_args"))
+    settings.setdefault("misc_kubernetes_labels", job.get("misc_kubernetes_labels"))
+    return replace(placement, **settings)
 
 
-def _groups_by_rank(chains: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Group chain replicas by explicit rank id."""
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for chain in chains:
-        shape = dict(chain["shape_json"])
-        rank_id = shape.get("rank_id")
-        if not rank_id:
-            raise ValueError(f"chain {chain.get('chain_id')!r} missing rank_id")
-        groups.setdefault(str(rank_id), []).append(chain)
-    return groups
-
-
-def _rank_deployment(
-    *,
-    job: dict[str, Any],
-    job_id: str,
-    rank_id: str,
-    chains: list[dict[str, Any]],
-    total_replicas: int,
-    resources: dict[str, Any],
-    catalog: dict[tuple[str, str, str], dict[str, Any]],
-    model_catalogs: dict[str, dict[str, Any]],
-    x_fields: list[str] | tuple[str, ...],
-) -> RankDeployment:
-    """Assemble, enrich, derive, and filter X for one rank."""
-    shape = dict(chains[0]["shape_json"])
-    env = _env(chains[0])
-    replica_count = len(chains)
-    for chain in chains[1:]:
-        if _env(chain) != env:
-            raise ValueError(f"rank {rank_id!r} has mixed env labels")
-
-    job_values = _job_x(job)
-    model_id = _model_id(job_values, shape)
-    x = _rank_x(
-        job_values=job_values,
-        shape=shape,
-        env=env,
-        resources=resources,
-        catalog=catalog,
-        model_catalog=model_catalogs[model_id],
-        replica_count=replica_count,
-        total_replicas=total_replicas,
-    )
-
-    projected_x = _project_x(x, x_fields)
-    workload_type = job_values.get("workload_type") or job_values.get("type") or job.get("kind")
-    if workload_type is not None:
-        projected_x["workload_type"] = str(workload_type).lower()
-    return RankDeployment(
-        job_id=job_id,
-        rank_id=rank_id,
-        env_label=env,
-        x=projected_x,
-        v_predicted={
-            name: value
-            for name, value in dict(shape.get("predicted_v") or {}).items()
-            if value is not None
-        },
-        y_predicted={
-            name: value
-            for name, value in dict(shape.get("predicted_y") or {}).items()
-            if value is not None
-        },
-        prediction_lineage=dict(shape.get("prediction_lineage") or {}) or None,
-    )
-
-
-def _rank_x(
-    *,
-    job_values: dict[str, Any],
-    shape: dict[str, Any],
-    env: EnvLabel,
-    resources: dict[str, Any],
-    catalog: dict[tuple[str, str, str], dict[str, Any]],
-    model_catalog: dict[str, Any],
-    replica_count: int,
-    total_replicas: int,
-) -> dict[str, Any]:
-    catalog_x = _model_catalog_x(model_catalog, env[4])
-    x: dict[str, Any] = {
-        **_available_x(catalog_x),
-        **_available_x(job_values),
-        **_available_x({key: value for key, value in shape.items() if key not in _X_SKIP}),
-    }
-    x["market"] = env[0]
-    x["cloud"] = env[1]
-    x["region"] = env[2]
-    x["gpu_type"] = env[4]
-    x.setdefault("sp", 1)
-    x.setdefault("ep", 1)
-    x.setdefault("cp", 1)
-    x["dp"] = replica_count
-    x["prefill_worker_count"] = 0
-    x["decode_worker_count"] = 0
-
-    pool = _resource_pool(resources, env, str(x["instance_type"]))
-    x["interconnect_type"] = pool["fabric_type"]
-
-    hardware = catalog[(env[1], env[2], str(x["instance_type"]))]
-    x.update(_hardware_x(hardware, env[4]))
-    _derive_x(x)
-    _allocate_load_x(x, job_values, shape, replica_count, total_replicas)
-    return x
-
-
-def _job_x(job: dict[str, Any]) -> dict[str, Any]:
-    """Flatten job spec/profile fields that can contribute to X."""
-    spec = dict(job.get("spec_json") or {})
-    values: dict[str, Any] = {}
-    for source in (spec, spec.get("features"), spec.get("job_features"), job.get("job_features")):
-        if isinstance(source, dict):
-            values.update({key: value for key, value in source.items() if key in _USER_JOB_X})
-            for nested in ("model_profile", "model_config", "workload_profile", "slo"):
-                if isinstance(source.get(nested), dict):
-                    values.update(
-                        {key: value for key, value in source[nested].items() if key in _USER_JOB_X}
-                    )
-    for canonical, aliases in _ALIASES.items():  # this is just aliasing the names
-        for alias in aliases:
-            if alias in values:
-                values[canonical] = values[alias]
-                break
-    return values
-
-
-def _model_id(job_values: dict[str, Any], shape: dict[str, Any]) -> str:
-    for source in (shape, job_values):
-        value = source.get("model_id")
-        if value:
-            return str(value)
-    raise ValueError("model_id is required to build deployment X")
-
-
-def _model_catalog_x(catalog: dict[str, Any], gpu_type: str) -> dict[str, Any]:
+def _model_catalog_x(catalog: dict, gpu_type: str) -> dict:
     return {
         key: _per_gpu_model_value(value, gpu_type, key) if key in _PER_GPU_MODEL_FIELDS else value
         for key, value in catalog.items()
-        if key not in _MODEL_IDENTITY_FIELDS
+        if key not in {"engine_defaults", "updated_at"}
     }
 
 
-def materialize_launch_config(catalog: dict[str, Any], gpu_type: str) -> dict[str, Any]:
-    """Return launch settings resolved for one GPU type and its policy."""
+def materialize_launch_config(catalog: dict, gpu_type: str) -> dict:
+    """
+    Resolve catalog-owned engine settings for the chosen GPU.
+
+    Koi's agent chooses the placement: where to run, TP/PP, and chain
+    counts. This function supplies engine settings the agent does not
+    choose, such as engine_name, max_model_len, and gpu_mem_util.
+
+    Including these settings in the deployment intent lets the operator
+    launch with the same defaults Koi used for prediction. They also
+    provide deployment context for Koi's learning.
+
+    Precision and job policies are read from their sources, not copied into Placement.
+    """
+    if catalog.get("pd_enabled"):
+        raise ValueError("unsupported pod layout: prefill/decode disaggregation is disabled")
     resolved = _model_catalog_x(catalog, gpu_type)
     config = {
         key: value
         for key, value in resolved.items()
-        if key in _LAUNCH_CONFIG_FIELDS and not _is_missing_x_value(value)
+        if key in PLACEMENT_LAUNCH_FIELDS and not _is_missing_x_value(value)
     }
-    rule = load_config_policy().rule_for(gpu_type, str(catalog.get("model_id") or ""))
-    if (
-        rule is not None
-        and rule.precision == "bf16"
-        and str(config.get("weight_quantization_method") or "none").lower() == "none"
-        and str(config.get("weight_dtype") or "").lower() in {"float16", "fp16"}
-    ):
-        config["weight_dtype"] = "bfloat16"
     return config
 
 
-def _per_gpu_model_value(value: Any, gpu_type: str, field: str) -> Any:
+# TODO (hetarth): these helper functions were added due to the old GPU names and
+# dictionaries. Revisit after db is fully migrated
+def _per_gpu_model_value(value, gpu_type, field):
     if not isinstance(value, list):
         return value
     if not value:
         return None
     for entry in value:
-        if isinstance(entry, dict) and _gpu_name(entry.get("gpu_type")) == _gpu_name(gpu_type):
+        if _gpu_name(entry.get("gpu_type")) == _gpu_name(gpu_type):
             return entry.get("value")
-    raise ValueError(f"model catalog field {field!r} missing gpu_type {gpu_type!r}")
+    return None
 
 
-def _env(chain: dict[str, Any]) -> EnvLabel:
-    """Resolve the five-part Koi environment label for a deployed chain."""
-    shape = dict(chain["shape_json"])
-    target_env = _parse_env(chain["target_node"]) if chain.get("target_node") else None
-    shape_env = _parse_env(shape["env"])
-    if target_env is not None and target_env != shape_env:
-        raise ValueError(f"chain {chain.get('chain_id')!r} has conflicting env labels")
-    return shape_env
-
-
-def _parse_env(raw: Any) -> EnvLabel:
-    """Parse a strict five-part env label."""
-    parts = (
-        raw.split("|")
-        if isinstance(raw, str)
-        else list(raw)
-        if isinstance(raw, (list, tuple))
-        else []
-    )
-    if len(parts) != 5 or any(part in (None, "") for part in parts):
-        raise ValueError(f"env label must have 5 non-empty parts, got {raw!r}")
-    return (str(parts[0]), str(parts[1]), str(parts[2]), str(parts[3]), str(parts[4]))
-
-
-def _resource_pool(resources: dict[str, Any], env: EnvLabel, instance_type: str) -> dict[str, Any]:
-    """Return the resource-map pool backing this rank."""
-    for pool in resources["|".join(env)]["pools"]:
-        if pool.get("instance_type") == instance_type:
-            return dict(pool)
-    raise ValueError(f"resource env {'|'.join(env)!r} missing instance_type {instance_type!r}")
-
-
-def _catalog_by_instance(catalog: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """Index hardware catalog entries by cloud, region, and instance type."""
-    out: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for region_catalog in catalog["regions"]:
-        cloud = region_catalog["cloud"]
-        region = region_catalog["region"]
-        for instance in region_catalog["instance_types"]:
-            instance_type = instance["instance_type"]
-            out[(str(cloud), str(region), str(instance_type))] = dict(instance)
-    return out
+def _catalog_by_instance(catalog: dict) -> dict:
+    return {
+        (cloud, region["region"], instance["instance_type"]): instance
+        for cloud, provider in catalog.items()
+        for region in provider["regions"]
+        for instance in region["instance_types"]
+    }
 
 
 def hardware_gpu_memory_gb(
-    catalog: dict[str, Any], env: EnvLabel | Sequence[str], instance_type: str
+    catalog, provider: str, region: str, instance_type: str, accelerator_model: str
 ) -> float | None:
-    """Per-GPU memory (GiB) for one pool from the hardware catalog, or None.
-
-    The same catalog value deployment X exposes as ``gpu_mem_gb``, so a memory
-    check made before a rank exists agrees with the one made on the assembled X.
-    """
     try:
-        cloud, region, gpu_type = str(env[1]), str(env[2]), str(env[4])
-        hardware = _catalog_by_instance(catalog)[(cloud, region, instance_type)]
-        return float(_gpu(hardware, gpu_type)["memory_mib_each"]) / 1024.0
-    except (KeyError, IndexError, TypeError, ValueError):
+        hardware = _catalog_by_instance(catalog)[(provider, region, instance_type)]
+        return float(_gpu(hardware, accelerator_model)["memory_mib_each"]) / 1024
+    except (KeyError, TypeError, ValueError):
         return None
 
 
-def _hardware_x(hardware: dict[str, Any], gpu_type: str) -> dict[str, object]:
-    """Return required hardware X from one catalog instance entry."""
-    gpu = _gpu(hardware, gpu_type)
-    out = {key: gpu[key] for key in _GPU_FIELDS if key in gpu and not _is_missing_x_value(gpu[key])}
-    out["gpu_mem_gb"] = float(gpu["memory_mib_each"]) / 1024.0
-    out["gpu_per_node"] = gpu["count"]
-    network_bandwidth = _network_bandwidth(hardware)
-    if network_bandwidth is not None:
-        out["internode_bandwidth_gbps"] = network_bandwidth
-    return out
-
-
-def _gpu(hardware: dict[str, Any], gpu_type: str) -> dict[str, Any]:
-    """Return the catalog GPU accelerator matching deployment GPU type."""
-    expected = _gpu_name(gpu_type)
+def _gpu(hardware, gpu_type):
     for accelerator in hardware["accelerators"]:
-        names = {
+        if accelerator.get("kind") == "gpu" and _gpu_name(gpu_type) in {
             _gpu_name(accelerator.get("name")),
             _gpu_name(accelerator.get("canonical_gpu_name")),
-        }
-        if accelerator.get("kind") == "gpu" and expected in names:
+        }:
             return dict(accelerator)
     raise ValueError(f"hardware catalog missing GPU accelerator {gpu_type!r}")
 
 
-def _gpu_name(value: object) -> str:
-    """Normalize Store and catalog GPU labels before matching them."""
-    normalized = str(value or "").upper().replace("_", "-")
-    return _GPU_NAME_ALIASES.get(normalized, normalized)
+def _gpu_name(value):
+    return str(value or "").upper().replace("_", "-")
 
 
-def _network_bandwidth(hardware: dict[str, Any]) -> float | None:
-    """Return peak network bandwidth when the catalog provides network cards."""
-    cards = hardware.get("network", {}).get("network_cards", [])
-    if not cards:
-        return None
-    return max(float(card["peak_bandwidth_gbps"]) for card in cards)
-
-
-def _derive_x(x: dict[str, Any]) -> None:
-    """Compute derived X values from already assembled source fields."""
-    _set_ratio(x, "attn_heads_per_kv_head", "num_attn_heads", "num_kv_heads")
-    _set_ratio(x, "bandwidth_per_param", "gpu_bandwidth_gbps", "model_params_b")
-    _set_ratio(x, "flops_per_param", "gpu_tflops_fp16", "model_params_b")
-    gpu_count = x["count"] if "count" in x else x["gpu_count"]
-    x["num_nodes_per_chain"] = math.ceil(float(gpu_count) / float(x["gpu_per_node"]))
-
-
-def _set_ratio(x: dict[str, Any], out: str, numerator: str, denominator: str) -> None:
-    """Set a derived ratio only when both source fields are present."""
-    top = x.get(numerator)
-    bottom = x.get(denominator)
-    if _is_missing_x_value(top) or _is_missing_x_value(bottom):
-        return
-    assert top is not None and bottom is not None
-    bottom = float(bottom)
-    if bottom == 0.0:
-        raise ValueError(f"cannot derive {out}: {denominator} is zero")
-    x[out] = float(top) / bottom
-
-
-def _allocate_load_x(
-    x: dict[str, Any],
-    job_values: dict[str, Any],
-    shape: dict[str, Any],
-    replica_count: int,
-    total_replicas: int,
-) -> None:
-    """Allocate job-level load to a rank as its FULL traffic share.
-
-    The surrogate now simulates num_workers = dp = replica_count workers and splits
-    this load across them internally (round_robin), so we must pass the rank's whole
-    offered load here and let DynoSim divide it. Dividing by replica_count here too
-    made the simulator see load/replica_count^2 per worker -> queueing/latency were
-    under-predicted by the replica factor. size_ladder searches replica_count against
-    the surrogate's latency, so the load it hands in is already the rank's share.
-    """
-    share = _rank_traffic_share(shape, replica_count, total_replicas)
-    for field in _LOAD_FIELDS:
-        value = job_values.get(field)
-        if not _is_missing_x_value(value):
-            assert value is not None
-            x[field] = float(value) * share
-
-
-def _rank_traffic_share(shape: dict[str, Any], replica_count: int, total_replicas: int) -> float:
-    """Return a valid explicit rank share, or the single-rank default."""
-    lineage = shape.get("prediction_lineage")
-    partial_admission = lineage.get("partial_admission") if isinstance(lineage, dict) else None
-    if (
-        total_replicas == replica_count
-        and isinstance(partial_admission, dict)
-        and partial_admission.get("mode") == "advisory"
-        and partial_admission.get("enforced") is False
-    ):
-        return 1.0
-    for key in ("rank_traffic_share", "traffic_share"):
-        value = shape.get(key)
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{key} must be finite and in (0, 1]")
-        share = float(value)
-        if not math.isfinite(share) or share <= 0.0 or share > 1.0:
-            raise ValueError(f"{key} must be finite and in (0, 1]")
-        return share
-    if total_replicas == replica_count:
-        return 1.0
-    # The launch compile keeps config knobs but drops top-level rank fields, so
-    # a deployed multi-rank shape can lack the planned share (koi_debug_run_v4:
-    # this raise wedged the whole control loop in S1_OBSERVE, 1,744 aborted
-    # ticks). Attribute load by replica proportion instead of raising -
-    # telemetry corrects the estimate as soon as it observes the deployment.
-    share = replica_count / total_replicas if 0 < replica_count <= total_replicas else 1.0
-    log.warning(
-        "multi-rank shape missing rank_traffic_share; using replica proportion "
-        "%.4f (%d of %d replicas)",
-        share,
-        replica_count,
-        total_replicas,
-    )
-    return share
-
-
-def _project_x(x: dict[str, Any], x_fields: list[str] | tuple[str, ...]) -> dict[str, object]:
-    """Keep available values from the candidate graph's X vocabulary."""
-    return {key: x[key] for key in x_fields if key in x and not _is_missing_x_value(x[key])}
-
-
-def _available_x(values: dict[str, Any]) -> dict[str, Any]:
-    """Return source values that are known rather than absent sentinels."""
+def _without_missing_values(values):
     return {key: value for key, value in values.items() if not _is_missing_x_value(value)}
 
 
-def _is_missing_x_value(value: object) -> bool:
-    """Return whether a source value represents unknown deployment X."""
+def _is_missing_x_value(value):
     return value is None or value == "NA"
