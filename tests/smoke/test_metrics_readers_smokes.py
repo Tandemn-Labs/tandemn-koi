@@ -116,7 +116,8 @@ class PrometheusReaderSmokeTests(unittest.TestCase):
         np.testing.assert_array_equal(
             result.series[0].timestamps, [START.timestamp(), END.timestamp()]
         )
-        self.assertEqual(result.warnings, ("Dropped 2 non-finite samples from a series",))
+        self.assertEqual(result.warnings, ())
+        self.assertEqual(result.sample_warnings, ("Dropped 2 non-finite samples from a series",))
 
     def test_no_data_and_all_invalid_data_remain_distinct(self):
         payload = _payload()
@@ -129,7 +130,7 @@ class PrometheusReaderSmokeTests(unittest.TestCase):
         self.assertEqual(empty.series, ())
         self.assertEqual(empty.warnings, ())
         self.assertEqual(invalid.series, ())
-        self.assertTrue(invalid.warnings)
+        self.assertTrue(invalid.sample_warnings)
 
     def test_query_errors_and_malformed_responses_are_not_empty_results(self):
         for payload in (
@@ -239,6 +240,16 @@ class PrometheusReaderSmokeTests(unittest.TestCase):
                 reader, _ = _reader(_payload(values))
                 with self.assertRaises(MetricQueryError):
                     reader.query_range("rank_query", start=START, end=END)
+
+    def test_request_bounds_are_floored_to_prometheus_milliseconds(self):
+        reader, opener = _reader(_payload([[START.timestamp(), "1"], [END.timestamp(), "2"]]))
+        offset = timedelta(microseconds=951)
+        result = reader.query_range("rank_query", start=START + offset, end=END + offset)
+
+        body = urllib.parse.parse_qs(opener.call_args.args[0].data.decode())
+        self.assertEqual(body["start"], [str(START.timestamp())])
+        self.assertEqual(body["end"], [str(END.timestamp())])
+        self.assertEqual(result.series[0].timestamps.tolist(), [START.timestamp(), END.timestamp()])
 
     def test_invalid_labels_messages_and_raw_histograms_are_rejected(self):
         for changes in (

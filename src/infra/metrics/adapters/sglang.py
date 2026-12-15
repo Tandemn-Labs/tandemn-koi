@@ -3,13 +3,12 @@
 import json
 from collections.abc import Iterable
 from datetime import datetime
-from math import isfinite
 from pathlib import Path
 from typing import ClassVar, cast
 
 from src.core.telemetry_models import ObservedV, ObservedY
 from src.infra.metrics.backends.prometheus import collect_measurements
-from src.infra.metrics.base import MetricReader, RankContext, RankObservations
+from src.infra.metrics.base import MetricReader, RankKey, RankObservations
 
 
 # TODO - Always deploy sglang using --collect-tokens-histogram argument
@@ -29,7 +28,7 @@ class SGLangAdapter:
         "prefix_cache_hit_fraction": "kvcache_hit_rate",
         "prompt_tokens_per_request": "input_length_observed",
         "generated_tokens_per_request": "output_length_observed",
-        # shortcut: these count request observations, not scheduler iterations; replace when iteration counters exist.
+        # TODO (hetarth): check whether request observations per second are a good proxy for engine iterations per second
         "prefill_observations_per_second": "prefill_iteration_counts_per_second",
         "decode_observations_per_second": "decode_itr_counts_per_second",
     }
@@ -52,22 +51,34 @@ class SGLangAdapter:
 
     def collect(
         self,
-        contexts: Iterable[RankContext],
+        ranks: Iterable[RankKey],
         *,
+        cluster_id: str,
         start: datetime,
         end: datetime,
         step_seconds: int = 10,
     ) -> dict[tuple[str, str], RankObservations]:
         """Fill supported V/Y fields and leave unreported measurements absent."""
-        contexts = list(contexts)
-        measurements, warnings, infos = collect_measurements(
-            self.reader, contexts, self.queries, start=start, end=end, step_seconds=step_seconds
+        measurements, warnings, infos, partial_queries = collect_measurements(
+            self.reader,
+            ranks,
+            self.queries,
+            cluster_id=cluster_id,
+            start=start,
+            end=end,
+            step_seconds=step_seconds,
         )
         outputs = {}
-        for context in contexts:
-            key = (context.job_id, context.rank_id)
-            samples = measurements[key]
-            output = RankObservations(warnings=warnings, infos=infos)
+        field_names = {
+            **self.V_FIELDS,
+            **{name: field for name, (field, _) in self.Y_FIELDS.items()},
+        }
+        for key, samples in measurements.items():
+            output = RankObservations(
+                warnings=warnings,
+                infos=infos,
+                partial_fields={field_names[name] for name in partial_queries},
+            )
             output.v = cast(
                 ObservedV,
                 {
@@ -91,15 +102,5 @@ class SGLangAdapter:
                 if name in samples:
                     output.timestamps[field] = samples[name].timestamps
 
-            target = context.job_features.get("target_p99_ttft_ms")
-            if (
-                not isinstance(target, bool)
-                and isinstance(target, int | float)
-                and isfinite(target)
-                and target > 0
-                and "p99_ttft_ms" in output.y
-            ):
-                output.y["slo_margin"] = (target - output.y["p99_ttft_ms"]) / target
-                output.timestamps["slo_margin"] = output.timestamps["p99_ttft_ms"]
             outputs[key] = output
         return outputs

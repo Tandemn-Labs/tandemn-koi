@@ -10,6 +10,7 @@ from itertools import pairwise
 from threading import Event, Thread
 from unittest.mock import DEFAULT, Mock, patch
 
+from src.infra.federated_telemetry import FederatedTelemetry
 from src.orchestrator import runner
 from src.orchestrator.debug_logging import DebugLogger
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
@@ -20,7 +21,17 @@ class RunnerSmokeTests(unittest.TestCase):
 
     def setUp(self):
         self.database_url = "postgresql://localhost/koi_test"
-        self.enterContext(patch.dict(runner.os.environ, {"DATABASE_URL": self.database_url}))
+        self.enterContext(
+            patch.dict(
+                runner.os.environ,
+                {
+                    "DATABASE_URL": self.database_url,
+                    "KOI_RESOURCE_MAP_ADDRESS": "127.0.0.1:50051",
+                },
+            )
+        )
+        self.channel_factory = self.enterContext(patch.object(runner.grpc, "insecure_channel"))
+        self.channel = self.channel_factory.return_value.__enter__.return_value
         self.pool_factory = self.enterContext(patch.object(runner, "postgres_pool"))
         self.pool_context = self.pool_factory.return_value
         self.pool = self.pool_context.__enter__.return_value
@@ -56,6 +67,10 @@ class RunnerSmokeTests(unittest.TestCase):
                     "user_1",
                     "--api-key",
                     "test-key",
+                    "--prometheus-url",
+                    "https://metrics.example",
+                    "--telemetry-step-sec",
+                    "15",
                     "--partial-online-admission",
                     "advisory",
                 ]
@@ -64,6 +79,7 @@ class RunnerSmokeTests(unittest.TestCase):
         mechanism_registry = object()
         confidence_service = object()
         resource_map = object()
+        stub = object()
 
         with (
             patch.object(runner.agent_tools, "configure_surrogate_call_budget"),
@@ -80,11 +96,11 @@ class RunnerSmokeTests(unittest.TestCase):
                 QuadrantValidator=DEFAULT,
                 SlowLoop=DEFAULT,
                 ResourceMapManager=DEFAULT,
-                GpuMetricStore=DEFAULT,
-                StoreTelemetry=DEFAULT,
                 Validator=DEFAULT,
+                PrometheusReader=DEFAULT,
+                init_surrogate_stack=DEFAULT,
+                KoiAgentHarness=DEFAULT,
             ) as dependencies,
-            self.assertRaisesRegex(RuntimeError, "validator wired"),
         ):
             dependencies["init_causal_graph"].return_value = (
                 candidate_graph,
@@ -92,12 +108,11 @@ class RunnerSmokeTests(unittest.TestCase):
                 confidence_service,
             )
             dependencies["ResourceMapManager"].return_value = resource_map
-            dependencies["Validator"].side_effect = RuntimeError("validator wired")
-            runner.build_runner(args, pool=self.pool)
+            built, _, _, _ = runner.build_runner(args, pool=self.pool, resource_map_stub=stub)
 
         dependencies["init_causal_graph"].assert_called_once_with(self.pool)
         dependencies["ResourceMapManager"].assert_called_once_with(
-            pool=self.pool, resource_map_stub=None
+            pool=self.pool, resource_map_stub=stub
         )
         dependencies["Validator"].assert_called_once_with(
             candidate_graph=candidate_graph,
@@ -105,15 +120,27 @@ class RunnerSmokeTests(unittest.TestCase):
             resource_map=resource_map,
             partial_online_admission_mode="advisory",
         )
+        reader = dependencies["PrometheusReader"]
+        reader.assert_called_once_with("https://metrics.example", bearer_token=None)
+        telemetry = built.telemetry
+        self.assertIsInstance(telemetry, FederatedTelemetry)
+        self.assertEqual(telemetry.sample_bucket_sec, 15)
+        self.assertEqual(
+            set(telemetry.plugins), {("engine", "vllm"), ("engine", "sglang"), ("device", "dcgm")}
+        )
+        self.assertTrue(
+            all(adapter.reader is reader.return_value for adapter in telemetry.plugins.values())
+        )
 
     def test_main_runs_next_persisted_tick(self):
         """Without --tick, the runner starts after the last assigned window."""
         captured = {}
         self.connection.execute.return_value.fetchone.return_value = {"next_tick": 42}
 
-        def build_runner(args, *, pool):
+        def build_runner(args, *, pool, resource_map_stub):
             captured["args"] = args
             captured["pool"] = pool
+            captured["stub"] = resource_map_stub
             return object(), object(), object(), object()
 
         def run_tick(tick):
@@ -142,6 +169,10 @@ class RunnerSmokeTests(unittest.TestCase):
         self.assertEqual(captured["args"].user_id, "user_1")
         self.assertEqual(captured["tick"], 42)
         self.assertIs(captured["pool"], self.pool)
+        self.channel_factory.assert_called_once_with("127.0.0.1:50051")
+        self.assertIs(captured["stub"].GetCurrGlobalRM.func, self.channel.unary_unary.return_value)
+        self.assertEqual(captured["stub"].GetCurrGlobalRM.keywords, {"timeout": 10.0})
+        self.channel_factory.return_value.__exit__.assert_called_once_with(None, None, None)
         self.pool_factory.assert_called_once_with(self.database_url)
         self.pool_context.__exit__.assert_called_once_with(None, None, None)
 
@@ -149,7 +180,7 @@ class RunnerSmokeTests(unittest.TestCase):
         """An explicit --tick skips the automatic lookup."""
         captured = {}
 
-        def build_runner(args, *, pool):
+        def build_runner(args, *, pool, resource_map_stub):
             return object(), object(), object(), object()
 
         def run_tick(tick):
@@ -279,7 +310,7 @@ class RunnerSmokeTests(unittest.TestCase):
         ):
             code = runner.main(
                 ["--ticks", "0"],
-                build_runner_fn=lambda args, pool: (tick_runner, object(), _Agent(), _LLM()),
+                build_runner_fn=lambda args, **_: (tick_runner, object(), _Agent(), _LLM()),
                 run_tick_fn=tick_runner.run_tick,
             )
 
@@ -306,7 +337,7 @@ class RunnerSmokeTests(unittest.TestCase):
         ):
             code = runner.main(
                 ["--ticks", "0"],
-                build_runner_fn=lambda args, pool: (object(), object(), _Agent(), _LLM()),
+                build_runner_fn=lambda args, **_: (object(), object(), _Agent(), _LLM()),
                 run_tick_fn=run_tick,
             )
 
@@ -633,7 +664,7 @@ class RunnerSmokeTests(unittest.TestCase):
         args = types.SimpleNamespace(user_id="user_1", api_key=None)
 
         with self.assertRaisesRegex(SystemExit, "OPENAI_API_KEY"):
-            runner.build_runner(args, pool=self.pool)
+            runner.build_runner(args, pool=self.pool, resource_map_stub=object())
 
 
 class _Context:
@@ -644,7 +675,6 @@ class _Context:
         self.state_history = [FSMState.S0_ENTER_TICK, FSMState.S7_EXIT_TICK]
         self.evidence_rows = []
         self.validated_plan = types.SimpleNamespace(actions=[])
-        self.deploy_acks = []
         self.error = None
 
 

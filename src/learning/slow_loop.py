@@ -90,7 +90,7 @@ class SlowState:
 
     regret_slope: float = 0.0
     q1_rate: float | None = None
-    observed_swap_rate: float = 0.0
+    observed_swap_rate: float | None = None
     observed_coverage: float = 0.90
 
     cusum_params_v: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -606,7 +606,7 @@ class SlowLoop:
     def slow_update_all(
         self,
         tick: int,
-        observed_swap_rate: float = 0.0,
+        observed_swap_rate: float | None = None,
         observed_coverage: float = 0.90,
         r2_gradient: dict[str, float] | None = None,
         target_overrides: dict[str, float] | None = None,
@@ -629,7 +629,7 @@ class SlowLoop:
         Args:
             tick: Current tick id (becomes self.state.tick).
             observed_swap_rate: Fraction of active jobs swapped in
-                [tick-1, tick].
+                [tick-1, tick], or None when deployment feedback is unavailable.
             observed_coverage: Fraction of recent outcomes inside the
                 DRO band.
             r2_gradient: Optional R2 Pareto-coverage gradient per objective.
@@ -652,16 +652,19 @@ class SlowLoop:
 
         slope = self.compute_regret_slope(window=W_REGRET, tick=tick)
         self.state.regret_slope = slope
-
-        self.state.observed_swap_rate = float(observed_swap_rate)
+        # TODO (hetarth): do not allow them to be none, okay? intermediate step for migration
+        self.state.observed_swap_rate = (
+            float(observed_swap_rate) if observed_swap_rate is not None else None
+        )
         self.state.observed_coverage = float(observed_coverage)
 
         self.state.beta_t = self.compute_eig_incentive_t(self.state.beta_t, slope)
         self.state.B_t = self.compute_swap_budget_t(slope)
 
-        self.state.lambda_swit = self.compute_lambda_switch(
-            self.state.lambda_swit, observed_swap_rate
-        )
+        if observed_swap_rate is not None:
+            self.state.lambda_swit = self.compute_lambda_switch(
+                self.state.lambda_swit, observed_swap_rate
+            )
 
         self.state.epsilon_dro = self.compute_radius_dro(self.state.epsilon_dro, observed_coverage)
 

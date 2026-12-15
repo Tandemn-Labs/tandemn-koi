@@ -4,11 +4,6 @@
   "language": "promql",
   "rank_labels": ["job_id", "rank_id"],
   "queries": {
-    "num_kv_blocks_mean": {
-      "expression": "group by (job_id, rank_id, num_gpu_blocks) (vllm:cache_config_info{__KOI_RANK_FILTER__})",
-      "unit": "allocated GPU KV blocks per reported configuration",
-      "aggregation": "Deduplicate equal capacities across the rank. The adapter reads num_gpu_blocks and requires one common capacity per timestamp; for homogeneous ranks this equals the mean."
-    },
     "ttft_p99_seconds": {
       "expression": "histogram_quantile(0.99, sum by (le, job_id, rank_id) (rate(vllm:time_to_first_token_seconds_bucket{__KOI_RANK_FILTER__}[5m])))",
       "unit": "seconds",

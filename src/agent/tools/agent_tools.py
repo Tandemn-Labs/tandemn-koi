@@ -128,6 +128,8 @@ from src.prediction.surrogate import (
 from src.validation.validator import rank_configuration_error
 from tdcp import resource_map_pb2
 
+# TODO (hetarth) : eventually agent will have access to telemetry as well, deferred
+
 # The ONLY knobs the planner may propose: placement (where), topology, model
 # parallelism, and the disaggregated prefill/decode worker split. Everything
 # else (engine, router, quantization, cache flags, scheduling, batch autotune)
@@ -338,7 +340,6 @@ class _ToolContext:
     candidate_graph = None
     resource_map = None
     surrogate = None
-    telemetry = None
     cusum = None
     icp = None
     quadrant_validator = None
@@ -367,7 +368,7 @@ def bind_tools(**components) -> None:
         **components: Any subset of the attribute names on _ToolContext
             (slow_loop, dro, evidence_store, mechanism_registry,
             confidence_service, candidate_graph, resource_map, surrogate,
-            telemetry, cusum, icp, quadrant_validator, eig_module,
+            cusum, icp, quadrant_validator, eig_module,
             tchebycheff_module, switchcost_module, plan_validator,
             regret_calculator, specialist_runner).
             None values are ignored so partial rebinds are safe.

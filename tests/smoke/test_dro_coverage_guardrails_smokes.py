@@ -4,7 +4,23 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from src.cost.dro import DRO
+from src.learning.slow_loop import SlowLoop
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
+
+
+def test_missing_swap_feedback_does_not_update_switch_penalty():
+    slow_loop = SlowLoop(Mock(), DRO(), Mock(), [], {})
+    slow_loop.compute_q1_rate = Mock(return_value=None)
+    slow_loop.compute_regret_slope = Mock(return_value=0.0)
+    penalty = slow_loop.state.lambda_swit
+
+    state = slow_loop.slow_update_all(tick=1, observed_swap_rate=None)
+    assert state.observed_swap_rate is None
+    assert state.lambda_swit == penalty
+
+    state = slow_loop.slow_update_all(tick=2, observed_swap_rate=0.0)
+    assert state.observed_swap_rate == 0.0
+    assert state.lambda_swit != penalty
 
 
 def _coverage_runner(dro: DRO) -> tuple[TickRunner, Mock]:
@@ -35,8 +51,7 @@ def _coverage_runner(dro: DRO) -> tuple[TickRunner, Mock]:
     runner.confidence_service = Mock()
     runner.mechanism_registry = Mock()
     runner.recalibrate_every = 0
-    runner._last_swap_count = 0
-    runner._last_active_count = 0
+    runner._last_submission_tick = None
     return runner, slow_loop
 
 
