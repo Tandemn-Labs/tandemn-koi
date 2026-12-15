@@ -151,7 +151,10 @@ OPENAI_API_KEY='...' TANDEMN_USER_ID='usr_...' \
   --rust-log warn
 ```
 
-Use `--ticks 1 --tick-interval-sec 0` for one debug tick. Koi writes validated
+Use `--ticks 1 --tick-interval-sec 1` for one debug tick. The interval must be
+positive because it also sets the length of the telemetry window saved in
+`plans`. Without `--tick`, numbering starts after the last assigned window,
+even if that tick wrote no evidence. Koi writes validated
 plans to Tandemn Store; Tandemn-System/Orca and the metrics collector are still
 separate processes.
 
@@ -175,7 +178,7 @@ export KOI_FOUNDRY_DEEPSEEK_API_KEY='...'
 .venv/bin/python -m src.orchestrator.runner \
   --model DeepSeek-V4-Pro \
   --ticks 1 \
-  --tick-interval-sec 0
+  --tick-interval-sec 1
 ```
 
 The supported model routes are `gpt-5.6-sol`, `DeepSeek-V4-Pro`, and

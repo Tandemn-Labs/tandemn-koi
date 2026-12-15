@@ -3,13 +3,18 @@
 import os
 import shutil
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import psycopg
 import pytest
+from db.postgres import postgres_pool
 from psycopg import sql
+from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
+from src.orchestrator.runner import next_tick
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("TEST_DATABASE_URL") or not shutil.which("dbmate"),
@@ -51,6 +56,35 @@ def test_concurrent_and_repeated_migrations(migration_database):
         assert first.wait(timeout=60) == 0
         assert second.wait(timeout=60) == 0
     subprocess.run(command, env=env, check=True, timeout=60)
+
+    with postgres_pool(migration_database) as pool:
+        assert next_tick(pool, None) == 1
+        runner = TickRunner.__new__(TickRunner)
+        runner._pool = pool
+        runner.tick_interval_sec = 17
+        runner.on_tick_start = None
+        runner.resource_map = Mock()
+        runner.resource_map.snapshot_resource_state.return_value.job_intents = {}
+        runner._reconcile_deployments = Mock(return_value=[])
+        runner._annotate_dead_shapes = Mock()
+
+        first = TickContext(tick=1)
+        before = datetime.now(UTC)
+        assert runner.S0(first) == FSMState.S1_OBSERVE
+        assert before <= first.telemetry_end <= datetime.now(UTC)
+        assert first.telemetry_start.tzinfo is first.telemetry_end.tzinfo is UTC
+        assert first.telemetry_end - first.telemetry_start == timedelta(seconds=17)
+
+        runner.tick_interval_sec = 30
+        retry = TickContext(tick=1)
+        assert runner.S0(retry) == FSMState.S1_OBSERVE
+        assert retry.telemetry_start == first.telemetry_start
+        assert retry.telemetry_end == first.telemetry_end
+        with pool.connection() as conn:
+            assert conn.execute("SELECT count(*) AS count FROM master_table").fetchone() == {
+                "count": 0
+            }
+        assert next_tick(pool, None) == 2
 
     with psycopg.connect(migration_database) as conn:
         assert conn.execute("SELECT version FROM schema_migrations").fetchall() == [
@@ -186,9 +220,14 @@ def test_concurrent_and_repeated_migrations(migration_database):
         assert conn.execute(
             "SELECT extra_args, misc_kubernetes_labels FROM jobs WHERE job_id = 'job-1'"
         ).fetchone() == (["--enable-prefix-caching"], ["team=serving"])
-        conn.execute("INSERT INTO plans (tick) VALUES (1), (2)")
+        insert_plan = "INSERT INTO plans (tick, telemetry_start, telemetry_end) VALUES (%s, %s, %s)"
+        conn.execute(insert_plan, (2, first.telemetry_start, first.telemetry_end))
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
-            conn.execute("INSERT INTO plans (tick) VALUES (1)")
+            conn.execute(insert_plan, (1, first.telemetry_start, first.telemetry_end))
+        with pytest.raises(psycopg.errors.NotNullViolation), conn.transaction():
+            conn.execute("INSERT INTO plans (tick) VALUES (3)")
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(insert_plan, (3, first.telemetry_end, first.telemetry_end))
         conn.execute(
             "INSERT INTO plan_actions (tick, job_id, action) "
             "VALUES (1, 'job-1', 'place'), (2, 'job-1', 'keep')"

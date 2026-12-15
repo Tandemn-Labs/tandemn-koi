@@ -91,10 +91,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="start_tick",
         type=int,
         default=None,
-        help="First tick id; default is evidence+1",
+        help="First tick id; default is one past the last tick assigned in plans",
     )
     parser.add_argument("--ticks", type=int, default=1, help="Tick count; 0 runs forever")
-    parser.add_argument("--tick-interval-sec", type=int, default=300)
+    parser.add_argument("--tick-interval-sec", type=_positive_int, default=300)
     parser.add_argument("--telemetry-window-sec", type=int, default=300)
     parser.add_argument("--openai-base-url")
     parser.add_argument(
@@ -342,11 +342,13 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub=None):
     return runner, evidence_store, agent, llm
 
 
-def next_tick(evidence_store: Any, requested_tick: int | None) -> int:
-    """Return the requested tick or the next persisted evidence tick."""
+def next_tick(pool, requested_tick: int | None) -> int:
+    """Return the requested tick or the next unassigned tick for this runner."""
     if requested_tick is not None:
         return int(requested_tick)
-    return int(evidence_store.current_tick()) + 1
+    with pool.connection() as conn:
+        row = conn.execute("SELECT COALESCE(MAX(tick), 0) + 1 AS next_tick FROM plans").fetchone()
+    return int(row["next_tick"])
 
 
 def log_tick_summary(ctx: TickContext) -> None:
@@ -439,7 +441,7 @@ def emit_run_manifest(debug_logger: DebugLogger, args: argparse.Namespace) -> No
 
 def run_ticks(
     *,
-    evidence_store: Any,
+    pool,
     agent: Any,
     llm: Any,
     requested_tick: int | None,
@@ -455,7 +457,7 @@ def run_ticks(
     if should_stop is not None and should_stop():
         return 0
 
-    tick = next_tick(evidence_store, requested_tick)
+    tick = next_tick(pool, requested_tick)
     completed = 0
     exit_code = 0
     while ticks == 0 or completed < ticks:
@@ -504,7 +506,7 @@ def main(
     previous_sigterm_handler = signal.signal(signal.SIGTERM, request_shutdown)
     try:
         with postgres_pool(database_url) as pool:
-            runner, evidence_store, agent, llm = build_runner_fn(args, pool=pool)
+            runner, _, agent, llm = build_runner_fn(args, pool=pool)
             if hasattr(runner, "should_stop"):
                 runner.should_stop = should_stop
             emit_run_manifest(debug_logger, args)
@@ -513,7 +515,7 @@ def main(
             agent_tools.bind_tools(trace_logger=debug_logger)
             fsm_states.bind_runner(runner)
             return run_ticks(
-                evidence_store=evidence_store,
+                pool=pool,
                 agent=agent,
                 llm=llm,
                 requested_tick=args.start_tick,
