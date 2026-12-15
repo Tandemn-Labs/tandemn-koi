@@ -6,15 +6,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
-from src.infra.metrics.adapters.dcgm import DCGMAdapter
 from src.infra.metrics.adapters.sglang import SGLangAdapter
-from src.infra.metrics.base import (
-    QueryResult,
-    RankContext,
-    TimeSeries,
-    adapters_for_rank,
-    load_plugins,
-)
+from src.infra.metrics.base import QueryResult, TimeSeries
 
 START = datetime(2026, 10, 16, tzinfo=UTC)
 END = START + timedelta(seconds=60)
@@ -22,8 +15,8 @@ TIMES = np.array([START.timestamp(), END.timestamp()])
 PROFILE = Path(__file__).resolve().parents[2] / "src/infra/metrics/profiles/sglang_promql.json"
 
 
-def context(job="job_1", rank="rank_1", **kwargs):
-    return RankContext(job, rank, "cluster_1", "sglang", "dcgm", **kwargs)
+def rank_key(job="job_1", rank="rank_1"):
+    return (job, rank)
 
 
 def series(values, job="job_1", rank="rank_1", timestamps=TIMES, **labels):
@@ -43,7 +36,7 @@ class FakeReader:
     def query_range(self, query, *, start, end, step_seconds):
         self.calls.append((query, start, end, step_seconds))
         for name, item in self.queries.items():
-            selector = 'job_id="job_1",rank_id="rank_1"'
+            selector = 'cluster_id="cluster_1",job_id="job_1",rank_id="rank_1"'
             expected = item["expression"].replace("__KOI_RANK_FILTER__", selector)
             if query == expected:
                 return self.results.get(name, QueryResult(()))
@@ -51,8 +44,10 @@ class FakeReader:
 
 
 class SGLangAdapterSmokeTests(unittest.TestCase):
-    def collect(self, adapter, contexts=None):
-        return adapter.collect(contexts or [context()], start=START, end=END, step_seconds=15)
+    def collect(self, adapter, ranks=None):
+        return adapter.collect(
+            ranks or [rank_key()], cluster_id="cluster_1", start=START, end=END, step_seconds=15
+        )
 
     def test_translates_v0521_metrics_and_keeps_the_generation_gauge_as_is(self):
         values = {
@@ -92,14 +87,6 @@ class SGLangAdapterSmokeTests(unittest.TestCase):
         self.assertEqual(len(reader.calls), 11)
         self.assertTrue(all(call[3] == 15 for call in reader.calls))
 
-    def test_ttft_target_derives_slo_margin(self):
-        reader = FakeReader({"ttft_p99_seconds": QueryResult((series([0.1, 0.3]),))})
-        output = self.collect(
-            SGLangAdapter(reader), [context(job_features={"target_p99_ttft_ms": 200})]
-        )[("job_1", "rank_1")]
-        np.testing.assert_allclose(output.y["slo_margin"], [0.5, -0.5])
-        np.testing.assert_array_equal(output.timestamps["slo_margin"], TIMES)
-
     def test_missing_metrics_stay_missing_and_zero_samples_stay_present(self):
         reader = FakeReader(
             {
@@ -117,23 +104,21 @@ class SGLangAdapterSmokeTests(unittest.TestCase):
         self.assertNotIn("prefill_iteration_counts_per_second", output.v)
         self.assertNotIn("decode_itr_counts_per_second", output.v)
         self.assertNotIn("pd_inbalance", output.v)
-        self.assertEqual(SGLangAdapter(FakeReader()).collect([], start=START, end=END), {})
+        self.assertEqual(
+            SGLangAdapter(FakeReader()).collect([], cluster_id="cluster_1", start=START, end=END),
+            {},
+        )
 
     def test_query_profiles_scope_multiple_jobs_and_ranks_once_per_measurement(self):
         reader = FakeReader()
-        contexts = [context(), context(rank="rank_2"), context(job="job_2", rank="rank_1")]
-        outputs = self.collect(SGLangAdapter(reader), contexts)
-        self.assertEqual(set(outputs), {(c.job_id, c.rank_id) for c in contexts})
+        ranks = [rank_key(), rank_key(rank="rank_2"), rank_key(job="job_2", rank="rank_1")]
+        outputs = self.collect(SGLangAdapter(reader), ranks)
+        self.assertEqual(set(outputs), set(ranks))
         self.assertEqual(len(reader.calls), 11)
         for query, *_ in reader.calls:
             self.assertIn('job_id="job_1",rank_id=~"rank_1|rank_2"', query)
             self.assertIn('job_id="job_2",rank_id="rank_1"', query)
             self.assertNotIn("chain_id", query)
-
-    def test_adapter_selects_through_the_existing_registry(self):
-        adapter = SGLangAdapter(FakeReader())
-        plugins = load_plugins([adapter, DCGMAdapter(FakeReader())])
-        self.assertIs(adapters_for_rank(context(), plugins)[0], adapter)
 
 
 if __name__ == "__main__":

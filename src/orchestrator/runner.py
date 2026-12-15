@@ -1,4 +1,4 @@
-"""Koi runner wired against Tandemn Store."""
+"""Run Koi with TDCP resource snapshots and federated Prometheus telemetry."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ import os
 import signal
 import subprocess
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import grpc
 from db.postgres import postgres_pool
 from src.agent.agent import KoiAgentHarness
 from src.agent.llm_clients import OpenAICompatClient, RecordingLLMClient
@@ -20,10 +22,14 @@ from src.bootstrap.initialization import init_causal_graph, init_surrogate_stack
 from src.core.evidence_service import EvidenceService
 from src.cost import switch_cost as switchcost_module
 from src.cost.dro import DRO
-from src.executor.executor import StorePlanExecutor
 from src.exploration import eig as eig_module
-from src.infra.resource_map import RANK_FAILURE_HISTORY_TICKS, ResourceMapManager
-from src.infra.telemetry import StoreTelemetry
+from src.infra.federated_telemetry import FederatedTelemetry
+from src.infra.metrics.adapters.dcgm import DCGMAdapter
+from src.infra.metrics.adapters.sglang import SGLangAdapter
+from src.infra.metrics.adapters.vllm import VLLMAdapter
+from src.infra.metrics.backends.prometheus import PrometheusReader
+from src.infra.metrics.base import load_plugins
+from src.infra.resource_map import ResourceMapManager
 from src.learning.regret import RegretCalculator
 from src.learning.slow_loop import SlowLoop
 from src.orchestrator import fsm_states
@@ -34,10 +40,8 @@ from src.validation.cusum import Cusum
 from src.validation.icp import ICP
 from src.validation.quadrants import QuadrantValidator
 from src.validation.validator import Validator
-from tandemn_system_data.clients import (  # type: ignore[import-untyped]
-    GpuMetricStore,
-    PostgresClient,
-)
+from tandemn_system_data.clients import PostgresClient  # type: ignore[import-untyped]
+from tdcp import resource_map_service_pb2_grpc
 
 log = logging.getLogger("koi.runner")
 
@@ -91,11 +95,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="start_tick",
         type=int,
         default=None,
-        help="First tick id; default is evidence+1",
+        help="First tick id; default is one past the last tick assigned in plans",
     )
     parser.add_argument("--ticks", type=int, default=1, help="Tick count; 0 runs forever")
-    parser.add_argument("--tick-interval-sec", type=int, default=300)
-    parser.add_argument("--telemetry-window-sec", type=int, default=300)
+    parser.add_argument("--tick-interval-sec", type=_positive_int, default=300)
+    parser.add_argument("--telemetry-step-sec", type=_positive_int, default=10)
+    parser.add_argument("--prometheus-url", default=os.getenv("KOI_PROMETHEUS_URL"))
+    parser.add_argument("--resource-map-address", default=os.getenv("KOI_RESOURCE_MAP_ADDRESS"))
     parser.add_argument("--openai-base-url")
     parser.add_argument(
         "--openai-model",
@@ -223,13 +229,25 @@ def configure_logging(level: str, log_file=None) -> None:
     )
 
 
-def build_runner(args: argparse.Namespace, *, pool):
+def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
     """Build the TickRunner using the runner process's database pool."""
     if not args.user_id:
         raise SystemExit("TANDEMN_USER_ID or --user-id is required")
     base_url, api_key, temperature, max_tokens, token_limit_param = resolve_llm_settings(args)
     if not api_key:
         raise SystemExit("OPENAI_API_KEY, an Azure Foundry key, or --api-key is required")
+    # TODO (hetarth): remember, in the future we will also support more databases
+    # other than Prometheus, so these flag names might change and an additional
+    # flag will be present where prometheus could be swapped with a new DB
+    if not args.prometheus_url:
+        raise SystemExit("KOI_PROMETHEUS_URL or --prometheus-url is required")
+    reader = PrometheusReader(
+        args.prometheus_url, bearer_token=os.getenv("KOI_PROMETHEUS_BEARER_TOKEN")
+    )
+    telemetry = FederatedTelemetry(
+        plugins=load_plugins([VLLMAdapter(reader), SGLangAdapter(reader), DCGMAdapter(reader)]),
+        sample_bucket_sec=args.telemetry_step_sec,
+    )
     args.openai_base_url = base_url
     args.api_key = api_key
     args.temperature = temperature
@@ -256,23 +274,7 @@ def build_runner(args: argparse.Namespace, *, pool):
         cusum=cusum,
         tracked_v_variables=candidate_graph.v,
     )
-    # The failure lookback must not collapse to zero when ticks are driven
-    # externally with --tick-interval-sec 0 (the simulator does this): a zero
-    # window meant no rank failure ever reached a planning tick.
-    failure_window_sec = RANK_FAILURE_HISTORY_TICKS * max(
-        int(args.tick_interval_sec), int(args.telemetry_window_sec), 60
-    )
-    resource_map = ResourceMapManager(
-        user_id=args.user_id,
-        postgres_client=client,
-        rank_failure_history_seconds=failure_window_sec,
-    )
-    telemetry = StoreTelemetry(
-        user_id=args.user_id,
-        gpu_metric_store=GpuMetricStore(client),
-        candidate_graph=candidate_graph,
-        tick_interval_sec=args.telemetry_window_sec,
-    )
+    resource_map = ResourceMapManager(pool=pool, resource_map_stub=resource_map_stub)
     validator = Validator(
         candidate_graph=candidate_graph,
         mechanism_registry=mechanism_registry,
@@ -314,7 +316,6 @@ def build_runner(args: argparse.Namespace, *, pool):
             "tchebycheff_module": tchebycheff_module,
             "switchcost_module": switchcost_module,
             "surrogate": surrogate,
-            "telemetry": telemetry,
             "cusum": cusum,
             "icp": icp,
             "quadrant_validator": quadrant_validator,
@@ -342,7 +343,7 @@ def build_runner(args: argparse.Namespace, *, pool):
         resource_map=resource_map,
         agent=agent,
         plan_validator=validator,
-        executor=StorePlanExecutor(args.user_id, postgres_client=client),
+        pool=pool,
         candidate_graph=candidate_graph,
         tchebycheff=tchebycheff_module,
         tick_interval_sec=args.tick_interval_sec,
@@ -351,23 +352,24 @@ def build_runner(args: argparse.Namespace, *, pool):
     return runner, evidence_store, agent, llm
 
 
-def next_tick(evidence_store: Any, requested_tick: int | None) -> int:
-    """Return the requested tick or the next persisted evidence tick."""
+def next_tick(pool, requested_tick: int | None) -> int:
+    """Return the requested tick or the next unassigned tick for this runner."""
     if requested_tick is not None:
         return int(requested_tick)
-    return int(evidence_store.current_tick()) + 1
+    with pool.connection() as conn:
+        row = conn.execute("SELECT COALESCE(MAX(tick), 0) + 1 AS next_tick FROM plans").fetchone()
+    return int(row["next_tick"])
 
 
 def log_tick_summary(ctx: TickContext) -> None:
     """Log the compact outcome of one FSM tick."""
     actions = getattr(ctx.validated_plan, "actions", []) or []
     log.info(
-        "tick=%d states=%s evidence_rows=%d actions=%d deploy_acks=%s error=%s",
+        "tick=%d states=%s evidence_rows=%d actions=%d error=%s",
         ctx.tick,
         [state.value for state in ctx.state_history],
         len(ctx.evidence_rows),
         len(actions),
-        ctx.deploy_acks,
         repr(ctx.error) if ctx.error else None,
     )
 
@@ -427,7 +429,7 @@ def emit_run_manifest(debug_logger: DebugLogger, args: argparse.Namespace) -> No
             "k_max": args.k_max,
             "wall_clock_sec": args.wall_clock_sec,
             "tick_interval_sec": args.tick_interval_sec,
-            "telemetry_window_sec": args.telemetry_window_sec,
+            "telemetry_step_sec": args.telemetry_step_sec,
             "trace": args.trace,
             "surrogate_peer_mode": args.surrogate_peer_mode,
             "surrogate_lower_quantile": args.surrogate_lower_quantile,
@@ -448,7 +450,7 @@ def emit_run_manifest(debug_logger: DebugLogger, args: argparse.Namespace) -> No
 
 def run_ticks(
     *,
-    evidence_store: Any,
+    pool,
     agent: Any,
     llm: Any,
     requested_tick: int | None,
@@ -464,7 +466,7 @@ def run_ticks(
     if should_stop is not None and should_stop():
         return 0
 
-    tick = next_tick(evidence_store, requested_tick)
+    tick = next_tick(pool, requested_tick)
     completed = 0
     exit_code = 0
     while ticks == 0 or completed < ticks:
@@ -497,6 +499,8 @@ def main(
     database_url = os.environ.get("DATABASE_URL")
     if not database_url:
         raise SystemExit("DATABASE_URL is required")
+    if not args.resource_map_address:
+        raise SystemExit("KOI_RESOURCE_MAP_ADDRESS or --resource-map-address is required")
     debug_logger = DebugLogger(args.log_dir, trace=args.trace, run_id=args.run_id)
     configure_logging(args.log_level, debug_logger.runner_log_path)
     log.info("debug logs: %s", debug_logger.run_dir)
@@ -512,8 +516,16 @@ def main(
 
     previous_sigterm_handler = signal.signal(signal.SIGTERM, request_shutdown)
     try:
-        with postgres_pool(database_url) as pool:
-            runner, evidence_store, agent, llm = build_runner_fn(args, pool=pool)
+        # TODO : the grpc channel is not yet finalized
+        # come back to it when TDCP is finalized.
+        with (
+            grpc.insecure_channel(args.resource_map_address) as channel,
+            postgres_pool(database_url) as pool,
+        ):
+            stub = resource_map_service_pb2_grpc.ResourceMapServiceStub(channel)
+            # Bound the RPC without making the frozen Resource Map service manage the channel.
+            stub.GetCurrGlobalRM = partial(stub.GetCurrGlobalRM, timeout=10.0)
+            runner, _, agent, llm = build_runner_fn(args, pool=pool, resource_map_stub=stub)
             if hasattr(runner, "should_stop"):
                 runner.should_stop = should_stop
             emit_run_manifest(debug_logger, args)
@@ -522,7 +534,7 @@ def main(
             agent_tools.bind_tools(trace_logger=debug_logger)
             fsm_states.bind_runner(runner)
             return run_ticks(
-                evidence_store=evidence_store,
+                pool=pool,
                 agent=agent,
                 llm=llm,
                 requested_tick=args.start_tick,

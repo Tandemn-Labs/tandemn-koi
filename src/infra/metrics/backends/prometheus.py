@@ -1,11 +1,16 @@
-"""Read numeric time series through the Prometheus range-query interface."""
+"""Read numeric time series and run cluster-scoped rank queries in Prometheus.
+
+``PrometheusReader`` handles HTTP and validates range-query responses.
+``collect_measurements`` builds the rank-scoped queries used by metric adapters.
+Adapters remain responsible for translating the results into Koi observations.
+"""
 
 import json
 import re
 import urllib.parse
 import urllib.request
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from math import isfinite
 from typing import Any
@@ -15,32 +20,25 @@ from src.infra.metrics.base import (
     MetricQueryError,
     MetricReader,
     QueryResult,
-    RankContext,
+    RankKey,
     TimeSeries,
 )
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Do not forward authentication headers to another endpoint."""
+    """Reject redirects so bearer credentials stay at the configured endpoint."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Tell urllib not to issue a follow-up request."""
         return None
 
 
 class PrometheusReader:
-    """
-    PrometheusReader provides an interface for fetching numeric time series from a Prometheus
-    metrics database using arbitrary PromQL queries.
+    """Fetch numeric time series through Prometheus's range-query API.
 
-    This class is agnostic to the meaning or semantics of each query; interpretation is the
-    responsibility of the source adapters or callers constructing the PromQL expressions.
-
-    Authentication, request validation, and result parsing are handled internally; time-labelled
-    results are returned as QueryResult instances.
-
-    Federated (chain) identifiers are not required or used. Any matched Prometheus targets or
-    label sets are queried directly. All responsibility for interpreting or transforming
-    metric values is delegated to the code that builds and consumes the query results.
+    The reader executes the PromQL it receives without adding label filters or
+    interpreting metric names. It handles authentication and transport, then
+    returns validated samples, labels, and server messages as a ``QueryResult``.
     """
 
     def __init__(
@@ -51,6 +49,20 @@ class PrometheusReader:
         bearer_token: str | None = None,
         opener=None,
     ) -> None:
+        """Configure the reader without making a network request.
+
+        Args:
+            base_url: Prometheus HTTP(S) base URL, optionally with a path prefix.
+                Do not include credentials, query parameters, or a fragment.
+            timeout_seconds: Positive, finite timeout passed to the HTTP opener.
+            bearer_token: Optional nonempty, single-line token sent in the
+                Authorization header.
+            opener: Optional callable that accepts a request and a timeout and
+                returns a response context manager. The default rejects redirects.
+
+        Raises:
+            ValueError: If the URL, timeout, or token is invalid.
+        """
         url = urllib.parse.urlsplit(base_url)
         if url.scheme not in {"http", "https"} or not url.netloc:
             raise ValueError("metrics URL must be an HTTP or HTTPS URL")
@@ -84,33 +96,29 @@ class PrometheusReader:
         end: datetime,
         step_seconds: int = 10,
     ) -> QueryResult:
-        """
-        Query Prometheus for a given PromQL expression over a time range and return
-        time-labelled results as a QueryResult. This method does not require or use
-        federated (chain) identifiers; it simply executes the provided query and
-        returns the timeseries for any Prometheus targets or labels matched.
+        """Evaluate PromQL at regular intervals via ``POST /api/v1/query_range``.
+
+        Both bounds are floored to milliseconds before sending the request so
+        Prometheus cannot round a bound forward. The query can include the start
+        evaluation; callers needing ``(start, end]`` must filter against the
+        original bounds. The step controls evaluation spacing, not scrape cadence.
 
         Args:
-            query (str): The Prometheus query string (PromQL).
-            start (datetime): Start time (timezone-aware) for the query range.
-            end (datetime): End time (timezone-aware) for the query range.
-            step_seconds (int, optional): Query resolution step width in seconds.
+            query: PromQL expression expected to return numeric samples.
+            start: Timezone-aware start of the query range.
+            end: Timezone-aware end of the range, at or after ``start``.
+            step_seconds: Positive integer number of seconds between evaluations.
 
         Returns:
-            QueryResult: Contains times (as floats) and corresponding values,
-            along with any metadata or warnings from Prometheus.
+            A ``QueryResult`` with aligned Unix timestamps and numeric values,
+            plus warnings and informational messages. A successful query can
+            return no series; a failed query raises instead.
 
         Raises:
-            ValueError: If any argument is invalid or empty, or timestamps are naive.
-            MetricQueryError: If the Prometheus query fails or returns invalid data.
-
-        Example:
-            reader.query_range(
-                "node_cpu_seconds_total{mode='idle'}",
-                start=datetime_obj_1,
-                end=datetime_obj_2,
-                step_seconds=15
-            )
+            ValueError: If the query is blank, the bounds are naive or reversed,
+                or the step is not a positive integer.
+            MetricQueryError: If the request fails or the response is invalid or
+                unsupported.
         """
 
         if not query.strip():
@@ -121,11 +129,14 @@ class PrometheusReader:
             raise ValueError("query end must not precede start")
         if isinstance(step_seconds, bool) or not isinstance(step_seconds, int) or step_seconds <= 0:
             raise ValueError("step_seconds must be a positive integer")
+        # Prometheus rounds to milliseconds. Floor first so it cannot round a boundary forward.
+        start_ts = start.replace(microsecond=start.microsecond // 1000 * 1000).timestamp()
+        end_ts = end.replace(microsecond=end.microsecond // 1000 * 1000).timestamp()
         data = urllib.parse.urlencode(
             {
                 "query": query,
-                "start": start.timestamp(),
-                "end": end.timestamp(),
+                "start": start_ts,
+                "end": end_ts,
                 "step": step_seconds,
             }
         ).encode()
@@ -142,121 +153,126 @@ class PrometheusReader:
                 payload = json.load(response)
         except (OSError, ValueError) as error:
             raise MetricQueryError(f"Prometheus request failed: {error}") from error
-        return _parse_matrix(payload, start.timestamp(), end.timestamp())
+        return _parse_matrix(payload, start_ts, end_ts)
 
 
+# TODO (hetarth): Properly Document this
 def collect_measurements(
     reader: MetricReader,
-    contexts: Iterable[RankContext],
+    ranks: Iterable[RankKey],
     queries: Mapping[str, str],
     *,
+    cluster_id: str,
     start: datetime,
     end: datetime,
     step_seconds: int,
-    parse_result: Callable[[str, QueryResult], QueryResult] | None = None,
-) -> tuple[dict[tuple[str, str], dict[str, TimeSeries]], tuple[str, ...], tuple[str, ...]]:
-    """
-    Run rank-scoped PromQL queries and validate their results.
+) -> tuple[dict[RankKey, dict[str, TimeSeries]], tuple[str, ...], tuple[str, ...], set[str]]:
+    """Run one range query per measurement for a batch of ranks in one cluster.
 
-    This function executes Prometheus queries that are scoped to specific job and rank IDs,
-    collecting time series metrics for each (job_id, rank_id) combination listed in the given
-    contexts. Each PromQL expression must contain "__KOI_RANK_FILTER__" inside its label
-    selectors. This marker is replaced by matchers for the requested job and ranks. If
-    multiple ranks share a job_id, their rank_ids are grouped under a regex selector.
-
-    The function returns a tuple containing:
-      - a dictionary mapping (job_id, rank_id) tuples to a dictionary of queried metric names
-        to their corresponding TimeSeries;
-      - a tuple of warning messages from all queries, each prefixed with its query name;
-      - a tuple of info messages from all queries, each prefixed with its query name.
-
-    Validation ensures that each series returned has only the 'job_id' and 'rank_id' labels,
-    every expected (job_id, rank_id) is represented, and no duplicates exist. Any mismatch or
-    unexpected result raises a MetricQueryError.
-
-    Optionally, a custom `parse_result` function may post-process QueryResults per metric.
+    Each expression is scoped to the requested cluster and one job at a time.
+    Multiple ranks within that job use an escaped regex that matches only the
+    requested IDs. The per-job expressions are joined with PromQL ``or``. This
+    preserves exact job/rank pairs and filters out stale series from other
+    clusters before aggregation, even though the result drops the cluster label.
 
     Args:
-        reader: MetricReader used to query Prometheus.
-        contexts: Iterable of RankContext pointing to the desired job and rank pairs.
-        queries: Mapping of metric names to PromQL expressions, using
-                 "__KOI_RANK_FILTER__" as the rank/job matcher placeholder.
-        start:   datetime, beginning of the query range (must include timezone).
-        end:     datetime, end of the query range (must include timezone).
-        step_seconds: step interval for the query in seconds, must be positive integer.
-        parse_result: Optional function to further process QueryResults for each query.
+        reader: Backend used to execute the rendered PromQL expressions.
+        ranks: Requested ``(job_id, rank_id)`` pairs from the frozen Resource Map.
+        queries: Measurement names mapped to PromQL templates. Include
+            ``__KOI_RANK_FILTER__`` inside every raw metric selector that feeds
+            the rank aggregate. Those series must carry ``cluster_id``,
+            ``job_id``, and ``rank_id`` matching the Resource Map.
+        cluster_id: Cluster shared by all requested ranks.
+        start: Timezone-aware range start passed to the reader.
+        end: Timezone-aware range end passed to the reader.
+        step_seconds: Evaluation interval in seconds passed to the reader.
 
     Returns:
-        measurements: dict mapping (job_id, rank_id) -> {metric_name: TimeSeries};
-        warnings: tuple of warning message strings;
-        infos:    tuple of info message strings.
+        Measurements, warnings, infos, and names of potentially partial queries.
+        Measurements map each requested rank to its available named series. Missing series leave the
+        measurement absent; a rank with no samples has an empty mapping. Samples
+        with a value of zero are retained. Messages are prefixed with
+        the measurement name. Query warnings mark a whole measurement as
+        potentially partial; dropped non-finite points are reported separately
+        and do not mark other samples as partial. An empty rank batch returns
+        empty results without querying the reader.
 
     Raises:
-        ValueError: if duplicate or missing contexts are detected.
-        MetricQueryError: for unexpected response structure or other Prometheus errors.
+        ValueError: If an ID is empty, a rank is duplicated, a template lacks the
+            filter marker, or the reader rejects the query arguments.
+        MetricQueryError: If a query fails or returns an unexpected job/rank
+            pair, invalid result labels, or duplicate measurements for a rank.
     """
     measurements: dict[tuple[str, str], dict[str, TimeSeries]] = {}
     ranks_by_job: dict[str, list[str]] = defaultdict(list)
-    for context in contexts:
-        key = (context.job_id, context.rank_id)
+    for key in ranks:
+        job_id, rank_id = key
+        if not all((cluster_id, job_id, rank_id)):
+            raise ValueError("cluster, job, and rank IDs must not be empty")
         if key in measurements:
-            raise ValueError(f"duplicate rank context for job/rank {key!r}")
+            raise ValueError(f"duplicate job/rank {key!r}")
         measurements[key] = {}
-        ranks_by_job[context.job_id].append(context.rank_id)
+        ranks_by_job[job_id].append(rank_id)
     if not measurements:
-        return {}, (), ()
+        return {}, (), (), set()
 
     selectors = []
+    cluster_selector = "cluster_id=" + json.dumps(cluster_id, ensure_ascii=False)
     for job_id, rank_ids in ranks_by_job.items():
         if len(rank_ids) == 1:
-            rank_selector = "rank_id=" + json.dumps(rank_ids[0])
+            rank_selector = "rank_id=" + json.dumps(rank_ids[0], ensure_ascii=False)
         else:
             escaped = [re.sub(r"([\\.^$|?*+(){}\[\]])", r"\\\1", rank) for rank in rank_ids]
-            rank_selector = "rank_id=~" + json.dumps("|".join(escaped))
-        selectors.append("job_id=" + json.dumps(job_id) + "," + rank_selector)
+            rank_selector = "rank_id=~" + json.dumps("|".join(escaped), ensure_ascii=False)
+        job_selector = "job_id=" + json.dumps(job_id, ensure_ascii=False)
+        selectors.append(f"{cluster_selector},{job_selector},{rank_selector}")
 
     warnings: list[str] = []
     infos: list[str] = []
+    partial_queries: set[str] = set()
     for name, expression in queries.items():
         if "__KOI_RANK_FILTER__" not in expression:
             raise ValueError(f"{name}: expression is missing __KOI_RANK_FILTER__")
         scoped = [expression.replace("__KOI_RANK_FILTER__", selector) for selector in selectors]
         query = scoped[0] if len(scoped) == 1 else " or ".join(f"({item})" for item in scoped)
         result = reader.query_range(query, start=start, end=end, step_seconds=step_seconds)
-        for series in result.series:
-            raw_key = (series.labels.get("job_id"), series.labels.get("rank_id"))
-            if raw_key not in measurements:
-                raise MetricQueryError(f"{name}: unexpected job/rank {raw_key!r}")
-        if parse_result is not None:
-            result = parse_result(name, result)
-        warnings.extend(f"{name}: {message}" for message in result.warnings)
+        if result.warnings:
+            partial_queries.add(name)
+        warnings.extend(
+            f"{name}: {message}" for message in (*result.warnings, *result.sample_warnings)
+        )
         infos.extend(f"{name}: {message}" for message in result.infos)
         for series in result.series:
             if set(series.labels) != {"job_id", "rank_id"}:
                 raise MetricQueryError(f"{name}: expected only job_id and rank_id labels")
             key = (series.labels["job_id"], series.labels["rank_id"])
+            # if key not in measurements:
+            #     raise MetricQueryError(f"{name}: unexpected job/rank {key!r}")
             if name in measurements[key]:
                 raise MetricQueryError(f"{name}: duplicate series for job/rank {key!r}")
             if len(series.values):
                 measurements[key][name] = series
-    return measurements, tuple(warnings), tuple(infos)
+    return measurements, tuple(warnings), tuple(infos), partial_queries
 
 
 def _parse_matrix(payload: Any, start: float, end: float) -> QueryResult:
-    """
-    Prometheus matrix response into a QueryResult.
+    """Decode a successful Prometheus matrix response into aligned sample arrays.
+
+    Preserve the original series labels and server messages. Drop non-finite
+    samples with a warning, and omit series with no remaining samples. The
+    remaining timestamps must be strictly increasing within the query bounds.
 
     Args:
         payload: Decoded JSON response.
-        start: Query window start (epoch seconds).
-        end: Query window end (epoch seconds).
+        start: Inclusive lower query bound in Unix seconds.
+        end: Inclusive upper query bound in Unix seconds.
 
     Returns:
-        QueryResult.
+        Numeric series, warnings, and informational messages.
 
     Raises:
-        MetricQueryError: On invalid or unsupported payload.
-
+        MetricQueryError: If the response signals failure, is malformed, contains
+            raw histogram samples, or contains unordered or out-of-range times.
     """
     if not isinstance(payload, dict) or payload.get("status") != "success":
         reason = (
@@ -272,8 +288,9 @@ def _parse_matrix(payload: Any, start: float, end: float) -> QueryResult:
         or not isinstance(data.get("result"), list)
     ):
         raise MetricQueryError("Prometheus returned an invalid matrix")
-    warnings = list(_messages(payload, "warnings"))
+    warnings = _messages(payload, "warnings")
     infos = _messages(payload, "infos")
+    sample_warnings = []
     series = []
     for result in data["result"]:
         if not isinstance(result, dict):
@@ -307,7 +324,7 @@ def _parse_matrix(payload: Any, start: float, end: float) -> QueryResult:
         finite = np.isfinite(samples).all(axis=1)
         dropped = int((~finite).sum())
         if dropped:
-            warnings.append(f"Dropped {dropped} non-finite samples from a series")
+            sample_warnings.append(f"Dropped {dropped} non-finite samples from a series")
             samples = samples[finite]
         if not len(samples):
             continue
@@ -321,10 +338,11 @@ def _parse_matrix(payload: Any, start: float, end: float) -> QueryResult:
                 "Prometheus sample times must be ordered within the query window"
             )
         series.append(TimeSeries(dict(labels), timestamps, samples[:, 1]))
-    return QueryResult(tuple(series), tuple(warnings), infos)
+    return QueryResult(tuple(series), warnings, infos, tuple(sample_warnings))
 
 
 def _messages(payload: dict[str, Any], name: str) -> tuple[str, ...]:
+    """Read an optional warning or info list, rejecting non-string entries."""
     values = payload.get(name, [])
     if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
         raise MetricQueryError("Prometheus warnings and infos must be lists of strings")

@@ -8,7 +8,7 @@ from typing import ClassVar, cast
 
 from src.core.telemetry_models import ObservedV
 from src.infra.metrics.backends.prometheus import collect_measurements
-from src.infra.metrics.base import MetricReader, RankContext, RankObservations
+from src.infra.metrics.base import MetricReader, RankKey, RankObservations
 
 
 class DCGMAdapter:
@@ -36,19 +36,30 @@ class DCGMAdapter:
 
     def collect(
         self,
-        contexts: Iterable[RankContext],
+        ranks: Iterable[RankKey],
         *,
+        cluster_id: str,
         start: datetime,
         end: datetime,
         step_seconds: int = 10,
     ) -> dict[tuple[str, str], RankObservations]:
         """Fill device V fields; retain bytes/s and the existing MiB/1024 convention."""
-        measurements, warnings, infos = collect_measurements(
-            self.reader, contexts, self.queries, start=start, end=end, step_seconds=step_seconds
+        measurements, warnings, infos, partial_queries = collect_measurements(
+            self.reader,
+            ranks,
+            self.queries,
+            cluster_id=cluster_id,
+            start=start,
+            end=end,
+            step_seconds=step_seconds,
         )
         outputs = {}
         for key, samples in measurements.items():
-            output = RankObservations(warnings=warnings, infos=infos)
+            output = RankObservations(
+                warnings=warnings,
+                infos=infos,
+                partial_fields={self.V_FIELDS[name][0] for name in partial_queries},
+            )
             output.v = cast(
                 ObservedV,
                 {

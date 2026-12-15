@@ -126,20 +126,20 @@ class DebugLogger:
         summary: dict[str, Any] = {
             "states": [state.value for state in getattr(ctx, "state_history", [])],
             "evidence_rows": len(getattr(ctx, "evidence_rows", []) or []),
-            "deploy_acks": getattr(ctx, "deploy_acks", []) or [],
+            "deploy_acks": getattr(ctx, "deploy_acks", []),
+            "deployment_reconciliation": _compact(
+                getattr(ctx, "deployment_reconciliation", []), "no-llm"
+            ),
             "error": repr(getattr(ctx, "error", None)) if getattr(ctx, "error", None) else None,
             "state_durations_ms": getattr(ctx, "state_durations_ms", {}) or {},
             "surrogate_budget": _compact(agent_tools.get_surrogate_budget_status(), "no-llm"),
-            "deployment_reconciliation": _compact(
-                getattr(ctx, "deployment_reconciliation", []) or [], "no-llm"
-            ),
             "active_health": _compact(getattr(ctx, "active_health", {}) or {}, "no-llm"),
         }
         if self.trace == "all":
             summary["candidate_plan"] = _compact(getattr(ctx, "candidate_plan", None), self.trace)
             summary["validated_plan"] = _compact(getattr(ctx, "validated_plan", None), self.trace)
         else:
-            summary["submitted_plan"] = _plan_summary(getattr(ctx, "validated_plan", None))
+            summary["validated_plan"] = _plan_summary(getattr(ctx, "validated_plan", None))
         return summary
 
     @staticmethod

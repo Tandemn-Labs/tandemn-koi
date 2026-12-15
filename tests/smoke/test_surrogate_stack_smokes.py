@@ -2,7 +2,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
-from src.core.models import RankSpec
+from resource_fixtures import rank as planned_rank
+from src.core.models import RankPlanningView
 from src.prediction.backends.aic import AICBackend
 from src.prediction.backends.base import SurrogateEstimate
 from src.prediction.calibration import EVIDENCE_SCAN_LIMIT, build_prediction_context
@@ -550,18 +551,18 @@ def test_peer_failure_warns_once_and_falls_back():
     assert trace["backends"]["peer_client"]["status"] == "failed"
 
 
-def test_rank_lineage_round_trips_without_entering_config_x():
-    rank = RankSpec.from_dict(
-        {
-            "role": "aggregate",
-            "env": ["reserved", "aws", "us-east-1", "zone-a", "H100"],
-            "config": {"tp": 1, "pp": 1},
-            "prediction_lineage": {"schema_version": 3, "deployment_id": "deploy-a"},
-        }
+def test_rank_lineage_round_trips_without_entering_placement():
+    rank = RankPlanningView.from_dict(
+        planned_rank(
+            cluster="reserved|aws|us-east-1|zone-a|H100",
+            node="gpu",
+            mechanism_id=None,
+            planning={"prediction_lineage": {"schema_version": 3, "deployment_id": "deploy-a"}},
+        ).to_dict()
     )
-    assert rank.prediction_lineage["deployment_id"] == "deploy-a"
-    assert "prediction_lineage" not in rank.config
-    assert rank.to_dict()["prediction_lineage"]["schema_version"] == 3
+    assert rank.planning.prediction_lineage["deployment_id"] == "deploy-a"
+    assert "prediction_lineage" not in rank.placement.to_dict()
+    assert rank.to_dict()["planning"]["prediction_lineage"]["schema_version"] == 3
 
 
 def test_compact_prediction_lineage_excludes_debug_payloads():
