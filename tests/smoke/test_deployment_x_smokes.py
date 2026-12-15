@@ -1,16 +1,28 @@
 import unittest
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
 from src.core.candidate_graph import CandidateGraph
 from src.core.confidence_service import ConfidenceService
 from src.core.mechanism_registry import MechanismRegistry
-from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node
+from src.core.models import (
+    ActionType,
+    Edge,
+    EdgeMetadata,
+    Mechanism,
+    MechanismMetadata,
+    Node,
+    Plan,
+    PlanAction,
+    RankPlanningMetadata,
+)
 from src.cost.dro import DRO
 from src.infra.deployment_x import (
     _catalog_by_instance,
@@ -18,6 +30,9 @@ from src.infra.deployment_x import (
     build_deployment_x_index,
     materialize_launch_config,
 )
+from src.infra.metrics.base import RankObservations
+from src.learning.regret import RegretCalculator
+from src.learning.slow_loop import SlowLoop
 from src.orchestrator.fsm_states import TickContext, TickRunner
 from src.validation.cusum import Cusum, CusumResult
 from src.validation.icp import ICP, ICPResult
@@ -25,6 +40,97 @@ from src.validation.quadrants import Quadrant, QuadrantValidator
 
 ENV = "reserved|aws|us-east-2|use2-az3|H100"
 ENV_LABEL = tuple(ENV.split("|"))
+START = datetime(2026, 11, 19, tzinfo=UTC)
+END = START + timedelta(minutes=5)
+
+
+def _tick(snapshot, tick=1):
+    return TickContext(
+        tick=tick, cluster_snapshot=snapshot, telemetry_start=START, telemetry_end=END
+    )
+
+
+@pytest.mark.parametrize("delivery", ["accepted", "rejected", None])
+def test_only_submitted_plans_feed_the_next_tick(delivery):
+    snap = _snapshot()
+    observed = snap.job_intents["job_1"].ranks["rank_a"]
+    observed.planning = RankPlanningMetadata()
+    proposed = deepcopy(observed)
+    name = "throughput_token_per_sec"
+    graph = _candidate_graph()
+    proposed.planning.predicted_y = {name: 100.0}
+    proposed.planning.prediction_lineage = {
+        "x_features": build_deployment_x_index(snap, x_fields=graph.x).resolve("job_1", "rank_a")
+    }
+    evidence = Mock(
+        iter_decided_per_mechanism=Mock(return_value=[]), get_all_rows=Mock(return_value=[])
+    )
+    dro = DRO()
+    slow = SlowLoop(evidence, dro, RegretCalculator(), [name], {name: 100.0})
+    runner = TickRunner(
+        telemetry=Mock(
+            collect_telemetry=Mock(
+                return_value={
+                    ("job_1", "rank_a"): RankObservations(
+                        v={"depth_req_q": np.array([1.0])}, y={name: np.array([70.0])}
+                    ),
+                }
+            )
+        ),
+        resource_map=Mock(snapshot_resource_state=Mock(return_value=snap)),
+        evidence_store=evidence,
+        slow_loop=slow,
+        dro=dro,
+        candidate_graph=graph,
+        mechanism_registry=_MechanismRegistry(),
+        cusum=Cusum(),
+        icp=ICP(),
+        quadrant_validator=QuadrantValidator(),
+        confidence_service=Mock(),
+        agent=Mock(),
+        plan_validator=Mock(),
+    )
+
+    first = _tick(snap)
+    first.validated_plan = Plan(1, [PlanAction("job_1", ActionType.SWAP, [proposed])])
+    if delivery is not None:
+        runner._submit_plan = Mock(return_value=[{"status": delivery}])
+    if delivery == "rejected":
+        with pytest.raises(RuntimeError, match="rejected"):
+            runner.S6(first)
+    else:
+        runner.S6(first)
+
+    second = _tick(snap, tick=2)
+    runner.S0(second)
+    runner.S1(second)
+    runner.S2(second)
+    penalty = slow.state.lambda_swit
+    runner.S3(second)
+
+    (row,) = second.evidence_rows
+    assert row.y_observed_mean == {name: 70.0}
+    if delivery == "accepted":
+        assert row.residuals_per_y[name].tolist() == [-30.0]
+        np.testing.assert_array_equal(dro.get_residual_history(name), [-30.0])
+        assert second.new_slow_state.observed_swap_rate == 1.0
+        assert second.new_slow_state.lambda_swit > penalty
+        assert second.active_health["job_1"]["last_swap_tick"] == 2
+        # A subsequent accepted keep-all is a real zero, valid for just the next tick.
+        second.validated_plan = Plan(2, [PlanAction("job_1", ActionType.KEEP)])
+        runner.S6(second)
+        assert runner._observed_swap_rate(_tick(snap, tick=3)) == 0.0
+        assert runner._observed_swap_rate(_tick(snap, tick=4)) is None
+    else:
+        assert not row.y_predicted and not row.residuals_per_y
+        assert not len(dro.get_residual_history(name))
+        assert second.new_slow_state.observed_swap_rate is None
+        assert second.new_slow_state.lambda_swit == penalty
+        assert second.active_health["job_1"]["last_swap_tick"] != 2
+        if delivery is None:
+            assert second.deployment_reconciliation == []
+        else:
+            assert second.deployment_reconciliation[0]["status"] == "deployment_not_materialized"
 
 
 def _x_fields():
@@ -389,10 +495,11 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resource_map=_IdleResourceMap(),
             agent=object(),
             plan_validator=object(),
-            executor=object(),
             candidate_graph=_candidate_graph(),
         )
-        ctx = TickContext(tick=1, cluster_snapshot=snapshot)
+        with self.assertRaisesRegex(RuntimeError, "S0 must assign a telemetry window"):
+            runner.S1(TickContext(tick=1, cluster_snapshot=snapshot))
+        ctx = _tick(snapshot)
 
         runner.S1(ctx)
 
@@ -487,17 +594,16 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resource_map=_ResourceMap(),
             agent=object(),
             plan_validator=object(),
-            executor=object(),
             candidate_graph=_candidate_graph(),
         )
-        ctx = TickContext(tick=1, cluster_snapshot=_snapshot())
+        ctx = _tick(_snapshot())
 
         runner.S1(ctx)
         self.assertEqual(ctx.telemetry_diagnostics["expected_rank_count"], 1)
         self.assertEqual(ctx.telemetry_diagnostics["observed_rank_count"], 1)
         self.assertEqual(
             ctx.telemetry_diagnostics["observed_ranks"][0]["v_sample_counts"],
-            {"kv_cache_util": 2},
+            {"kv_cache_util": 2, "depth_req_q": 2},
         )
         runner.S2(ctx)
 
@@ -517,51 +623,6 @@ class DeploymentXSmokeTests(unittest.TestCase):
         self.assertNotIn("job_id", mechanism_registry.context)
         self.assertNotIn("status", mechanism_registry.context)
         self.assertNotIn("health", mechanism_registry.context)
-
-    def test_prediction_ledger_does_not_reuse_changed_inputs(self):
-        snapshot = _snapshot()
-        rank = snapshot.job_intents["job_1"].ranks["rank_a"]
-        rank.planning.prediction_lineage = None
-        rank.placement = replace(rank.placement, engine_version="store-enriched")
-        runner = TickRunner(
-            evidence_store=_EvidenceStore(),
-            telemetry=_Telemetry(),
-            cusum=_Cusum(),
-            icp=object(),
-            quadrant_validator=object(),
-            confidence_service=SimpleNamespace(candidate_graph=_candidate_graph()),
-            slow_loop=_SlowLoop(),
-            dro=_Dro(),
-            mechanism_registry=_MechanismRegistry(),
-            resource_map=_ResourceMap(),
-            agent=object(),
-            plan_validator=object(),
-            executor=object(),
-            candidate_graph=_candidate_graph(),
-        )
-        cached = deepcopy(rank)
-        cached.placement = replace(
-            cached.placement,
-            **{
-                **materialize_launch_config(
-                    snapshot.model_catalog("Qwen/Qwen2.5-72B-Instruct"), "H100"
-                ),
-                **cached.placement.launch_config(),
-            },
-        )
-        cached.planning.prediction_lineage = {"schema_version": 3, "deployment_id": "deploy-a"}
-        cached.planning.mechanism_id = "M_committed"
-        runner._prediction_ledger[("job_1", "rank_a")] = cached
-        runner.resource_map = Mock()
-        runner.resource_map.snapshot_resource_state.return_value = snapshot
-        ctx = TickContext(tick=1, cluster_snapshot=snapshot)
-        runner.S0(ctx)
-        index = runner._build_deployment_x_index(ctx)
-
-        self.assertIsInstance(index.resolve("job_1", "rank_a"), dict)
-        self.assertIsNone(
-            snapshot.get_job_detail("job_1").ranks["rank_a"].planning.prediction_lineage
-        )
 
     def test_s2_applicability_requires_x_values_and_preserves_committed(self):
         registry = MechanismRegistry()
@@ -652,10 +713,9 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resource_map=_ResourceMap(),
             agent=object(),
             plan_validator=object(),
-            executor=object(),
             candidate_graph=graph,
         )
-        ctx = TickContext(tick=1, cluster_snapshot=_snapshot())
+        ctx = _tick(_snapshot())
 
         runner.S1(ctx)
         runner.S2(ctx)
@@ -686,10 +746,9 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resource_map=_ResourceMap(),
             agent=object(),
             plan_validator=object(),
-            executor=object(),
             candidate_graph=graph,
         )
-        ctx = TickContext(tick=1, cluster_snapshot=_snapshot())
+        ctx = _tick(_snapshot())
 
         runner.S1(ctx)
         ctx.cluster_snapshot.get_job_detail("job_1").ranks["rank_a"].planning.predicted_v = {}
@@ -714,15 +773,11 @@ class DeploymentXSmokeTests(unittest.TestCase):
         ranks["rank_b"] = deepcopy(ranks["rank_a"])
         ranks["rank_b"].placement = replace(ranks["rank_b"].placement, rank_id="rank_b")
 
-        class TwoRankTelemetry(_Telemetry):
-            def iter_per_rank(self, bundle):
-                for rank_id in ("rank_a", "rank_b"):
-                    yield SimpleNamespace(
-                        job_id="job_1",
-                        rank_id=rank_id,
-                        v_observed={"kv_cache_util": np.array([0.2, 0.3])},
-                        y_observed={"p99_ttft_ms": np.array([100.0, 110.0])},
-                    )
+        class TwoRankCollector(_Telemetry):
+            def collect_telemetry(self, **kwargs):
+                observations = super().collect_telemetry(**kwargs)
+                observations["job_1", "rank_b"] = observations["job_1", "rank_a"]
+                return observations
 
         class CountingICP:
             def __init__(self):
@@ -739,7 +794,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
         icp = CountingICP()
         runner = TickRunner(
             evidence_store=_EvidenceStore(),
-            telemetry=TwoRankTelemetry(),
+            telemetry=TwoRankCollector(),
             cusum=Cusum(),
             icp=icp,
             quadrant_validator=QuadrantValidator(),
@@ -750,10 +805,9 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resource_map=_ResourceMap(),
             agent=object(),
             plan_validator=object(),
-            executor=object(),
             candidate_graph=graph,
         )
-        ctx = TickContext(tick=3, cluster_snapshot=snapshot)
+        ctx = _tick(snapshot, tick=3)
 
         runner.S1(ctx)
         runner.S2(ctx)
@@ -764,7 +818,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
         )
 
     def test_s2_only_learns_semantically_comparable_online_outcomes(self):
-        def evidence_for_depth(depth):
+        def observe_at_depth(depth, *, partial_throughput=False):
             snapshot = _snapshot()
             for entry in snapshot.job_intents["job_1"].ranks.values():
                 entry.planning.predicted_y.update(
@@ -773,17 +827,23 @@ class DeploymentXSmokeTests(unittest.TestCase):
                 )
 
             class SemanticTelemetry(_Telemetry):
-                def iter_per_rank(self, bundle):
-                    yield SimpleNamespace(
-                        job_id="job_1",
-                        rank_id="rank_a",
-                        v_observed={"depth_req_q": np.array([depth])},
-                        y_observed={
-                            "throughput_token_per_sec": np.array([1.0]),
-                            "p99_ttft_ms": np.array([50.0]),
-                            "p99_tpot_ms": np.array([10.0]),
-                        },
-                    )
+                def collect_telemetry(self, **kwargs):
+                    return {
+                        ("job_1", "rank_a"): RankObservations(
+                            v={"depth_req_q": np.array([depth])} if depth is not None else {},
+                            y={
+                                "throughput_token_per_sec": np.array([1.0]),
+                                "p99_ttft_ms": np.array([50.0]),
+                                "p99_tpot_ms": np.array([10.0]),
+                            },
+                            warnings=("throughput query returned partial data",)
+                            if partial_throughput
+                            else (),
+                            partial_fields={"throughput_token_per_sec"}
+                            if partial_throughput
+                            else set(),
+                        )
+                    }
 
             graph = _candidate_graph()
             graph.node_table["throughput_token_per_sec"] = Node("throughput_token_per_sec", "Y")
@@ -801,22 +861,33 @@ class DeploymentXSmokeTests(unittest.TestCase):
                 resource_map=_ResourceMap(),
                 agent=object(),
                 plan_validator=object(),
-                executor=object(),
                 candidate_graph=graph,
             )
-            ctx = TickContext(tick=1, cluster_snapshot=snapshot)
+            ctx = _tick(snapshot)
             runner.S1(ctx)
             runner.S2(ctx)
-            return ctx.evidence_rows[0]
+            return ctx
 
-        idle = evidence_for_depth(0.0)
-        queued = evidence_for_depth(100.0)
+        idle = observe_at_depth(0.0).evidence_rows[0]
+        queued = observe_at_depth(100.0).evidence_rows[0]
+        unknown = observe_at_depth(None).evidence_rows[0]
 
         self.assertNotIn("throughput_token_per_sec", idle.residuals_per_y)
         self.assertIn("p99_ttft_ms", idle.residuals_per_y)
         self.assertIn("throughput_token_per_sec", queued.residuals_per_y)
         self.assertNotIn("p99_ttft_ms", queued.residuals_per_y)
         self.assertNotIn("p99_tpot_ms", queued.residuals_per_y)
+        self.assertEqual(unknown.residuals_per_y, {})
+
+        partial = observe_at_depth(1.0, partial_throughput=True)
+        row = partial.evidence_rows[0]
+        self.assertEqual(row.y_observed_mean["throughput_token_per_sec"], 1.0)
+        self.assertNotIn("throughput_token_per_sec", row.residuals_per_y)
+        self.assertIsNone(partial.active_health["job_1"]["observed"]["throughput_token_per_sec"])
+        self.assertEqual(
+            partial.telemetry_diagnostics["query_messages"][0]["partial_fields"],
+            ["throughput_token_per_sec"],
+        )
 
     def test_s3_records_confidence_and_slow_dro_diagnostics(self):
         graph, mechanism = _diagnostic_graph()
@@ -842,7 +913,6 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resource_map=object(),
             agent=object(),
             plan_validator=object(),
-            executor=object(),
             candidate_graph=graph,
             recalibrate_every=0,
         )
@@ -912,7 +982,6 @@ class DeploymentXSmokeTests(unittest.TestCase):
             resource_map=object(),
             agent=object(),
             plan_validator=object(),
-            executor=object(),
             candidate_graph=graph,
             recalibrate_every=0,
         )
@@ -946,16 +1015,16 @@ class DeploymentXSmokeTests(unittest.TestCase):
 
 
 class _Telemetry:
-    def collect_telemetry(self, tick_start, tick_end, snapshot):
-        return "bundle"
-
-    def iter_per_rank(self, bundle):
-        yield SimpleNamespace(
-            job_id="job_1",
-            rank_id="rank_a",
-            v_observed={"kv_cache_util": np.array([0.2, 0.3])},
-            y_observed={"p99_ttft_ms": np.array([100.0, 110.0])},
-        )
+    def collect_telemetry(self, *, snapshot, start, end):
+        assert (start, end) == (START, END)
+        if "job_1" not in snapshot.job_intents:
+            return {}
+        return {
+            ("job_1", "rank_a"): RankObservations(
+                v={"kv_cache_util": np.array([0.2, 0.3]), "depth_req_q": np.zeros(2)},
+                y={"p99_ttft_ms": np.array([100.0, 110.0])},
+            )
+        }
 
 
 class _EvidenceStore:

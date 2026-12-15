@@ -1,6 +1,7 @@
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
-from src.core.models import Plan, PlanAction, RankPlanningView
+from resource_fixtures import snapshot as planning_snapshot
+from src.core.models import Plan, PlanAction, RankPlanningView, deployment_rank_identity
 from src.infra.deployment_x import assemble_deployment_x, build_deployment_x
 from src.orchestrator.fsm_states import TickContext, TickRunner
 
@@ -8,7 +9,6 @@ from src.orchestrator.fsm_states import TickContext, TickRunner
 def _runner():
     runner = TickRunner.__new__(TickRunner)
     runner._deployment_ledger = {}
-    runner._prediction_ledger = {}
     runner._health_state = {}
     return runner
 
@@ -315,7 +315,6 @@ def test_swap_cooldown_starts_when_swap_materializes():
 
 
 def test_prediction_identity_retains_runtime_configuration():
-    runner = _runner()
     env = "reserved|aws|r1|z1|H100"
     snap = ClusterResourceSnapshot(
         1,
@@ -344,7 +343,7 @@ def test_prediction_identity_retains_runtime_configuration():
         mechanism_id=None,
     ).to_dict()
 
-    assert runner._deployment_shape_signature(base) != runner._deployment_shape_signature(
+    assert deployment_rank_identity(base) != deployment_rank_identity(
         {**base, "placement": {**base["placement"], "engine_version": "0.17.0"}}
     )
     for field, value in (
@@ -357,155 +356,77 @@ def test_prediction_identity_retains_runtime_configuration():
         )
 
 
+def _health_context(**job):
+    return TickContext(
+        tick=1,
+        cluster_snapshot=planning_snapshot(
+            {
+                "job-1": {
+                    "status": "running",
+                    "target_p99_ttft_ms": 100.0,
+                    "target_p99_tpot_ms": 20.0,
+                    **job,
+                }
+            }
+        ),
+    )
+
+
 def test_active_health_requires_repeat_or_critical_signal_for_rehabilitation():
     runner = _runner()
-    job = {
-        "job_id": "job-1",
-        "job_features": {"target_p99_ttft_ms": 100.0, "target_p99_tpot_ms": 20.0},
-    }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
+    ctx = _health_context()
     samples = {
         "job-1": [
             {
-                "throughput_token_per_sec": 10.0,
+                "throughput_token_per_sec": 1000.0,
                 "p99_ttft_ms": 150.0,
                 "p99_tpot_ms": 10.0,
                 "depth_req_q": 1.0,
-                "telemetry_complete": True,
             }
         ]
     }
 
-    first = runner._update_active_health(
-        TickContext(tick=1, cluster_snapshot=snapshot),
-        {"job-1": job["job_features"]},
-        samples,
-    )
-    second = runner._update_active_health(
-        TickContext(tick=2, cluster_snapshot=snapshot),
-        {"job-1": job["job_features"]},
-        samples,
-    )
+    first = runner._update_active_health(ctx, samples)
+    ctx.tick = 2
+    second = runner._update_active_health(ctx, samples)
 
     assert first["job-1"]["rehabilitation_eligible"] is False
     assert second["job-1"]["rehabilitation_eligible"] is True
-    assert snapshot.job_intents["job-1"].job["health"]["status"] == "degraded"
+    assert ctx.cluster_snapshot.job_intents["job-1"].job["health"]["status"] == "degraded"
     assert second["job-1"] is not runner._health_state["job-1"]
 
 
 def test_sparse_telemetry_does_not_trigger_rehabilitation():
-    runner = _runner()
-    job = {
-        "job_id": "job-1",
-        "job_features": {"target_p99_ttft_ms": 100.0, "target_p99_tpot_ms": 20.0},
-    }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
-
-    result = runner._update_active_health(
-        TickContext(tick=1, cluster_snapshot=snapshot),
-        {"job-1": job["job_features"]},
-        {
-            "job-1": [
-                {
-                    "p99_ttft_ms": 50.0,
-                    "depth_req_q": 1.0,
-                    "telemetry_complete": False,
-                }
-            ]
-        },
-    )
-
-    assert result["job-1"]["status"] == "unknown"
-    assert result["job-1"]["rehabilitation_eligible"] is False
+    health = _runner()._update_active_health(
+        _health_context(), {"job-1": [{"p99_ttft_ms": 50.0, "depth_req_q": 1.0}]}
+    )["job-1"]
+    assert health["status"] == "unknown"
+    assert health["rehabilitation_eligible"] is False
 
 
 def test_incomplete_telemetry_with_zero_throughput_is_critical():
-    runner = _runner()
-    job = {
-        "job_id": "job-1",
-        "job_features": {
-            "type": "online",
-            "request_arrival_rate": 1.0,
-            "osl_token_avg": 100,
-            "target_p99_ttft_ms": 100.0,
-            "target_p99_tpot_ms": 20.0,
-        },
-    }
-    snapshot = ClusterResourceSnapshot(40, {}, [job], [], model_catalogs={}, hardware_catalog={})
-
-    result = runner._update_active_health(
-        TickContext(tick=40, cluster_snapshot=snapshot),
-        {"job-1": job["job_features"]},
-        {
-            "job-1": [
-                {
-                    "throughput_token_per_sec": 0.0,
-                    "depth_req_q": 1276.0,
-                    "telemetry_complete": False,
-                }
-            ]
-        },
-    )
-
-    health = result["job-1"]
+    health = _runner()._update_active_health(
+        _health_context(), {"job-1": [{"throughput_token_per_sec": 0.0, "depth_req_q": 1.0}]}
+    )["job-1"]
     assert health["status"] == "critical"
     assert health["rehabilitation_eligible"] is True
-    assert health["observed_slo_met"] is None
+    assert health["observed_slo_met"] is False
     assert "zero_throughput" in health["reasons"]
     assert "telemetry_incomplete" in health["reasons"]
 
 
 def test_incomplete_telemetry_with_deep_queue_is_critical():
-    runner = _runner()
-    job = {
-        "job_id": "job-1",
-        "job_features": {
-            "type": "online",
-            "request_arrival_rate": 1.0,
-            "osl_token_avg": 100,
-            "target_p99_ttft_ms": 100.0,
-            "target_p99_tpot_ms": 20.0,
-        },
-    }
-    snapshot = ClusterResourceSnapshot(5, {}, [job], [], model_catalogs={}, hardware_catalog={})
-
-    result = runner._update_active_health(
-        TickContext(tick=5, cluster_snapshot=snapshot),
-        {"job-1": job["job_features"]},
-        {
-            "job-1": [
-                {
-                    "throughput_token_per_sec": 120.0,
-                    "depth_req_q": 150.0,
-                    "telemetry_complete": False,
-                }
-            ]
-        },
-    )
-
-    health = result["job-1"]
+    health = _runner()._update_active_health(
+        _health_context(), {"job-1": [{"depth_req_q": 150.0}]}
+    )["job-1"]
     assert health["status"] == "critical"
     assert health["rehabilitation_eligible"] is True
     assert "telemetry_incomplete" in health["reasons"]
 
 
 def test_online_empty_queue_does_not_treat_low_throughput_as_capacity_failure():
-    runner = _runner()
-    job = {
-        "job_id": "job-1",
-        "job_features": {
-            "type": "online",
-            "request_arrival_rate": 10.0,
-            "osl_token_avg": 100,
-            "target_p99_ttft_ms": 100.0,
-            "target_p99_tpot_ms": 20.0,
-        },
-    }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
-
-    result = runner._update_active_health(
-        TickContext(tick=1, cluster_snapshot=snapshot),
-        {"job-1": job["job_features"]},
+    result = _runner()._update_active_health(
+        _health_context(request_arrival_rate=10.0),
         {
             "job-1": [
                 {
@@ -513,7 +434,6 @@ def test_online_empty_queue_does_not_treat_low_throughput_as_capacity_failure():
                     "p99_ttft_ms": 50.0,
                     "p99_tpot_ms": 10.0,
                     "depth_req_q": 0.0,
-                    "telemetry_complete": True,
                 }
             ]
         },
@@ -523,37 +443,36 @@ def test_online_empty_queue_does_not_treat_low_throughput_as_capacity_failure():
     assert result["job-1"]["rehabilitation_eligible"] is False
 
 
-def test_batch_health_uses_deadline_pace_and_ignores_latency_queue():
-    runner = _runner()
-    job = {
-        "job_id": "job-1",
-        "kind": "batch",
-        "job_features": {
-            "type": "batch",
-            "total_token_budget": 1000,
-            "deadline_hrs": 1,
-            "target_p99_ttft_ms": 1.0,
-            "target_p99_tpot_ms": 1.0,
-        },
-    }
-    snapshot = ClusterResourceSnapshot(1, {}, [job], [], model_catalogs={}, hardware_catalog={})
+def test_missing_queue_is_not_an_empty_queue():
+    health = _runner()._update_active_health(
+        _health_context(target_p99_tpot_ms=None),
+        {"job-1": [{"p99_ttft_ms": 50.0, "throughput_token_per_sec": 0.0}]},
+    )["job-1"]
+    assert health["observed"]["throughput_token_per_sec"] == 0.0
+    assert health["observed"]["depth_req_q"] is None
+    assert health["observed_slo_met"] is None
+    assert health["status"] == "unknown"
 
-    result = runner._update_active_health(
-        TickContext(tick=1, cluster_snapshot=snapshot),
-        {"job-1": job["job_features"]},
+
+def test_partial_job_total_is_unknown_but_observed_latency_breach_counts():
+    health = _runner()._update_active_health(
+        _health_context(),
         {
             "job-1": [
-                {
-                    "throughput_token_per_sec": 0.2,
-                    "p99_ttft_ms": 10_000.0,
-                    "p99_tpot_ms": 100.0,
-                    "depth_req_q": 1000.0,
-                    "telemetry_complete": True,
-                }
+                {"p99_ttft_ms": 150.0, "throughput_token_per_sec": 0.0, "depth_req_q": 2.0},
+                {},
             ]
         },
-    )
+    )["job-1"]
+    assert health["observed"]["throughput_token_per_sec"] is None
+    assert health["status"] == "degraded"
+    assert health["reasons"] == ["ttft_breach", "telemetry_incomplete"]
 
-    health = result["job-1"]
+
+def test_batch_health_uses_deadline_pace_and_ignores_latency_queue():
+    health = _runner()._update_active_health(
+        _health_context(kind="batch", total_token_budget=1000, deadline_hrs=1),
+        {"job-1": [{"throughput_token_per_sec": 0.2, "p99_ttft_ms": 10_000.0}]},
+    )["job-1"]
     assert health["status"] == "degraded"
     assert health["reasons"] == ["throughput_shortfall"]

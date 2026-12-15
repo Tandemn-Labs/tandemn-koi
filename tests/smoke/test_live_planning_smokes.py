@@ -1,5 +1,3 @@
-from copy import deepcopy
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -8,9 +6,8 @@ from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.agent import KoiAgentHarness
 from src.agent.tools import agent_tools
 from src.core.models import Plan, PlanAction, RankPlanningView, target_key
-from src.infra.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
+from src.infra.deployment_x import assemble_deployment_x, build_deployment_x
 from src.infra.resource_map import ResourceMapManager
-from src.orchestrator.fsm_states import TickContext, TickRunner
 from src.validation.validator import Validator
 
 
@@ -314,39 +311,3 @@ def test_malformed_proposal_returns_structured_failure(raw):
 def test_rank_rejects_runtime_layouts_outside_tp_pp(config):
     with pytest.raises((TypeError, ValueError)):
         RankPlanningView.from_dict({"placement": {**rank().placement.to_dict(), **config}})
-
-
-def test_s0_restores_predictions_only_for_matching_resolved_launch_settings():
-    rm = resource_map()
-    proposed = rank(tp=2, maximum=3, rank_id="old")
-    observe(rm, "job", proposed)
-    snap = snapshot({"job": {}}, rm=rm)
-    proposed.placement = materialize_placement(
-        snapshot=snap, job_id="job", placement=proposed.placement
-    )
-    snap.job_intents["job"].ranks["old"].placement = proposed.placement
-    proposed.planning.predicted_y = {"throughput_token_per_sec": 300}
-    proposed.planning.prediction_lineage = {
-        "x_features": build_deployment_x(
-            assemble_deployment_x(snapshot=snap, job_id="job", placement=proposed.placement)
-        )
-    }
-    runner = TickRunner.__new__(TickRunner)
-    runner._pool = None
-    runner.on_tick_start = None
-    runner._deployment_ledger = {}
-    runner._health_state = {}
-    runner._dead_shapes = {}
-    runner._prediction_ledger = {("job", "old"): proposed}
-    runner.resource_map = Mock()
-    runner.resource_map.snapshot_resource_state.side_effect = lambda tick: deepcopy(snap)
-    ctx = TickContext(tick=1)
-    runner.S0(ctx)
-    restored = ctx.cluster_snapshot.job_intents["job"].ranks["old"]
-    assert restored.planning.predicted_y == proposed.planning.predicted_y
-    assert restored.placement.max_chains == 3
-    assert len(ctx.cluster_snapshot.get_job_detail("job").ranks["old"].resource_state.chains) == 1
-    snap.job_intents["job"].ranks["old"].placement = replace(proposed.placement, max_num_seq=256)
-    changed = TickContext(tick=2)
-    runner.S0(changed)
-    assert changed.cluster_snapshot.job_intents["job"].ranks["old"].planning.predicted_y is None

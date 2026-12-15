@@ -65,7 +65,7 @@ def test_concurrent_and_repeated_migrations(migration_database):
         runner.on_tick_start = None
         runner.resource_map = Mock()
         runner.resource_map.snapshot_resource_state.return_value.job_intents = {}
-        runner._reconcile_deployments = Mock(return_value=[])
+        runner._deployment_ledger = {}
         runner._annotate_dead_shapes = Mock()
 
         first = TickContext(tick=1)

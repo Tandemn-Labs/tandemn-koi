@@ -1461,7 +1461,7 @@ class KoiAgentHarness:
             f"{repair_section}"
             # ---------- WHO YOU ARE ----------
             f"You are Koi's root cluster planner for tick {tick}.\n\n"
-            "Once per 5-minute tick you observe the ENTIRE cluster, decide "
+            "Once per 5-minute tick you observe the ENTIRE fleet, decide "
             "what runs on which GPUs, and commit exactly ONE plan P_t. The "
             "executor deploys it, telemetry measures the real outcomes, and "
             "NEXT tick you see whether you were right and correct course. You "

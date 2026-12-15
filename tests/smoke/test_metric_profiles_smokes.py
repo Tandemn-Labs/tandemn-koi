@@ -20,7 +20,6 @@ EXPECTED_QUERIES = {
         "prefill_observations_per_second",
         "decode_observations_per_second",
         "prefill_decode_time_ratio",
-        "num_kv_blocks_mean",
     },
     "dcgm_promql.json": {
         "gpu_memory_used_fraction_mean",

@@ -10,7 +10,7 @@ One tick is a closed learning loop:
 
     S0 ENTER_TICK     Freeze a consistent snapshot; reset per-tick caches
                       (user envelopes, validated BudgetBook).
-    S1 OBSERVE        Pull per-rank telemetry bundles for [t-1, t].
+    S1 OBSERVE        Collect rank observations for the saved time window.
     S2 VALIDATE       Per rank: residuals -> applicable mechanisms ->
                       per-mechanism (V-CUSUM, Y-CUSUM) -> per-mechanism Q ->
                       ICP per edge -> one EvidenceRow appended.
@@ -27,9 +27,8 @@ One tick is a closed learning loop:
                       protocol, and best-of-K selection.
     S5 VALIDATE_PLAN  PlanValidator (C0..C7). One repair iteration back to
                       S4 with violations; second failure -> keep-all.
-    S6 DEPLOY         Executor submission (A/B canary semantics); record
-                      swap bookkeeping for next tick's observed_swap_rate;
-                      persist trace.
+    S6 DEPLOY         Trace the validated plan and record any submission feedback.
+                      TODO (hetarth): delivery is not wired yet.
     S7 EXIT_TICK      Sleep the REMAINDER of the tick interval (interval
                       minus elapsed), so ticks do not drift.
 
@@ -69,21 +68,17 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
-from psycopg import sql
 from src.config.hyperparameters import PARTIAL_DIVERGENCE_BETA
 from src.core.models import (
-    LADDER_ACTIONS,
     SWAP_BUDGET_ACTIONS,
     ActionType,
     EvidenceRow,
-    Placement,
     Plan,
     PlanAction,
     RankPlanningView,
@@ -96,6 +91,7 @@ from src.infra.deployment_x import (
     build_deployment_x,
     build_deployment_x_index,
 )
+from src.infra.metrics.base import RankKey, RankObservations
 from src.infra.resource_map import placement_environment
 from src.validation.cusum import CusumResult
 from src.validation.icp import ICPResult
@@ -134,8 +130,8 @@ class TickContext:
     """Per-tick scratch space carrying every artifact a tick produces.
 
     Everything needed to trace, replay, and debug one tick lives here:
-    the snapshot, the telemetry bundle, the evidence rows written, the
-    candidate and validated plans, deploy acks, per-state durations, and
+    the snapshot, the rank observations, the evidence rows written, the
+    candidate and validated plans, per-state durations, and
     the failure record when a tick aborts.
     """
 
@@ -145,7 +141,7 @@ class TickContext:
     telemetry_end: datetime | None = None
 
     cluster_snapshot: Any = None
-    telemetry: Any = None
+    telemetry: dict[RankKey, RankObservations] = field(default_factory=dict)
     telemetry_diagnostics: dict[str, Any] = field(default_factory=dict)
     deployment_x: Any = None
     evidence_rows: list[Any] = field(default_factory=list)
@@ -155,7 +151,7 @@ class TickContext:
     new_slow_state: Any = None
     candidate_plan: Any = None
     validated_plan: Any = None
-    deploy_acks: list[Any] = field(default_factory=list)
+    deploy_acks: list[dict[str, Any]] = field(default_factory=list)
     deployment_reconciliation: list[dict[str, Any]] = field(default_factory=list)
     active_health: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -196,16 +192,12 @@ class TickRunner:
 
     should_stop ends the terminal wait without interrupting active states.
 
-    Construction wires every component. The telemetry adapter must yield
-        per-rank bundles via iter_per_rank(telemetry); each bundle exposes:
-        job_id, rank_id, observed V/Y trajectories, committed_mechanism_id,
-        and optionally deploy_timestamp_utc. Deploy-time X and predictions come
-        from Store/catalog snapshots, not telemetry.
+    Telemetry supplies measured V/Y. The frozen snapshot supplies deployment X
+    and any associated prediction metadata.
 
     Args:
         evidence_store: Append-only EvidenceRow ledger (EvidenceService).
-        telemetry: Adapter with collect_telemetry(tick_start, tick_end, snapshot)
-            and iter_per_rank(bundle).
+        telemetry: Federated collector called with the saved window and snapshot.
         cusum: Cusum instance (V and Y trajectory drift).
         icp: ICP instance (per-edge invariance).
         quadrant_validator: QuadrantValidator (two-verdict classify).
@@ -218,7 +210,6 @@ class TickRunner:
         agent: KoiAgentHarness (run_agent_loop / receive_validator_feedback).
         plan_validator: Validator with val_plan(plan, cluster_snapshot,
             slow_state) -> result(.feasible, .violations).
-        executor: Deterministic deployer with send_to_executor(plan).
         candidate_graph: CandidateGraph; defaults to the one inside
             confidence_service.
         tchebycheff: Optional module exposing compute_tchebycheff, used to
@@ -248,7 +239,6 @@ class TickRunner:
         resource_map,
         agent,
         plan_validator,
-        executor,
         candidate_graph=None,
         tchebycheff=None,
         trace_logger=None,
@@ -270,7 +260,6 @@ class TickRunner:
         self.resource_map = resource_map
         self.agent = agent
         self.plan_validator = plan_validator
-        self.executor = executor
         self._pool = pool
         self.candidate_graph = candidate_graph or getattr(
             confidence_service, "candidate_graph", None
@@ -284,11 +273,11 @@ class TickRunner:
         self.typical_ranges = typical_ranges or getattr(slow_loop, "typical_ranges", {})
 
         self._bundle_cache: dict[str, _MechanismBundle] = {}
-        # Swap bookkeeping recorded in S6, consumed by next tick's S3.
-        self._last_swap_count: int = 0
-        self._last_active_count: int = 0
+        self._last_submission_tick: int | None = None
+        self._last_swap_count = 0
+        self._last_active_count = 0
         self._deployment_ledger: dict[str, dict[str, Any]] = {}
-        self._prediction_ledger: dict[tuple[str, str], RankPlanningView] = {}
+        self._prediction_ledger: dict[RankKey, RankPlanningView] = {}
         self._health_state: dict[str, dict[str, Any]] = {}
         # Run-lifetime memory of shapes that launched and served nothing under
         # load, keyed (model_id, gpu_type, tp, pp). Surfaced on job descriptors
@@ -424,21 +413,20 @@ class TickRunner:
         return row["telemetry_start"].astimezone(UTC), row["telemetry_end"].astimezone(UTC)
 
     def S1(self, ctx: TickContext) -> FSMState:
-        """Pull telemetry and build deploy-time X for the [t-1, t] window.
-
-        Telemetry owns runtime V/Y. The S0 snapshot owns deployment X inputs.
-        """
+        """Collect rank observations for the saved window and build deployment X."""
+        if ctx.telemetry_start is None or ctx.telemetry_end is None:
+            raise RuntimeError("S0 must assign a telemetry window before S1")
         ctx.telemetry = self.telemetry.collect_telemetry(
-            tick_start=ctx.tick - 1,
-            tick_end=ctx.tick,
             snapshot=ctx.cluster_snapshot,
+            start=ctx.telemetry_start,
+            end=ctx.telemetry_end,
         )
         ctx.deployment_x = self._build_deployment_x_index(ctx)
         ctx.telemetry_diagnostics = self._telemetry_diagnostics(ctx)
         return FSMState.S2_VALIDATE
 
     def S2(self, ctx: TickContext) -> FSMState:
-        """Validate every deployed rank and write the evidence backbone.
+        """Validate observed ranks and write the evidence backbone.
 
         Per rank: compute residuals; resolve applicable mechanisms
         (committed + scope matches, restricted to bundles fully observable
@@ -447,8 +435,7 @@ class TickRunner:
         applicable bundles; append one EvidenceRow. S3 evaluates the
         immutable decision-time DRO band before feeding this row's residual.
 
-        No Beta updates here - S2 writes evidence, S3 reads it. The
-        separation keeps S2 idempotent for replay.
+        No Beta updates here - S2 writes evidence, S3 reads it.
         """
         self.resource_map.reconcile_job_statuses(ctx.cluster_snapshot)
         # TODO(evidence PR): persist all RM rank statuses; learn only from rows with evidence.
@@ -457,51 +444,66 @@ class TickRunner:
         cached_v_params = self.slow_loop.get_sss_cusum_params_v()
         cached_y_params = self.slow_loop.get_sss_cusum_params_y()
         snapshot = ctx.cluster_snapshot
-        jobs = snapshot.active_jobs() if snapshot is not None else []
-        job_features = {view.job["job_id"]: view.job for view in jobs}
-        health_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        health_samples: dict[str, list[dict[str, float]]] = defaultdict(list)
         seen_streak_keys: set[tuple[str, str]] = set()
         tick_icp_details: dict[str, dict[str, Any]] = {}
         x_fields = getattr(self.candidate_graph, "x", ())
 
-        # if ctx.deployment_x is None:
-        #     ctx.deployment_x = self._build_deployment_x_index(ctx)
+        for (job_id, rank_id), observations in ctx.telemetry.items():
+            # Even an empty rank contributes a row to health coverage, not evidence.
+            v_obs = cast(dict[str, np.ndarray], observations.v)
+            y_obs = cast(dict[str, np.ndarray], observations.y)
+            y_observed_mean = {name: float(np.mean(arr)) for name, arr in y_obs.items() if len(arr)}
+            usable_v = {
+                name: arr for name, arr in v_obs.items() if name not in observations.partial_fields
+            }
+            queue_depth = max(
+                (float(value) for value in usable_v.get("depth_req_q", ())),
+                default=None,
+            )
+            health_sample = {
+                name: value
+                for name, value in y_observed_mean.items()
+                if name not in observations.partial_fields
+            }
+            if queue_depth is not None:
+                health_sample["depth_req_q"] = queue_depth
+            health_samples[job_id].append(health_sample)
+            if not v_obs and not y_obs:
+                continue
 
-        for rank_telem in self.telemetry.iter_per_rank(ctx.telemetry):
-            job_id = str(rank_telem.job_id)
-            rank_id = getattr(rank_telem, "rank_id", None)
-            features = ctx.deployment_x.resolve(job_id, rank_id)
-            assert rank_id is not None
-            rank = snapshot.get_job_detail(job_id).ranks[rank_id]
+            job = snapshot.get_job_detail(job_id)
+            rank = job.ranks[rank_id]
             planning = rank.planning
+            features = ctx.deployment_x.resolve(job_id, rank_id)
             x = {name: value for name, value in features.items() if name in x_fields}
             x["workload_type"] = features["workload_type"]
             env_label = placement_environment(rank.placement, snapshot)
-            v_obs = dict(rank_telem.v_observed)
             v_pred = dict(planning.predicted_v or {})
-            y_obs = dict(rank_telem.y_observed)
             y_pred = dict(planning.predicted_y or {})
 
-            residuals_per_v = self._residuals(v_obs, v_pred)
-            comparable_y_obs = dict(y_obs)
-            mode = ctx.cluster_snapshot.job_intents[job_id].job["kind"]
-            queue_depth = max(
-                (float(value) for value in v_obs.get("depth_req_q", [])),
-                default=0.0,
-            )
-            if mode == "online":
-                if queue_depth <= 0:
+            residuals_per_v = self._residuals(usable_v, v_pred)
+            comparable_y_obs = {
+                name: arr for name, arr in y_obs.items() if name not in observations.partial_fields
+            }
+            if job.job["kind"] == "online":
+                if queue_depth is None or queue_depth <= 0:
                     comparable_y_obs.pop("throughput_token_per_sec", None)
-                else:
+                # Comparing engine latency to a prediction requires known idle queue conditions.
+                if queue_depth is None or queue_depth > 0:
                     comparable_y_obs.pop("p99_ttft_ms", None)
                     comparable_y_obs.pop("p99_tpot_ms", None)
             residuals_per_y = self._residuals(comparable_y_obs, y_pred)
-            y_observed_mean = {name: float(np.mean(arr)) for name, arr in y_obs.items() if len(arr)}
             # Zero throughput with a backlog is the strongest observation a rank can
             # make: the shape ran and served nothing. Remember it for the run and let
             # it classify below even though no latency could be measured.
-            observed_tps = y_observed_mean.get("throughput_token_per_sec")
-            starved = observed_tps is not None and observed_tps <= 0.0 and queue_depth > 0
+            observed_tps = health_sample.get("throughput_token_per_sec")
+            starved = (
+                observed_tps is not None
+                and observed_tps <= 0.0
+                and queue_depth is not None
+                and queue_depth > 0
+            )
             streak_key = (job_id, rank_id)
             seen_streak_keys.add(streak_key)
             if starved:
@@ -511,25 +513,14 @@ class TickRunner:
                 if observed_tps is not None and observed_tps > 0.0:
                     # The shape serves after all (recovered, or fixed mid-run): lift
                     # the mark so it can be proposed again.
-                    self._clear_dead_shape(job_features.get(job_id, {}), env_label, x)
+                    self._clear_dead_shape(job.job, env_label, x)
             dead_rank = starved and self._starved_streaks[streak_key] >= _DEAD_SHAPE_STREAK_TICKS
-            if dead_rank:
-                self._record_dead_shape(
-                    ctx, job_id, rank_id, job_features.get(job_id, {}), env_label, x, queue_depth
-                )
-            health_sample = dict(y_observed_mean)
-            if len(v_obs.get("depth_req_q", [])):
-                health_sample["depth_req_q"] = max(float(value) for value in v_obs["depth_req_q"])
-            health_sample["telemetry_complete"] = bool(
-                getattr(rank_telem, "health_observed_replicas", 1)
-                >= getattr(rank_telem, "expected_replicas", 1)
-            )
-            health_samples[job_id].append(health_sample)
+            if dead_rank and queue_depth is not None:
+                self._record_dead_shape(ctx, job_id, rank_id, job.job, env_label, x, queue_depth)
 
-            committed = self._committed_mechanism_id(rank_telem) or planning.mechanism_id
             applicable = self._applicable_mechanisms(
                 features,
-                committed,
+                planning.mechanism_id,
                 diagnostics=ctx.mechanism_diagnostics,
                 job_id=job_id,
                 rank_id=rank_id,
@@ -637,13 +628,12 @@ class TickRunner:
             ctx.mechanism_diagnostics.extend(rank_diagnostics)
 
             j_realized = self._j_realized(y_observed_mean, w_t_snapshot, z_star_snapshot)
-            deploy_timestamp = getattr(rank_telem, "deploy_timestamp_utc", None)
-            if deploy_timestamp is None:
-                deploy_timestamp = time.time()
             row = EvidenceRow(
                 row_id=f"{ctx.tick}_{job_id}_{rank_id}",
                 tick=ctx.tick,
-                deploy_timestamp_utc=float(deploy_timestamp),
+                # TODO (hetarth) shortcut: RM reports no launch time; use capture time until EvidenceRow migrates.
+                # TODO : finish this in Evidence Row PR
+                deploy_timestamp_utc=snapshot.captured_at.timestamp(),
                 job_id=job_id,
                 rank_id=rank_id,
                 env_label=env_label,
@@ -678,7 +668,7 @@ class TickRunner:
         self._starved_streaks = {
             key: streak for key, streak in self._starved_streaks.items() if key in seen_streak_keys
         }
-        ctx.active_health = self._update_active_health(ctx, job_features, health_samples)
+        ctx.active_health = self._update_active_health(ctx, health_samples)
 
         return FSMState.S3_SLOW_UPDATE
 
@@ -926,45 +916,28 @@ class TickRunner:
         return FSMState.S6_DEPLOY
 
     def S6(self, ctx: TickContext) -> FSMState:
-        """Submit the validated plan and record swap bookkeeping.
-
-        The executor owns A/B canary semantics and submits only changed or
-        new ladders (keep / defer are bookkeeping).
-        The swap count recorded here feeds next tick's observed_swap_rate,
-        which drives lambda_swit.
-        """
-        new_attempts = self._record_deployment_requests(ctx)
-        try:
-            with (
-                self._pool.connection() if self._pool is not None else nullcontext() as conn,
-                conn.transaction() if conn is not None else nullcontext(),
+        """Keep rollout and learning feedback only for plans actually submitted."""
+        acks = self._submit_plan(ctx.validated_plan)
+        if acks is not None:
+            if not acks or any(
+                ack.get("status") not in {"accepted", "created", "rejected", "failed", "error"}
+                for ack in acks
             ):
-                if conn is not None:
-                    self._persist_placements(conn, ctx.validated_plan)
-                # shortcut: submission is not atomic with SQL commit; reconcile this in the executor/CRD migration.
-                ctx.deploy_acks = self.executor.send_to_executor(ctx.validated_plan)
-                if any(
-                    ack.get("status", "").lower() in {"failed", "rejected", "error"}
-                    for ack in ctx.deploy_acks or []
-                ):
-                    raise RuntimeError("executor rejected the plan")
-        except Exception as exc:
-            self._record_deployment_acks(
-                new_attempts,
-                [{"status": "error", "error": str(exc)}],
-                ctx.tick,
+                raise ValueError("plan submission returned no definitive acknowledgement")
+            ctx.deploy_acks = acks
+            attempts = self._record_deployment_requests(ctx)
+            if not self._record_deployment_acks(attempts, acks, ctx.tick):
+                raise RuntimeError("plan submission rejected")
+            self._record_prediction_ledger(ctx)
+            active_ids = {view.job["job_id"] for view in ctx.cluster_snapshot.active_jobs()}
+            self._last_active_count = len(active_ids)
+            self._last_swap_count = sum(
+                action.type in SWAP_BUDGET_ACTIONS and action.job_id in active_ids
+                for action in ctx.validated_plan.actions
             )
-            raise
-        self._record_deployment_acks(new_attempts, ctx.deploy_acks, ctx.tick)
-        self._record_prediction_ledger(ctx)
-
-        self._last_swap_count = self._count_plan_swaps(ctx)
-        self._last_active_count = self._active_job_count(ctx)
-
-        if self.trace is not None:
-            persist_tick = getattr(self.trace, "persist_tick", None)
-            if not callable(persist_tick):
-                return FSMState.S7_EXIT_TICK
+            self._last_submission_tick = ctx.tick
+        persist_tick = getattr(self.trace, "persist_tick", None)
+        if callable(persist_tick):
             try:
                 persist_tick(ctx)
             except Exception:
@@ -972,30 +945,26 @@ class TickRunner:
         return FSMState.S7_EXIT_TICK
 
     @staticmethod
-    def _persist_placements(conn, plan: Plan) -> None:
-        """Write evaluated current placements within S6's transaction."""
-        columns = tuple(item.name for item in fields(Placement))
-        insert = sql.SQL("INSERT INTO placement (job_id, {}) VALUES (%s, {})").format(
-            sql.SQL(", ").join(map(sql.Identifier, columns)),
-            sql.SQL(", ").join(sql.Placeholder() for _ in columns),
-        )
-        for action in plan.actions:
-            if action.type not in LADDER_ACTIONS and action.type != ActionType.TERMINATE:
-                continue
-            if action.type in LADDER_ACTIONS and not action.ladder:
-                raise ValueError(f"job {action.job_id}: deployment requires placements")
-            conn.execute("DELETE FROM placement WHERE job_id = %s", (action.job_id,))
-            if action.type == ActionType.TERMINATE:
-                continue
-            for rank in action.ladder or []:
-                if not rank.placement.rank_id:
-                    raise ValueError(f"job {action.job_id}: committed placement requires rank_id")
-                conn.execute(
-                    insert, (action.job_id, *(getattr(rank.placement, name) for name in columns))
-                )
+    def _submit_plan(plan: Plan) -> list[dict[str, Any]] | None:
+        """Return plan-level delivery receipts, or None if no submission was made.
 
+        The delivery path must make accepted placements available to the next RM
+        snapshot. Validation alone must never write a committed placement.
+        """
+        # TODO: Convert Plan to PlanCRD and send it to the GitOps Layer
+        return None
+
+    def _observed_swap_rate(self, ctx: TickContext) -> float | None:
+        """Use the previous tick's accepted plan; an unsent tick is not a zero-swap plan."""
+        if self._last_submission_tick == ctx.tick - 1 and self._last_active_count:
+            return self._last_swap_count / self._last_active_count
+        return None
+
+    # TODO (hetarth): Code Smells - not readable and doing too many things
     def _reconcile_deployments(self, ctx: TickContext) -> list[dict[str, Any]]:
         """Compare prior PLACE/SWAP requests with the next frozen active snapshot."""
+        if not self._deployment_ledger:
+            return []
         snapshot = ctx.cluster_snapshot
         active_jobs = snapshot.active_jobs() if snapshot is not None else []
         active_ranks: dict[str, set[str]] = defaultdict(set)
@@ -1004,6 +973,15 @@ class TickRunner:
             jid = view.job["job_id"]
             active_shapes[jid] = {}
             for entry in view.active_ranks():
+                if not any(
+                    chain.status.phase
+                    in {
+                        resource_map_pb2.WORKLOAD_PHASE_RUNNING,
+                        resource_map_pb2.WORKLOAD_PHASE_DEGRADED,
+                    }
+                    for chain in entry.resource_state.chains
+                ):
+                    continue
                 rank = entry.placement
                 rank_id = rank.rank_id
                 if rank_id:
@@ -1028,7 +1006,8 @@ class TickRunner:
                 (
                     attempt
                     for attempt in attempts
-                    if self._deployment_attempt_active(
+                    if attempt.get("state") != "executor_rejected"
+                    and self._deployment_attempt_active(
                         attempt,
                         active_ranks.get(jid, set()),
                         active_shapes.get(jid, {}),
@@ -1167,7 +1146,7 @@ class TickRunner:
         attempt_refs: list[tuple[str, int]],
         acks: list[Any],
         tick: int,
-    ) -> None:
+    ) -> bool:
         copied_acks = copy.deepcopy(list(acks or []))
         rejected = any(
             str((ack or {}).get("status") or "").lower() in {"failed", "rejected", "error"}
@@ -1191,6 +1170,7 @@ class TickRunner:
             if rejected:
                 attempt["terminal_tick"] = tick
                 attempt["retry_after_tick"] = tick + _DEPLOYMENT_RETRY_BACKOFF_TICKS
+        return not rejected
 
     @staticmethod
     def _deployment_shape_signature(raw: dict[str, Any]) -> tuple:
@@ -1338,25 +1318,24 @@ class TickRunner:
                     dead.values(), key=lambda item: (item["gpu_type"], item["tp"], item["pp"])
                 )
 
-    # TODO (hetarth): why is this function needed?
+    # TODO (hetarth): Code Smells
+    # why is it needed and split it into different sub components
+    # especially around partial samples and all
+    # How is this used by the Agent during planning?
     def _update_active_health(
         self,
         ctx: TickContext,
-        job_features: dict[str, dict[str, Any]],
-        samples: dict[str, list[dict[str, Any]]],
+        samples: dict[str, list[dict[str, float]]],
     ) -> dict[str, dict[str, Any]]:
         health: dict[str, dict[str, Any]] = {}
         active_jobs = ctx.cluster_snapshot.active_jobs()
-        incomplete_jobs = {
-            str(item.get("job_id"))
-            for item in (ctx.telemetry_diagnostics.get("missing_ranks") or [])
-            if item.get("job_id")
-        }
         for view in active_jobs:
             job = view.job
             jid = job["job_id"]
             rows = samples.get(jid, [])
-            features = job_features.get(jid, {})
+            job_type = job["kind"]
+            ttft_target = job.get("target_p99_ttft_ms")
+            tpot_target = job.get("target_p99_tpot_ms")
             observed = {
                 name: max(
                     (float(row[name]) for row in rows if row.get(name) is not None),
@@ -1369,38 +1348,41 @@ class TickRunner:
                 for row in rows
                 if row.get("throughput_token_per_sec") is not None
             ]
-            observed_throughput = sum(throughput_values) if throughput_values else None
+            # A partial sum would make healthy, unmeasured ranks look like zero throughput.
+            observed_throughput = (
+                sum(throughput_values) if rows and len(throughput_values) == len(rows) else None
+            )
             observed["throughput_token_per_sec"] = observed_throughput
+            required_fields = ["throughput_token_per_sec"]
+            if job_type == "online":
+                required_fields.append("depth_req_q")
+                if ttft_target is not None:
+                    required_fields.append("p99_ttft_ms")
+                if tpot_target is not None:
+                    required_fields.append("p99_tpot_ms")
+            telemetry_incomplete = not rows or any(
+                row.get(name) is None for row in rows for name in required_fields
+            )
             reasons = []
-            ttft_target = features.get("target_p99_ttft_ms")
-            tpot_target = features.get("target_p99_tpot_ms")
             previous = self._health_state.get(jid, {})
-            previous_depth = float(previous.get("last_queue_depth") or 0.0)
-            current_depth = float(observed["depth_req_q"] or 0.0)
+            previous_depth = previous.get("last_queue_depth")
+            current_depth = observed["depth_req_q"]
+            complete_depth = (
+                current_depth if all(row.get("depth_req_q") is not None for row in rows) else None
+            )
+            has_backlog = current_depth is not None and current_depth > 0
+            queue_critical = current_depth is not None and current_depth >= 100
             try:
-                job_type = str(
-                    features.get("type")
-                    or features.get("workload_type")
-                    or job.get("kind")
-                    or "online"
-                ).lower()
                 if job_type == "batch":
-                    deadline_hours = features.get("deadline_hours")
-                    if deadline_hours is None:
-                        deadline_hours = features.get("deadline_hrs", 24.0)
-                    required_throughput = float(features.get("total_token_budget") or 0.0) / max(
+                    required_throughput = float(job.get("total_token_budget") or 0.0) / max(
                         1.0,
-                        float(deadline_hours) * 3600.0,
+                        float(job.get("deadline_hrs", 24.0)) * 3600.0,
                     )
                 else:
                     required_throughput = (
-                        float(features.get("request_arrival_rate") or 0.0)
-                        * float(
-                            features.get("osl_token_avg")
-                            or features.get("output_len_tokens_avg")
-                            or 0.0
-                        )
-                        * float(features.get("headroom_factor") or 1.5)
+                        float(job.get("request_arrival_rate") or 0.0)
+                        * float(job.get("osl_token_avg") or 0.0)
+                        * float(job.get("headroom_factor") or 1.5)
                     )
             except (TypeError, ValueError, OverflowError):
                 required_throughput = 0.0
@@ -1414,7 +1396,6 @@ class TickRunner:
                 ):
                     reasons.append("throughput_shortfall")
             else:
-                has_backlog = current_depth > 0
                 if has_backlog and observed_throughput is not None and observed_throughput <= 0:
                     reasons.append("zero_throughput")
                 elif (
@@ -1436,23 +1417,23 @@ class TickRunner:
                     and observed["p99_tpot_ms"] > float(tpot_target)
                 ):
                     reasons.append("tpot_breach")
-                if current_depth >= 10 and current_depth > max(10.0, previous_depth * 1.1):
+                if (
+                    complete_depth is not None
+                    and previous_depth is not None
+                    and complete_depth > max(10.0, previous_depth * 1.1)
+                ):
                     reasons.append("queue_growing")
-                if current_depth >= 100:
+                if queue_critical:
                     reasons.append("queue_critical")
-            complete_samples = bool(rows) and all(
-                sample.get("telemetry_complete") is True for sample in rows
-            )
-            telemetry_incomplete = jid in incomplete_jobs or not complete_samples
             critical = (
                 "zero_throughput" in reasons
                 or (
                     observed_throughput is not None
                     and required_throughput > 0
                     and observed_throughput < 0.1 * required_throughput
-                    and (job_type == "batch" or current_depth > 0)
+                    and (job_type == "batch" or has_backlog)
                 )
-                or (job_type != "batch" and current_depth >= 100)
+                or (job_type != "batch" and queue_critical)
                 or (
                     job_type != "batch"
                     and ttft_target
@@ -1460,68 +1441,57 @@ class TickRunner:
                     and observed["p99_ttft_ms"] >= 3 * float(ttft_target)
                 )
             )
-            if telemetry_incomplete and not critical:
-                entry = {
-                    "status": "unknown",
-                    "reasons": ["telemetry_incomplete"],
-                    "unhealthy_ticks": int(previous.get("unhealthy_ticks", 0)),
-                    "observed": observed,
-                    "observed_slo_met": None,
-                    "rehabilitation_eligible": False,
-                    "last_swap_tick": int(previous.get("last_swap_tick", -10_000)),
-                    "swap_cooldown_ticks": int(previous.get("swap_cooldown_ticks", 2) or 2),
-                    "last_queue_depth": float(previous.get("last_queue_depth") or 0.0),
-                }
-                self._health_state[jid] = copy.deepcopy(entry)
-                # TODO (hetarth): why is this deepcopy needed?
-                ctx.cluster_snapshot.job_intents[jid].job["health"] = copy.deepcopy(entry)
-                job["recent_failures"] = entry["unhealthy_ticks"]
-                health[jid] = copy.deepcopy(entry)
-                continue
-            if telemetry_incomplete:
-                reasons.append("telemetry_incomplete")
-            streak = int(previous.get("unhealthy_ticks", 0)) + 1 if reasons else 0
+            unknown = telemetry_incomplete and not reasons
+            streak = int(previous.get("unhealthy_ticks", 0))
+            if reasons:
+                streak += 1
+            elif not unknown:
+                streak = 0
             last_swap_tick = int(previous.get("last_swap_tick", -10_000))
             swap_cooldown = int(previous.get("swap_cooldown_ticks", 2) or 2)
             # A job serving nothing under load keeps the base cooldown: with dead
             # shapes remembered, each retry lands on different hardware, and speed
             # matters more than damping there.
             effective_cooldown = 2 if "zero_throughput" in reasons else swap_cooldown
-            status = (
-                "critical"
-                if critical
-                else "degraded"
-                if reasons
-                else "healthy"
-                if rows
-                else "unknown"
+            slo_breached = any(
+                reason in reasons
+                for reason in (
+                    "zero_throughput",
+                    "throughput_shortfall",
+                    "ttft_breach",
+                    "tpot_breach",
+                )
             )
+            if telemetry_incomplete:
+                reasons.append("telemetry_incomplete")
+            if unknown:
+                status = "unknown"
+            elif critical:
+                status = "critical"
+            else:
+                status = "degraded" if reasons else "healthy"
             entry = {
                 "status": status,
                 "reasons": reasons,
                 "unhealthy_ticks": streak,
                 "observed": observed,
-                "observed_slo_met": None
+                "observed_slo_met": False
+                if slo_breached
+                else None
                 if telemetry_incomplete
-                else bool(rows)
-                and not any(
-                    reason in reasons
-                    for reason in (
-                        "zero_throughput",
-                        "throughput_shortfall",
-                        "ttft_breach",
-                        "tpot_breach",
-                    )
-                ),
+                else True,
+                "telemetry_complete": not telemetry_incomplete,
                 "rehabilitation_eligible": bool(
-                    (critical or streak >= 2) and ctx.tick - last_swap_tick >= effective_cooldown
+                    not unknown
+                    and (critical or streak >= 2)
+                    and ctx.tick - last_swap_tick >= effective_cooldown
                 ),
                 "last_swap_tick": last_swap_tick,
                 "swap_cooldown_ticks": swap_cooldown,
-                "last_queue_depth": current_depth,
+                "last_queue_depth": complete_depth,
             }
+            # TODO (hetarth): why is this deepcopy needed?
             self._health_state[jid] = copy.deepcopy(entry)
-            # TODO (hetarth): why is deepcopy needeD?
             ctx.cluster_snapshot.job_intents[jid].job["health"] = copy.deepcopy(entry)
             job["recent_failures"] = streak
             health[jid] = copy.deepcopy(entry)
@@ -1533,7 +1503,6 @@ class TickRunner:
 
     def _handle_s7(self, ctx: TickContext) -> None:
         """Wait the tick remainder unless shutdown is requested."""
-        self._last_abort_signature: tuple[str | None, str, Any] | None = None
         self._sleep_tick_remainder(ctx)
 
     def _sleep_tick_remainder(self, ctx: TickContext) -> None:
@@ -1551,29 +1520,15 @@ class TickRunner:
         else:
             log.warning("tick %d overran its interval by %.1fs", ctx.tick, -remaining)
 
+    # TODO (hetarth) : we had the last abort signature function here in the legacy implementation
+    # it was added to make the build all function that enabled no plan to be sent if there is a problem
+    # in planning.
     def _handle_abort(self, ctx: TickContext) -> None:
-        """Hold the cluster safe after an unrecoverable error, at tick pace.
-
-        The first abort of a failure deploys the keep-all fallback; repeats of
-        the SAME failure skip the redeploy (the fallback is already the live
-        plan) so a persistent observe error cannot spam the executor, and the
-        abort path sleeps the tick remainder exactly like S7 so it cannot spin
-        (koi_debug_run_v4: 1,744 machine-speed aborts, 244 deployed plans).
-        """
-        signature = (
-            type(ctx.error).__name__ if ctx.error is not None else None,
-            str(ctx.error),
-            getattr(getattr(ctx, "aborted_from_state", None), "value", None),
-        )
-        if signature == getattr(self, "_last_abort_signature", None):
-            log.warning("repeat abort (%s); fallback already deployed, holding", signature[1])
-        else:
-            try:
-                ctx.validated_plan = self._fallback_keep_all(ctx)
-                ctx.deploy_acks = self.executor.send_to_executor(ctx.validated_plan)
-            except Exception:
-                log.exception("keep-all fallback deploy failed; cluster held this tick")
-            self._last_abort_signature = signature
+        """Trace a keep-all fallback without submitting it, then wait at tick pace."""
+        try:
+            ctx.validated_plan = self._fallback_keep_all(ctx)
+        except Exception:
+            log.exception("could not build keep-all fallback at tick %d", ctx.tick)
         if self.trace is not None:
             persist_tick = getattr(self.trace, "persist_tick", None)
             if callable(persist_tick):
@@ -1596,38 +1551,41 @@ class TickRunner:
         return build_deployment_x_index(ctx.cluster_snapshot, x_fields=x_fields)
 
     def _telemetry_diagnostics(self, ctx: TickContext) -> dict[str, Any]:
-        """Summarize S1 coverage without embedding raw telemetry rows."""
-        by_rank = getattr(ctx.deployment_x, "by_rank", {}) or {}
-        expected = {(str(job_id), str(rank_id)) for job_id, rank_id in by_rank}
-        observed = list(self.telemetry.iter_per_rank(ctx.telemetry))
-        observed_by_rank = {(str(rank.job_id), str(rank.rank_id)): rank for rank in observed}
+        """The collector includes every eligible rank, even if it has no samples."""
+        observed = {key: rank for key, rank in ctx.telemetry.items() if rank.v or rank.y}
         return {
-            "window": {
-                "start": getattr(ctx.telemetry, "start", None),
-                "end": getattr(ctx.telemetry, "end", None),
-            },
-            "expected_rank_count": len(expected),
-            "observed_rank_count": len(observed_by_rank),
+            "window": {"start": ctx.telemetry_start, "end": ctx.telemetry_end},
+            "expected_rank_count": len(ctx.telemetry),
+            "observed_rank_count": len(observed),
             "missing_ranks": [
                 {"job_id": job_id, "rank_id": rank_id}
-                for job_id, rank_id in sorted(expected - set(observed_by_rank))
-            ],
-            "unexpected_ranks": [
-                {"job_id": job_id, "rank_id": rank_id}
-                for job_id, rank_id in sorted(set(observed_by_rank) - expected)
+                for job_id, rank_id in sorted(ctx.telemetry.keys() - observed.keys())
             ],
             "observed_ranks": [
                 {
                     "job_id": job_id,
                     "rank_id": rank_id,
                     "v_sample_counts": {
-                        name: len(values) for name, values in rank.v_observed.items()
+                        name: len(values)
+                        for name, values in cast(Mapping[str, np.ndarray], rank.v).items()
                     },
                     "y_sample_counts": {
-                        name: len(values) for name, values in rank.y_observed.items()
+                        name: len(values)
+                        for name, values in cast(Mapping[str, np.ndarray], rank.y).items()
                     },
                 }
-                for (job_id, rank_id), rank in sorted(observed_by_rank.items())
+                for (job_id, rank_id), rank in sorted(observed.items())
+            ],
+            "query_messages": [
+                {
+                    "job_id": job_id,
+                    "rank_id": rank_id,
+                    "warnings": rank.warnings,
+                    "infos": rank.infos,
+                    "partial_fields": sorted(rank.partial_fields),
+                }
+                for (job_id, rank_id), rank in sorted(ctx.telemetry.items())
+                if rank.warnings or rank.infos
             ],
         }
 
@@ -1649,17 +1607,6 @@ class TickRunner:
                     continue
             out[name] = obs_arr - pred_arr
         return out
-
-    @staticmethod
-    def _committed_mechanism_id(rank_telem) -> str | None:
-        """The mechanism the agent committed to at deploy time."""
-        committed = getattr(rank_telem, "committed_mechanism_id", None)
-        if committed is not None:
-            return committed
-        mech = getattr(rank_telem, "mechanism", None)
-        if mech is not None:
-            return getattr(mech, "mechanism_id", None)
-        return getattr(rank_telem, "mechanism_id", None)
 
     def _applicable_mechanisms(
         self,
@@ -1911,19 +1858,6 @@ class TickRunner:
         """Convert an optional numeric debug value without affecting control flow."""
         return None if value is None else float(value)
 
-    def _observed_swap_rate(self, ctx: TickContext) -> float:
-        """Fraction of active jobs swapped by LAST tick's deployed plan.
-
-        Recorded in S6 (swap count and active count); falls back to a
-        snapshot-provided rate, then 0.0. Drives lambda_swit.
-        """
-        if self._last_active_count > 0:
-            return self._last_swap_count / self._last_active_count
-        snapshot = ctx.cluster_snapshot
-        if snapshot is not None and hasattr(snapshot, "observed_swap_rate"):
-            return float(snapshot.observed_swap_rate())
-        return 0.0
-
     def _observed_coverage_details(self, ctx: TickContext) -> dict[str, Any]:
         """Evaluate outcomes against immutable DRO bands persisted at decision time.
 
@@ -2043,30 +1977,6 @@ class TickRunner:
     # S6 / fallback helpers
     # ------------------------------------------------------------------
 
-    def _count_plan_swaps(self, ctx: TickContext) -> int:
-        """Active jobs whose deployed action churns running workload.
-
-        Counts actions in SWAP_BUDGET_ACTIONS (swap) for
-        jobs that were active - matching the C4 definition that only
-        active-job churn is budgeted. PLACE/DEFER are admission, not churn.
-        """
-        plan = ctx.validated_plan
-        if not isinstance(plan, Plan):
-            return 0
-        active_ids = self._active_job_ids(ctx)
-        return sum(
-            1 for a in plan.actions if a.type in SWAP_BUDGET_ACTIONS and a.job_id in active_ids
-        )
-
-    def _active_job_ids(self, ctx: TickContext) -> set:
-        snapshot = ctx.cluster_snapshot
-        if snapshot is None:
-            return set()
-        return {view.job["job_id"] for view in snapshot.active_jobs()}
-
-    def _active_job_count(self, ctx: TickContext) -> int:
-        return len(self._active_job_ids(ctx))
-
     def _fallback_keep_all(self, ctx: TickContext) -> Plan:
         """Keep every active job; defer every pending. Typed, tick-correct.
 
@@ -2077,7 +1987,7 @@ class TickRunner:
         builder when present.
         """
         snapshot = ctx.cluster_snapshot
-        if self.resource_map is not None and hasattr(self.resource_map, "build_keep_all_plan"):
+        if snapshot is not None and hasattr(self.resource_map, "build_keep_all_plan"):
             try:
                 return Plan.from_raw(self.resource_map.build_keep_all_plan(snapshot), tick=ctx.tick)
             except (ValueError, TypeError):

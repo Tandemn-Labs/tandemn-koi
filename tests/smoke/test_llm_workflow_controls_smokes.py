@@ -511,6 +511,8 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                     "test-key",
                     "--surrogate-call-budget",
                     "17",
+                    "--prometheus-url",
+                    "https://metrics.example",
                     "--partial-online-admission",
                     "advisory",
                 ]
@@ -527,7 +529,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
             ),
             self.assertRaisesRegex(RuntimeError, "stop after wiring"),
         ):
-            runner.build_runner(args, pool=Mock())
+            runner.build_runner(args, pool=Mock(), resource_map_stub=object())
         configure_budget.assert_called_once_with(17)
         configure_admission.assert_called_once_with("advisory")
 
@@ -696,7 +698,6 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
             tick=5,
             state_history=[],
             evidence_rows=[],
-            deploy_acks=[],
             error=None,
             state_durations_ms={},
             validated_plan=None,

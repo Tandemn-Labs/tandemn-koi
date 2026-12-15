@@ -1,4 +1,4 @@
-"""Check the shared observation types without changing the legacy collector."""
+"""Check the shared rank observation types."""
 
 import unittest
 from typing import get_type_hints
@@ -9,7 +9,7 @@ from src.core.causal_graph_store_adapter import (
     parse_seed_candidate_graph,
 )
 from src.core.telemetry_models import ObservedV, ObservedY
-from src.infra.telemetry import RankTelemetry
+from src.infra.metrics.base import RankObservations
 
 
 class TelemetryModelsSmokeTests(unittest.TestCase):
@@ -31,29 +31,18 @@ class TelemetryModelsSmokeTests(unittest.TestCase):
             self.assertIsInstance(observations, dict)
             self.assertEqual(observations, {})
 
-    def test_partial_observations_fit_existing_rank_output_without_copying_arrays(self):
+    def test_partial_observations_keep_measured_zeros(self):
         queue = np.array([0.0, 2.0])
         throughput = np.array([0.0, 20.0])
         v: ObservedV = {"depth_req_q": queue}
         y: ObservedY = {"throughput_token_per_sec": throughput}
 
-        rank = RankTelemetry(
-            job_id="job_1",
-            rank_id="rank_1",
-            v_observed=dict(v),
-            v_predicted={},
-            y_observed=dict(y),
-            y_predicted={},
-        )
+        rank = RankObservations(v=v, y=y)
 
-        self.assertIs(rank.v_observed["depth_req_q"], queue)
-        self.assertIs(rank.y_observed["throughput_token_per_sec"], throughput)
-        np.testing.assert_array_equal(rank.v_observed["depth_req_q"], [0.0, 2.0])
-        np.testing.assert_array_equal(rank.y_observed["throughput_token_per_sec"], [0.0, 20.0])
-        self.assertEqual(set(rank.v_observed), {"depth_req_q"})
-        self.assertEqual(set(rank.y_observed), {"throughput_token_per_sec"})
-        self.assertEqual(rank.v_predicted, {})
-        self.assertEqual(rank.y_predicted, {})
+        np.testing.assert_array_equal(rank.v["depth_req_q"], [0.0, 2.0])
+        np.testing.assert_array_equal(rank.y["throughput_token_per_sec"], [0.0, 20.0])
+        self.assertEqual(set(rank.v), {"depth_req_q"})
+        self.assertEqual(set(rank.y), {"throughput_token_per_sec"})
 
 
 if __name__ == "__main__":
