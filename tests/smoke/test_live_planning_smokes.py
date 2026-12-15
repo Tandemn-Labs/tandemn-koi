@@ -332,6 +332,7 @@ def test_s0_restores_predictions_only_for_matching_resolved_launch_settings():
         )
     }
     runner = TickRunner.__new__(TickRunner)
+    runner._pool = None
     runner.on_tick_start = None
     runner._deployment_ledger = {}
     runner._health_state = {}

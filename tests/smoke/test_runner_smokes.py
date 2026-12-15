@@ -24,6 +24,13 @@ class RunnerSmokeTests(unittest.TestCase):
         self.pool_factory = self.enterContext(patch.object(runner, "postgres_pool"))
         self.pool_context = self.pool_factory.return_value
         self.pool = self.pool_context.__enter__.return_value
+        self.connection = self.pool.connection.return_value.__enter__.return_value
+        self.connection.execute.return_value.fetchone.return_value = {"next_tick": 1}
+
+    def test_parse_args_rejects_nonpositive_tick_intervals(self):
+        for interval in ("0", "-1"):
+            with self.subTest(interval=interval), self.assertRaises(SystemExit):
+                runner.parse_args(["--tick-interval-sec", interval])
 
     def test_parse_args_accepts_surrogate_configuration(self):
         args = runner.parse_args(
@@ -100,14 +107,14 @@ class RunnerSmokeTests(unittest.TestCase):
         )
 
     def test_main_runs_next_persisted_tick(self):
-        """Without --tick, the runner starts at evidence current_tick + 1."""
+        """Without --tick, the runner starts after the last assigned window."""
         captured = {}
-        evidence = _Evidence(current_tick=41)
+        self.connection.execute.return_value.fetchone.return_value = {"next_tick": 42}
 
         def build_runner(args, *, pool):
             captured["args"] = args
             captured["pool"] = pool
-            return object(), evidence, object(), object()
+            return object(), object(), object(), object()
 
         def run_tick(tick):
             captured["tick"] = tick
@@ -120,8 +127,6 @@ class RunnerSmokeTests(unittest.TestCase):
                     "user_1",
                     "--api-key",
                     "key",
-                    "--tick-interval-sec",
-                    "0",
                     "--log-level",
                     "CRITICAL",
                     "--log-dir",
@@ -141,11 +146,11 @@ class RunnerSmokeTests(unittest.TestCase):
         self.pool_context.__exit__.assert_called_once_with(None, None, None)
 
     def test_main_respects_explicit_tick(self):
-        """An explicit --tick overrides persisted evidence state."""
+        """An explicit --tick skips the automatic lookup."""
         captured = {}
 
         def build_runner(args, *, pool):
-            return object(), _Evidence(current_tick=41), object(), object()
+            return object(), object(), object(), object()
 
         def run_tick(tick):
             captured["tick"] = tick
@@ -173,12 +178,14 @@ class RunnerSmokeTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(captured["tick"], 7)
+        self.connection.execute.assert_not_called()
 
     def test_run_ticks_runs_requested_count_and_clears_buffers(self):
         """A bounded loop increments ticks and clears debug buffers."""
         seen = []
         agent = _Agent()
         llm = _LLM()
+        self.connection.execute.return_value.fetchone.return_value = {"next_tick": 11}
 
         def run_tick(tick):
             seen.append(tick)
@@ -187,7 +194,7 @@ class RunnerSmokeTests(unittest.TestCase):
             return _Context(tick)
 
         code = runner.run_ticks(
-            evidence_store=_Evidence(current_tick=10),
+            pool=self.pool,
             agent=agent,
             llm=llm,
             requested_tick=None,
@@ -200,14 +207,13 @@ class RunnerSmokeTests(unittest.TestCase):
         self.assertEqual(agent.trace.events, [])
         self.assertEqual(llm.calls, [])
 
-    def test_run_ticks_skips_store_access_when_shutdown_is_already_requested(self):
+    def test_run_ticks_skips_database_access_when_shutdown_is_already_requested(self):
         stop_event = Event()
         stop_event.set()
-        evidence = Mock()
         run_tick = Mock()
 
         code = runner.run_ticks(
-            evidence_store=evidence,
+            pool=self.pool,
             agent=_Agent(),
             llm=_LLM(),
             requested_tick=None,
@@ -217,13 +223,14 @@ class RunnerSmokeTests(unittest.TestCase):
         )
 
         self.assertEqual(code, 0)
-        evidence.current_tick.assert_not_called()
+        self.pool.connection.assert_not_called()
         run_tick.assert_not_called()
 
     def test_run_ticks_finishes_and_persists_tick_before_stopping(self):
         stop_event = Event()
         seen = []
         debug_logger = Mock()
+        self.connection.execute.return_value.fetchone.return_value = {"next_tick": 11}
 
         def run_tick(tick):
             seen.append(tick)
@@ -231,7 +238,7 @@ class RunnerSmokeTests(unittest.TestCase):
             return _Context(tick)
 
         code = runner.run_ticks(
-            evidence_store=_Evidence(current_tick=10),
+            pool=self.pool,
             agent=_Agent(),
             llm=_LLM(),
             requested_tick=None,
@@ -272,7 +279,7 @@ class RunnerSmokeTests(unittest.TestCase):
         ):
             code = runner.main(
                 ["--ticks", "0"],
-                build_runner_fn=lambda args, pool: (tick_runner, _Evidence(0), _Agent(), _LLM()),
+                build_runner_fn=lambda args, pool: (tick_runner, object(), _Agent(), _LLM()),
                 run_tick_fn=tick_runner.run_tick,
             )
 
@@ -299,7 +306,7 @@ class RunnerSmokeTests(unittest.TestCase):
         ):
             code = runner.main(
                 ["--ticks", "0"],
-                build_runner_fn=lambda args, pool: (object(), _Evidence(0), _Agent(), _LLM()),
+                build_runner_fn=lambda args, pool: (object(), object(), _Agent(), _LLM()),
                 run_tick_fn=run_tick,
             )
 
@@ -340,7 +347,7 @@ class RunnerSmokeTests(unittest.TestCase):
                 patch.object(runner.agent_tools, "bind_tools"),
             ):
                 self.pool_context.reset_mock()
-                build_runner = Mock(return_value=(object(), _Evidence(0), _Agent(), _LLM()))
+                build_runner = Mock(return_value=(object(), object(), _Agent(), _LLM()))
                 run_tick = Mock(side_effect=error)
                 if isinstance(error, KeyboardInterrupt):
                     self.assertEqual(
@@ -409,7 +416,7 @@ class RunnerSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as log_dir:
             debug_logger = DebugLogger(log_dir, trace="all", run_id="test-run")
             code = runner.run_ticks(
-                evidence_store=_Evidence(current_tick=0),
+                pool=self.pool,
                 agent=agent,
                 llm=llm,
                 requested_tick=None,
@@ -444,7 +451,7 @@ class RunnerSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as log_dir:
             debug_logger = DebugLogger(log_dir, trace="no-llm", run_id="no-llm-test")
             runner.run_ticks(
-                evidence_store=_Evidence(current_tick=0),
+                pool=self.pool,
                 agent=agent,
                 llm=llm,
                 requested_tick=None,
@@ -627,17 +634,6 @@ class RunnerSmokeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(SystemExit, "OPENAI_API_KEY"):
             runner.build_runner(args, pool=self.pool)
-
-
-class _Evidence:
-    """Evidence-store test double exposing only current_tick."""
-
-    def __init__(self, current_tick: int):
-        self._current_tick = current_tick
-
-    def current_tick(self) -> int:
-        """Return the configured latest tick."""
-        return self._current_tick
 
 
 class _Context:

@@ -284,6 +284,7 @@ def test_s0_reuses_predictions_only_for_matching_exported_inputs(frozen_inputs, 
         proposed.placement = replace(proposed.placement, max_num_seq=17)
     committed = deepcopy(proposed.placement)
     runner = TickRunner.__new__(TickRunner)
+    runner._pool = None
     runner.on_tick_start = None
     runner.resource_map = Mock()
     runner.resource_map.snapshot_resource_state.return_value = frozen_inputs

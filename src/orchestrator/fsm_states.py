@@ -71,6 +71,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
@@ -140,6 +141,8 @@ class TickContext:
 
     tick: int
     tick_started_at: float = 0.0
+    telemetry_start: datetime | None = None
+    telemetry_end: datetime | None = None
 
     cluster_snapshot: Any = None
     telemetry: Any = None
@@ -368,13 +371,17 @@ class TickRunner:
     # ------------------------------------------------------------------
 
     def S0(self, ctx: TickContext) -> FSMState:
-        """Freeze the tick's view of the world and reset per-tick caches.
+        """Assign the telemetry window, freeze the snapshot, and reset caches.
 
         The snapshot is the single consistent input every later state
         references. The on_tick_start hook clears agent-tool tick caches
         (shared envelope, validated BudgetBook) so nothing budget-shaped
         survives from the previous tick's capacity.
         """
+        if self._pool is not None:
+            # This puts the timestamp in the store saying that
+            # "HEY the tick started at XXXXXXX timestamp!""
+            ctx.telemetry_start, ctx.telemetry_end = self._load_telemetry_window(ctx.tick)
         if self.on_tick_start is not None:
             self.on_tick_start()
         self.resource_map.snapshot_resource_map(ctx.tick)
@@ -395,6 +402,26 @@ class TickRunner:
         ctx.deployment_reconciliation = self._reconcile_deployments(ctx)
         self._annotate_dead_shapes(ctx)
         return FSMState.S1_OBSERVE
+
+    def _load_telemetry_window(self, tick: int) -> tuple[datetime, datetime]:
+        end = datetime.now(UTC)
+        # TODO (hetarth): After the EvidenceRow migration, derive telemetry_start from
+        # the end of the last successfully persisted evidence window.
+        start = end - timedelta(seconds=self.tick_interval_sec)
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO plans (tick, telemetry_start, telemetry_end) VALUES (%s, %s, %s)
+                ON CONFLICT (tick) DO NOTHING
+                RETURNING telemetry_start, telemetry_end
+                """,
+                (tick, start, end),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT telemetry_start, telemetry_end FROM plans WHERE tick = %s", (tick,)
+                ).fetchone()
+        return row["telemetry_start"].astimezone(UTC), row["telemetry_end"].astimezone(UTC)
 
     def S1(self, ctx: TickContext) -> FSMState:
         """Pull telemetry and build deploy-time X for the [t-1, t] window.
@@ -1311,6 +1338,7 @@ class TickRunner:
                     dead.values(), key=lambda item: (item["gpu_type"], item["tp"], item["pp"])
                 )
 
+    # TODO (hetarth): why is this function needed?
     def _update_active_health(
         self,
         ctx: TickContext,

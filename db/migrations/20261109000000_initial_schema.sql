@@ -182,7 +182,7 @@ CREATE TABLE master_table (
 CREATE INDEX master_table_rank_history_idx
     ON master_table (job_id, rank_id, tick DESC);
 
--- not sure if we need a check on the rank_traffic_share here... TODO 
+-- not sure if we need a check on the rank_traffic_share here... TODO
 CREATE TABLE placement (
     job_id TEXT REFERENCES jobs (job_id),
     rank_id TEXT,
@@ -278,9 +278,12 @@ CREATE TABLE causal_edges (
 
 CREATE TABLE plans (
     tick INTEGER PRIMARY KEY CHECK (tick >= 0),
+    telemetry_start TIMESTAMPTZ NOT NULL,
+    telemetry_end TIMESTAMPTZ NOT NULL,
     tick_rationale TEXT,
     created_at TIMESTAMPTZ,
-    status TEXT
+    status TEXT,
+    CHECK (telemetry_start < telemetry_end)
 );
 
 CREATE TABLE plan_actions (
