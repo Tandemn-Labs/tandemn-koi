@@ -8,10 +8,10 @@ import pytest
 from resource_fixtures import rank, snapshot
 from src.agent.tools import agent_tools
 from src.core.models import ActionType, Plan, PlanAction
-from src.infra.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
-from src.infra.resource_map import ResourceMapManager
+from src.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
 from src.orchestrator.fsm_states import TickContext, TickRunner
-from src.validation.validator import Validator
+from src.system.infra.resource_map import ResourceMapManager
+from src.validation import Validator
 from tdcp import resource_map_pb2
 
 

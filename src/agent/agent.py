@@ -61,7 +61,7 @@ from src.core.models import (
     deployment_ladder_identity,
     target_key,
 )
-from src.infra.deployment_x import assemble_deployment_x
+from src.deployment_x import assemble_deployment_x
 
 log = logging.getLogger("koi.agent")
 

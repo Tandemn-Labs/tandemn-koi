@@ -8,17 +8,21 @@ from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from src.prediction import surrogate as surrogate_module
-from src.prediction.compatibility import GPUProfile
-from src.prediction.profile_search import ModelProfile, SupportedProfile, model_profile_from_values
-from src.prediction.surrogate import (
+from src.agent.prediction import surrogate as surrogate_module
+from src.agent.prediction.compatibility import GPUProfile
+from src.agent.prediction.profile_search import (
+    ModelProfile,
+    SupportedProfile,
+    model_profile_from_values,
+)
+from src.agent.prediction.surrogate import (
     ONLINE_MIN_REQUESTS,
     SurrogateExecutionError,
     SurrogateMemoryNoFit,
     SurrogatePrediction,
     SurrogateUnsupportedConfig,
 )
-from src.prediction.tchebycheff import (
+from src.agent.prediction.tchebycheff import (
     DEFAULT_MAXIMIZE,
     compute_tchebycheff,
     compute_tchebycheff_dro,
@@ -1299,7 +1303,7 @@ class PredictionSmokeTests(unittest.TestCase):
             return profiles if backend == "vllm" else ()
 
         with patch(
-            "src.prediction.aic_support.load_aic_support_profiles",
+            "src.agent.prediction.aic_support.load_aic_support_profiles",
             side_effect=load_profiles,
         ):
             matches = predictor._rank_aic_profiles(values, aic_system="a100_sxm")
@@ -1370,7 +1374,7 @@ class PredictionSmokeTests(unittest.TestCase):
             return (profile,) if backend == "vllm" else ()
 
         with patch(
-            "src.prediction.aic_support.load_aic_support_profiles",
+            "src.agent.prediction.aic_support.load_aic_support_profiles",
             side_effect=load_profiles,
         ):
             matches = predictor._rank_aic_profiles(values, aic_system="a100_sxm")

@@ -1,4 +1,4 @@
-from src.prediction.queue_model import estimate_queue_shadow
+from src.agent.prediction.queue_model import estimate_queue_shadow
 
 
 def test_queue_shadow_reports_stable_estimate_without_affecting_selection():

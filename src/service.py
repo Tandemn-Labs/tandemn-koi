@@ -12,7 +12,7 @@ from contextlib import contextmanager, suppress
 
 import uvicorn
 
-from src.api.app import app
+from src.system.api.app import app
 
 log = logging.getLogger("koi.service")
 

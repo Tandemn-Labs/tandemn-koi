@@ -3,7 +3,7 @@
 import pytest
 from resource_fixtures import observe, rank, resource_map, snapshot
 from src.core.models import target_key
-from src.infra.resource_map import ResourceMapManager
+from src.system.infra.resource_map import ResourceMapManager
 
 
 @pytest.mark.parametrize("chains,bound,phase", [(0, 0, 1), (1, 0, 2), (1, 1, 3), (3, 2, 4)])

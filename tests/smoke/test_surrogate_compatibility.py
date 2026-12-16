@@ -1,6 +1,6 @@
 import math
 
-from src.prediction.compatibility import (
+from src.agent.prediction.compatibility import (
     CompatibilityResolution,
     canonicalize_dtype,
     canonicalize_gpu,

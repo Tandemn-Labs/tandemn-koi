@@ -74,6 +74,8 @@ from enum import Enum
 from typing import Any, cast
 
 import numpy as np
+from src.agent.validation.cusum import CusumResult
+from src.agent.validation.icp import ICPResult
 from src.config.hyperparameters import PARTIAL_DIVERGENCE_BETA
 from src.core.models import (
     SWAP_BUDGET_ACTIONS,
@@ -86,15 +88,13 @@ from src.core.models import (
     deployment_rank_identity,
     env_gpu_type,
 )
-from src.infra.deployment_x import (
+from src.deployment_x import (
     assemble_deployment_x,
     build_deployment_x,
     build_deployment_x_index,
 )
-from src.infra.metrics.base import RankKey, RankObservations
-from src.infra.resource_map import placement_environment
-from src.validation.cusum import CusumResult
-from src.validation.icp import ICPResult
+from src.system.infra.metrics.base import RankKey, RankObservations
+from src.system.infra.resource_map import placement_environment
 from tdcp import resource_map_pb2
 
 log = logging.getLogger("koi.fsm")

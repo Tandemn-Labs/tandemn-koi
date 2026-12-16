@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
-from src.infra.metrics.base import load_plugins
+from src.system.infra.metrics.base import load_plugins
 
 
 @pytest.mark.parametrize("kind,name", [("runtime", "vllm"), ("engine", "")])

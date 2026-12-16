@@ -3,12 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from resource_fixtures import rank as planned_rank
+from src.agent.prediction.backends.aic import AICBackend
+from src.agent.prediction.backends.base import SurrogateEstimate
+from src.agent.prediction.calibration import EVIDENCE_SCAN_LIMIT, build_prediction_context
+from src.agent.prediction.composer import SurrogateComposer, compact_prediction_lineage
+from src.agent.prediction.surrogate import SurrogateUnsupportedConfig
 from src.core.models import RankPlanningView
-from src.prediction.backends.aic import AICBackend
-from src.prediction.backends.base import SurrogateEstimate
-from src.prediction.calibration import EVIDENCE_SCAN_LIMIT, build_prediction_context
-from src.prediction.composer import SurrogateComposer, compact_prediction_lineage
-from src.prediction.surrogate import SurrogateUnsupportedConfig
 
 
 class _NoFitError(Exception):

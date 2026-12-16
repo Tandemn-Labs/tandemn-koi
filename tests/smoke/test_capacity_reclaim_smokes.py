@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 import src.agent.tools.agent_tools as agent_tools
 from resource_fixtures import observe, rank, resource_map, snapshot
-from src.infra.resource_map import ResourceMapManager
+from src.system.infra.resource_map import ResourceMapManager
 
 
 def _assessment() -> dict:

@@ -3,14 +3,14 @@ import unittest
 import numpy as np
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
-from src.core.candidate_graph import CandidateGraph
-from src.core.mechanism_registry import MechanismRegistry
+from src.agent.core.candidate_graph import CandidateGraph
+from src.agent.core.mechanism_registry import MechanismRegistry
+from src.agent.validation.cusum import Cusum, CusumDirection, CusumResult
+from src.agent.validation.icp import ICP, ICPResult
+from src.agent.validation.quadrants import Quadrant, QuadrantValidator
 from src.core.models import Edge, EdgeMetadata, EvidenceRow, Mechanism, Node, Plan
-from src.infra.resource_map import ResourceMapManager
-from src.validation.cusum import Cusum, CusumDirection, CusumResult
-from src.validation.icp import ICP, ICPResult
-from src.validation.quadrants import Quadrant, QuadrantValidator
-from src.validation.validator import Validator
+from src.system.infra.resource_map import ResourceMapManager
+from src.validation import Validator
 
 
 def make_row(row_id, env_label, residuals_per_v=None, residuals_per_y=None, quadrant=None):

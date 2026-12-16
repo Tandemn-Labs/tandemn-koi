@@ -9,7 +9,7 @@ from unittest.mock import patch
 import src.agent.tools.agent_tools as agent_tools
 from resource_fixtures import live_resources, rank, snapshot
 from resource_fixtures import rank as planned_rank
-from src.infra import deployment_x
+from src import deployment_x
 
 ENV = "reserved|aws|r1|z1|H100"
 

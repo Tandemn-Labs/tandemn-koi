@@ -6,13 +6,13 @@ from uuid import uuid4
 
 import psycopg
 import pytest
-from db.postgres import postgres_pool
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from resource_fixtures import rank, snapshot
 from src.core.models import ActionType, Plan, PlanAction
-from src.infra.resource_map import ResourceMapManager
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
+from src.system.db.postgres import postgres_pool
+from src.system.infra.resource_map import ResourceMapManager
 
 
 @pytest.fixture

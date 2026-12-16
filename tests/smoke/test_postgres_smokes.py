@@ -1,8 +1,8 @@
 import os
 
 import pytest
-from db.postgres import postgres_pool
 from psycopg.pq import TransactionStatus
+from src.system.db.postgres import postgres_pool
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("TEST_DATABASE_URL"),

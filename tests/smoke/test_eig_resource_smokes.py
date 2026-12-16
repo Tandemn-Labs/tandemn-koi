@@ -10,16 +10,16 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import psycopg
-from db.postgres import postgres_pool
 from grpc import RpcError
 from psycopg import sql
 from psycopg.types.json import Jsonb
-from src.core.candidate_graph import CandidateGraph
-from src.core.confidence_service import ConfidenceService
-from src.core.mechanism_registry import MechanismRegistry
+from src.agent.core.candidate_graph import CandidateGraph
+from src.agent.core.confidence_service import ConfidenceService
+from src.agent.core.mechanism_registry import MechanismRegistry
+from src.agent.exploration.eig import aggregate_cluster_eig, compute_eig
 from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node, Placement
-from src.exploration.eig import aggregate_cluster_eig, compute_eig
-from src.infra.resource_map import ResourceMapManager
+from src.system.db.postgres import postgres_pool
+from src.system.infra.resource_map import ResourceMapManager
 from tdcp import global_resource_map_pb2, resource_map_pb2, resource_map_service_pb2
 
 

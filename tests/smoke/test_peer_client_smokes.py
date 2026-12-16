@@ -2,7 +2,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from src.prediction.peer_client import PeerPredictorClient
+from src.agent.prediction.peer_client import PeerPredictorClient
 
 
 def test_peer_client_preserves_dp_and_scenario_in_shared_query():

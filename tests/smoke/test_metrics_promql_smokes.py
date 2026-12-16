@@ -8,10 +8,10 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from src.infra.metrics.backends.prometheus import collect_measurements
-from src.infra.metrics.base import QueryResult
+from src.system.infra.metrics.backends.prometheus import collect_measurements
+from src.system.infra.metrics.base import QueryResult
 
-PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/infra/metrics/profiles"
+PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/system/infra/metrics/profiles"
 IMAGE = os.environ.get("KOI_TEST_PROMETHEUS_IMAGE")
 
 

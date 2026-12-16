@@ -5,9 +5,14 @@ from unittest.mock import Mock, patch
 
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
+from src.agent.core.candidate_graph import CandidateGraph
+from src.agent.core.mechanism_registry import MechanismRegistry
+from src.agent.prediction.surrogate import (
+    SurrogateExecutionError,
+    SurrogateMemoryNoFit,
+    SurrogateUnsupportedConfig,
+)
 from src.agent.tools import agent_tools
-from src.core.candidate_graph import CandidateGraph
-from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import (
     Edge,
     EdgeMetadata,
@@ -17,12 +22,7 @@ from src.core.models import (
     RankPlanningView,
     target_key,
 )
-from src.infra.resource_map import ResourceMapManager
-from src.prediction.surrogate import (
-    SurrogateExecutionError,
-    SurrogateMemoryNoFit,
-    SurrogateUnsupportedConfig,
-)
+from src.system.infra.resource_map import ResourceMapManager
 
 
 def _proposed_rank(

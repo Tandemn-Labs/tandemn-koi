@@ -9,9 +9,15 @@ import numpy as np
 import pytest
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
-from src.core.candidate_graph import CandidateGraph
-from src.core.confidence_service import ConfidenceService
-from src.core.mechanism_registry import MechanismRegistry
+from src.agent.core.candidate_graph import CandidateGraph
+from src.agent.core.confidence_service import ConfidenceService
+from src.agent.core.mechanism_registry import MechanismRegistry
+from src.agent.cost.dro import DRO
+from src.agent.learning.regret import RegretCalculator
+from src.agent.learning.slow_loop import SlowLoop
+from src.agent.validation.cusum import Cusum, CusumResult
+from src.agent.validation.icp import ICP, ICPResult
+from src.agent.validation.quadrants import Quadrant, QuadrantValidator
 from src.core.models import (
     ActionType,
     Edge,
@@ -23,20 +29,14 @@ from src.core.models import (
     PlanAction,
     RankPlanningMetadata,
 )
-from src.cost.dro import DRO
-from src.infra.deployment_x import (
+from src.deployment_x import (
     _catalog_by_instance,
     _gpu,
     build_deployment_x_index,
     materialize_launch_config,
 )
-from src.infra.metrics.base import RankObservations
-from src.learning.regret import RegretCalculator
-from src.learning.slow_loop import SlowLoop
 from src.orchestrator.fsm_states import TickContext, TickRunner
-from src.validation.cusum import Cusum, CusumResult
-from src.validation.icp import ICP, ICPResult
-from src.validation.quadrants import Quadrant, QuadrantValidator
+from src.system.infra.metrics.base import RankObservations
 
 ENV = "reserved|aws|us-east-2|use2-az3|H100"
 ENV_LABEL = tuple(ENV.split("|"))

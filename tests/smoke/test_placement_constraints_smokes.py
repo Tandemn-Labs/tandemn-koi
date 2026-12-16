@@ -5,9 +5,9 @@ import pytest
 from resource_fixtures import rank, resource_map, snapshot
 from src.agent.tools import agent_tools
 from src.core.models import ActionType, Plan, PlanAction
-from src.infra.deployment_x import materialize_launch_config
-from src.infra.resource_map import ResourceMapManager
-from src.validation.validator import Validator, rank_configuration_error
+from src.deployment_x import materialize_launch_config
+from src.system.infra.resource_map import ResourceMapManager
+from src.validation import Validator, rank_configuration_error
 
 
 def test_catalog_precision_is_not_overridden_or_copied_into_placement():

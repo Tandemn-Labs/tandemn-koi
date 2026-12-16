@@ -7,10 +7,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
-from src.infra.metrics.adapters.dcgm import DCGMAdapter
-from src.infra.metrics.adapters.vllm import VLLMAdapter
-from src.infra.metrics.backends.prometheus import collect_measurements
-from src.infra.metrics.base import (
+from src.system.infra.metrics.adapters.dcgm import DCGMAdapter
+from src.system.infra.metrics.adapters.vllm import VLLMAdapter
+from src.system.infra.metrics.backends.prometheus import collect_measurements
+from src.system.infra.metrics.base import (
     MetricQueryError,
     QueryResult,
     TimeSeries,
@@ -20,7 +20,7 @@ from src.infra.metrics.base import (
 START = datetime(2026, 10, 16, tzinfo=UTC)
 END = START + timedelta(seconds=60)
 TIMES = np.array([START.timestamp(), END.timestamp()])
-PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/infra/metrics/profiles"
+PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/system/infra/metrics/profiles"
 
 
 def rank_key(job="job_1", rank="rank_1"):
@@ -60,7 +60,7 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
         )
 
     def test_shared_query_helper_is_in_the_prometheus_backend(self):
-        backend = importlib.import_module("src.infra.metrics.backends.prometheus")
+        backend = importlib.import_module("src.system.infra.metrics.backends.prometheus")
         self.assertTrue(callable(getattr(backend, "collect_measurements", None)))
 
     def test_query_without_rank_filter_marker_is_rejected(self):

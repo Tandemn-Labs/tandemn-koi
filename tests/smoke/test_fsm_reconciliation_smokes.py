@@ -2,7 +2,7 @@ from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
 from resource_fixtures import snapshot as planning_snapshot
 from src.core.models import Plan, PlanAction, RankPlanningView, deployment_rank_identity
-from src.infra.deployment_x import assemble_deployment_x, build_deployment_x
+from src.deployment_x import assemble_deployment_x, build_deployment_x
 from src.orchestrator.fsm_states import TickContext, TickRunner
 
 
