@@ -11,10 +11,10 @@ from uuid import uuid4
 
 import psycopg
 import pytest
-from db.postgres import postgres_pool
 from psycopg import sql
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
 from src.orchestrator.runner import next_tick
+from src.system.db.postgres import postgres_pool
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("TEST_DATABASE_URL") or not shutil.which("dbmate"),

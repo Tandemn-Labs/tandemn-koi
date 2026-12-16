@@ -9,8 +9,8 @@ from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 import numpy as np
-from src.infra.metrics.backends.prometheus import PrometheusReader
-from src.infra.metrics.base import MetricQueryError
+from src.system.infra.metrics.backends.prometheus import PrometheusReader
+from src.system.infra.metrics.base import MetricQueryError
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 END = START + timedelta(minutes=1)

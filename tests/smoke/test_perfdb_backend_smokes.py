@@ -1,8 +1,8 @@
 import csv
 import json
 
-from src.prediction.backends.base import Candidate
-from src.prediction.backends.perfdb import PerfDBBackend
+from src.agent.prediction.backends.base import Candidate
+from src.agent.prediction.backends.perfdb import PerfDBBackend
 
 FIELDS = [
     "avg_mem_bw_util_pct",

@@ -12,9 +12,9 @@ from resource_fixtures import rank as planned_rank
 from src.agent.agent import AgentTrace, KoiAgentHarness, RLMRuntime, SpecialistRunner
 from src.agent.tools import agent_tools
 from src.core.models import ActionType, Plan, PlanAction, RankPlanningView
-from src.infra.resource_map import ResourceMapManager
 from src.orchestrator import debug_logging, runner
 from src.orchestrator.debug_logging import DebugLogger
+from src.system.infra.resource_map import ResourceMapManager
 
 
 class LLMWorkflowControlsSmokeTests(unittest.TestCase):

@@ -10,10 +10,10 @@ from itertools import pairwise
 from threading import Event, Thread
 from unittest.mock import DEFAULT, Mock, patch
 
-from src.infra.federated_telemetry import FederatedTelemetry
 from src.orchestrator import runner
 from src.orchestrator.debug_logging import DebugLogger
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
+from src.system.infra.federated_telemetry import FederatedTelemetry
 
 
 class RunnerSmokeTests(unittest.TestCase):

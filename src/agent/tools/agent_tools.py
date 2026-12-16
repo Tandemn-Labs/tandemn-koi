@@ -94,6 +94,14 @@ from threading import Lock
 from typing import Any
 
 from google.protobuf.json_format import MessageToDict
+from src.agent.prediction.analytic_v import target_memory_fit
+from src.agent.prediction.composer import compact_prediction_lineage
+from src.agent.prediction.queue_model import estimate_queue_shadow
+from src.agent.prediction.surrogate import (
+    SurrogateExecutionError,
+    SurrogateMemoryNoFit,
+    SurrogateUnsupportedConfig,
+)
 from src.config.hyperparameters import FOOTPRINT_FLEET_FRACTION, GAMMA_SLO
 from src.core.models import (
     LADDER_ACTIONS,
@@ -108,7 +116,7 @@ from src.core.models import (
     env_gpu_type,
     target_key,
 )
-from src.infra.deployment_x import (
+from src.deployment_x import (
     DeploymentX,
     XFeatures,
     assemble_deployment_x,
@@ -116,16 +124,8 @@ from src.infra.deployment_x import (
     hardware_gpu_memory_gb,
     materialize_placement,
 )
-from src.infra.resource_map import JobPlanningView, placement_environment
-from src.prediction.analytic_v import target_memory_fit
-from src.prediction.composer import compact_prediction_lineage
-from src.prediction.queue_model import estimate_queue_shadow
-from src.prediction.surrogate import (
-    SurrogateExecutionError,
-    SurrogateMemoryNoFit,
-    SurrogateUnsupportedConfig,
-)
-from src.validation.validator import rank_configuration_error
+from src.system.infra.resource_map import JobPlanningView, placement_environment
+from src.validation import rank_configuration_error
 from tdcp import resource_map_pb2
 
 # TODO (hetarth) : eventually agent will have access to telemetry as well, deferred
@@ -2683,7 +2683,7 @@ def val_new_mechanisms(m_new) -> dict[str, Any]:
         {"ok": bool, "violations": List[str]}.
     """
     _require("mechanism_registry", "candidate_graph")
-    from src.validation.validator import Validator
+    from src.validation import Validator
 
     ok, violations = Validator(
         candidate_graph=_CTX.candidate_graph,
@@ -6590,7 +6590,7 @@ def _materialize_chain_list(chain_list):
     """
     if not chain_list:
         return []
-    from src.cost.switch_cost import ChainEntry
+    from src.agent.cost.switch_cost import ChainEntry
 
     out = []
     for c in chain_list:

@@ -4,7 +4,9 @@ import json
 import unittest
 from pathlib import Path
 
-PROFILE_DIR = Path(__file__).resolve().parents[2] / "src" / "infra" / "metrics" / "profiles"
+PROFILE_DIR = (
+    Path(__file__).resolve().parents[2] / "src" / "system" / "infra" / "metrics" / "profiles"
+)
 
 EXPECTED_QUERIES = {
     "vllm_promql.json": {

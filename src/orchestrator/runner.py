@@ -14,32 +14,32 @@ from typing import Any
 from urllib.parse import urlparse
 
 import grpc
-from db.postgres import postgres_pool
 from src.agent.agent import KoiAgentHarness
+from src.agent.bootstrap.initialization import init_causal_graph, init_surrogate_stack
+from src.agent.core.evidence_service import EvidenceService
+from src.agent.cost import switch_cost as switchcost_module
+from src.agent.cost.dro import DRO
+from src.agent.exploration import eig as eig_module
+from src.agent.learning.regret import RegretCalculator
+from src.agent.learning.slow_loop import SlowLoop
 from src.agent.llm_clients import OpenAICompatClient, RecordingLLMClient
+from src.agent.prediction import tchebycheff as tchebycheff_module
 from src.agent.tools import agent_tools
-from src.bootstrap.initialization import init_causal_graph, init_surrogate_stack
-from src.core.evidence_service import EvidenceService
-from src.cost import switch_cost as switchcost_module
-from src.cost.dro import DRO
-from src.exploration import eig as eig_module
-from src.infra.federated_telemetry import FederatedTelemetry
-from src.infra.metrics.adapters.dcgm import DCGMAdapter
-from src.infra.metrics.adapters.sglang import SGLangAdapter
-from src.infra.metrics.adapters.vllm import VLLMAdapter
-from src.infra.metrics.backends.prometheus import PrometheusReader
-from src.infra.metrics.base import load_plugins
-from src.infra.resource_map import ResourceMapManager
-from src.learning.regret import RegretCalculator
-from src.learning.slow_loop import SlowLoop
+from src.agent.validation.cusum import Cusum
+from src.agent.validation.icp import ICP
+from src.agent.validation.quadrants import QuadrantValidator
 from src.orchestrator import fsm_states
 from src.orchestrator.debug_logging import DebugLogger
 from src.orchestrator.fsm_states import TickContext, TickRunner
-from src.prediction import tchebycheff as tchebycheff_module
-from src.validation.cusum import Cusum
-from src.validation.icp import ICP
-from src.validation.quadrants import QuadrantValidator
-from src.validation.validator import Validator
+from src.system.db.postgres import postgres_pool
+from src.system.infra.federated_telemetry import FederatedTelemetry
+from src.system.infra.metrics.adapters.dcgm import DCGMAdapter
+from src.system.infra.metrics.adapters.sglang import SGLangAdapter
+from src.system.infra.metrics.adapters.vllm import VLLMAdapter
+from src.system.infra.metrics.backends.prometheus import PrometheusReader
+from src.system.infra.metrics.base import load_plugins
+from src.system.infra.resource_map import ResourceMapManager
+from src.validation import Validator
 from tandemn_system_data.clients import PostgresClient  # type: ignore[import-untyped]
 from tdcp import resource_map_service_pb2_grpc
 

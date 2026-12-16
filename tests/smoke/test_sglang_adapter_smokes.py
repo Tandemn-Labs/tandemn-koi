@@ -6,13 +6,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
-from src.infra.metrics.adapters.sglang import SGLangAdapter
-from src.infra.metrics.base import QueryResult, TimeSeries
+from src.system.infra.metrics.adapters.sglang import SGLangAdapter
+from src.system.infra.metrics.base import QueryResult, TimeSeries
 
 START = datetime(2026, 10, 16, tzinfo=UTC)
 END = START + timedelta(seconds=60)
 TIMES = np.array([START.timestamp(), END.timestamp()])
-PROFILE = Path(__file__).resolve().parents[2] / "src/infra/metrics/profiles/sglang_promql.json"
+PROFILE = (
+    Path(__file__).resolve().parents[2] / "src/system/infra/metrics/profiles/sglang_promql.json"
+)
 
 
 def rank_key(job="job_1", rank="rank_1"):

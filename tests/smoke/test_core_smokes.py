@@ -5,10 +5,13 @@ from uuid import UUID
 
 import numpy as np
 from sqlalchemy import text
-from src.core.candidate_graph import CandidateGraph
-from src.core.confidence_service import ConfidenceService
-from src.core.evidence_service import EvidenceService, inclusive_lookback_bounds
-from src.core.mechanism_registry import MechanismRegistry
+from src.agent.core.candidate_graph import CandidateGraph
+from src.agent.core.confidence_service import ConfidenceService
+from src.agent.core.evidence_service import EvidenceService, inclusive_lookback_bounds
+from src.agent.core.mechanism_registry import MechanismRegistry
+from src.agent.prediction.calibration import build_prediction_context, calibrate_prediction
+from src.agent.validation.icp import ICPResult
+from src.agent.validation.quadrants import Quadrant
 from src.core.models import (
     REQUIRED_JOB_STATE,
     ActionType,
@@ -26,9 +29,6 @@ from src.core.models import (
     deployment_ladder_identity,
     deployment_rank_identity,
 )
-from src.prediction.calibration import build_prediction_context, calibrate_prediction
-from src.validation.icp import ICPResult
-from src.validation.quadrants import Quadrant
 from tandemn_system_data.clients import PostgresClient
 from tandemn_system_data.db import UserRow
 from tandemn_system_data.ids import new_user_id

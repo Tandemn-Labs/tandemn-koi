@@ -5,12 +5,12 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 from resource_fixtures import observe, rank, resource_map, snapshot
-from src.api.schemas import JobSubmission
-from src.infra.deployment_x import (
+from src.deployment_x import (
     DeploymentX,
     assemble_deployment_x,
     build_deployment_x,
 )
+from src.system.api.schemas import JobSubmission
 from tdcp import resource_map_pb2
 
 
@@ -91,7 +91,7 @@ class TypedDeploymentXSmokeTests(unittest.TestCase):
                 self.snapshot, "model_catalog", side_effect=AssertionError("engine lookup")
             ),
             patch(
-                "src.infra.deployment_x.materialize_launch_config",
+                "src.deployment_x.materialize_launch_config",
                 side_effect=AssertionError("launch materialization"),
             ),
         ):

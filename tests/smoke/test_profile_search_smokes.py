@@ -1,6 +1,6 @@
-from src.prediction.aic_support import load_aic_support_profiles
-from src.prediction.compatibility import GPUProfile
-from src.prediction.profile_search import (
+from src.agent.prediction.aic_support import load_aic_support_profiles
+from src.agent.prediction.compatibility import GPUProfile
+from src.agent.prediction.profile_search import (
     ModelProfile,
     PredictionProfile,
     SupportedProfile,

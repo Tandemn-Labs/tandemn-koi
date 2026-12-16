@@ -17,7 +17,7 @@ from resource_fixtures import rank as planned_rank
 from resource_fixtures import snapshot as global_snapshot
 from src.agent.tools import agent_tools
 from src.core.models import target_key
-from src.infra.resource_map import ResourceMapManager
+from src.system.infra.resource_map import ResourceMapManager
 
 
 class _DRO:

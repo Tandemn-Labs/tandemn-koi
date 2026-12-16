@@ -4,12 +4,12 @@ import unittest
 from typing import get_type_hints
 
 import numpy as np
-from src.core.causal_graph_store_adapter import (
+from src.agent.core.causal_graph_store_adapter import (
     DEFAULT_EDGE_TABLE_PATH,
     parse_seed_candidate_graph,
 )
 from src.core.telemetry_models import ObservedV, ObservedY
-from src.infra.metrics.base import RankObservations
+from src.system.infra.metrics.base import RankObservations
 
 
 class TelemetryModelsSmokeTests(unittest.TestCase):

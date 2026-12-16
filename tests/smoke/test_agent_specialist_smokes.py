@@ -6,10 +6,10 @@ from resource_fixtures import option_snapshot
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
 from src.agent.agent import KoiAgentHarness, PlanMaterializationError, SpecialistRunner
+from src.agent.core.mechanism_registry import MechanismRegistry
 from src.agent.tools import agent_tools
-from src.core.mechanism_registry import MechanismRegistry
 from src.core.models import Mechanism, Plan, PlanAction, RankPlanningView, target_key
-from src.infra.resource_map import ResourceMapManager
+from src.system.infra.resource_map import ResourceMapManager
 
 ENV = "reserved|aws|us-east-1|us-east-1b|L40S"
 TARGET = target_key((ENV, "default", "g6e.xlarge"))

@@ -3,8 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
-from src.cost.dro import DRO
-from src.learning.slow_loop import SlowLoop
+from src.agent.cost.dro import DRO
+from src.agent.learning.slow_loop import SlowLoop
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
 
 

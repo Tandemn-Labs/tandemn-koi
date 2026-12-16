@@ -5,11 +5,11 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from resource_fixtures import observe, rank, resource_map, snapshot
-from src.infra.federated_telemetry import FederatedTelemetry
-from src.infra.metrics.adapters.dcgm import DCGMAdapter
-from src.infra.metrics.adapters.sglang import SGLangAdapter
-from src.infra.metrics.adapters.vllm import VLLMAdapter
-from src.infra.metrics.base import MetricQueryError, QueryResult, TimeSeries, load_plugins
+from src.system.infra.federated_telemetry import FederatedTelemetry
+from src.system.infra.metrics.adapters.dcgm import DCGMAdapter
+from src.system.infra.metrics.adapters.sglang import SGLangAdapter
+from src.system.infra.metrics.adapters.vllm import VLLMAdapter
+from src.system.infra.metrics.base import MetricQueryError, QueryResult, TimeSeries, load_plugins
 from tdcp import resource_map_pb2
 
 START = datetime(2026, 11, 19, 10, tzinfo=UTC)

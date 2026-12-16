@@ -11,7 +11,7 @@ from src.core.models import (
     RankPlanningMetadata,
     RankPlanningView,
 )
-from src.infra.resource_map import GlobalPlanningSnapshot, JobPlanningView
+from src.system.infra.resource_map import GlobalPlanningSnapshot, JobPlanningView
 from tdcp import global_resource_map_pb2, resource_map_pb2
 
 
@@ -327,7 +327,7 @@ def capture_snapshot(*, pending=None, active=()):
 def live_resources(resources, specs, candidates=()):
     """Bind real frozen capacity while a test supplies only scores and priorities."""
     from src.agent.tools import agent_tools
-    from src.infra.resource_map import ResourceMapManager
+    from src.system.infra.resource_map import ResourceMapManager
 
     try:
         pending = [snapshot_job(job) for job in agent_tools.get_pending_jobs()]

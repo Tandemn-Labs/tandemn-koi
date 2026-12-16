@@ -6,9 +6,9 @@ from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.agent import KoiAgentHarness
 from src.agent.tools import agent_tools
 from src.core.models import Plan, PlanAction, RankPlanningView, target_key
-from src.infra.deployment_x import assemble_deployment_x, build_deployment_x
-from src.infra.resource_map import ResourceMapManager
-from src.validation.validator import Validator
+from src.deployment_x import assemble_deployment_x, build_deployment_x
+from src.system.infra.resource_map import ResourceMapManager
+from src.validation import Validator
 
 
 def action(job, proposed, kind="place", **values):
@@ -229,7 +229,7 @@ def test_sizing_rejects_physical_failure_before_surrogate():
 
 def test_placement_materializes_and_generates_with_live_targets():
     snap = snapshot()
-    from src.core.mechanism_registry import MechanismRegistry
+    from src.agent.core.mechanism_registry import MechanismRegistry
     from src.core.models import Mechanism
 
     registry = MechanismRegistry()
