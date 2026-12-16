@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from src.api.app import app
-from src.api.schemas import JobSubmission
+from src.system.api.app import app
+from src.system.api.schemas import JobSubmission
 
 
 class ApiSmokeTests(unittest.TestCase):

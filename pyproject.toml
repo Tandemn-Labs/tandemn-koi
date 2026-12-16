@@ -7,6 +7,7 @@ dependencies = [
     "ai-dynamo[mocker]==1.2.1",
     "aiconfigurator>=0.10.0",
     "fastapi>=0.115",
+    "grpcio>=1.85.4",
     "huggingface_hub>=0.23.0",
     "numpy>=1.26.0",
     "openai>=1.0.0",
@@ -16,6 +17,7 @@ dependencies = [
     "scipy>=1.11.0",
     "sqlalchemy>=2.0",
     "tandemn-store",
+    "tdcp",
     "uvicorn>=0.32",
 ]
 
@@ -66,3 +68,4 @@ show_error_codes = true
 
 [tool.uv.sources]
 tandemn-store = { path = "../tandemn-store", editable = true }
+tdcp = { path = "../tdcp", editable = true }

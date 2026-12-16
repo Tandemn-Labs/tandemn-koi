@@ -108,7 +108,7 @@ Koi is **causal** and **self-calibrating** by construction:
 - **Predict.** A surrogate model predicts each candidate config's outcomes — TTFT, TPOT, throughput, cost — *before* anything is deployed.
 - **Score.** A **Tchebycheff scalarization** collapses multi-objective trade-offs (per-job SLOs + cost) into a single, comparable score. A **distributionally-robust (DRO)** check keeps SLO promises honest under prediction uncertainty, and a **switch-cost** term discourages needless churn.
 - **Explore.** **Expected Information Gain (EIG)** steers limited canary/exploration capacity toward the configs that will teach the planner the most — so uncertainty shrinks where it actually matters.
-- **Validate.** A deterministic constraint hierarchy (`C0–C7`: tenant policy → resource capacity → physical feasibility → SLO chance → swap budget → admission → repair → side-effect gating) gates every plan. Nothing reaches the executor unvalidated.
+- **Validate.** A deterministic constraint hierarchy (`C0–C7`: tenant policy → resource capacity → physical feasibility → SLO chance → swap budget → admission → repair → side-effect gating) gates every plan.
 - **Learn (self-calibrate).** After deployment, observed-vs-predicted trajectories flow through **CUSUM** (drift detection), **ICP** (per-edge conformal invariance), and a **four-quadrant** classifier. These update **Beta confidence** over a causal **mechanism graph** (decision variables → mediators → outcomes) and the slow-loop knobs — exploration weight, swap budget, DRO radius, objective weights. **Koi gets measurably better with every deployment.**
 
 The reasoning core is a **budget-first** planner: it allocates tenant envelopes and per-job budgets *first*, then runs bounded per-job specialists *inside* those budgets. This is the deliberate anti-"split-brain" design — parallel reasoning without sub-agents fighting over scarce GPUs.
@@ -139,21 +139,36 @@ src/
 
 ## Running Koi
 
-Run the real Store-backed control loop from this repo root:
+Run the planning loop from this repo root:
 
 ```bash
+DATABASE_URL='postgresql://...' \
+KOI_RESOURCE_MAP_ADDRESS='resource-map:50051' \
+KOI_PROMETHEUS_URL='https://metrics.example' \
 OPENAI_API_KEY='...' TANDEMN_USER_ID='usr_...' \
 .venv/bin/python -m src.orchestrator.runner \
   --ticks 0 \
   --tick-interval-sec 300 \
-  --telemetry-window-sec 300 \
+  --telemetry-step-sec 10 \
   --trace all \
   --rust-log warn
 ```
 
-Use `--ticks 1 --tick-interval-sec 0` for one debug tick. Koi writes validated
-plans to Tandemn Store; Tandemn-System/Orca and the metrics collector are still
-separate processes.
+Use `--ticks 1` for one tick. `--tick-interval-sec` also sets the length of
+the UTC telemetry window saved in `plans`. `--telemetry-step-sec` only sets
+Prometheus evaluation spacing. Without `--tick`, numbering starts after the
+last assigned window, even if that tick wrote no evidence. Explicitly selecting
+an old tick reuses its saved bounds but does not make replay restart-safe.
+
+The CLI connects to the TDCP gRPC Resource Map service over plaintext on a
+trusted internal network. The metrics endpoint must already include vLLM,
+SGLang, and DCGM series with `cluster_id`, `job_id`, and `rank_id` labels
+matching the Resource Map. Set `KOI_PROMETHEUS_BEARER_TOKEN` if the endpoint
+requires authentication. `TANDEMN_USER_ID` and `TANDEMN_POSTGRES_URL` are used
+only by the legacy evidence service, not by telemetry.
+
+Koi does not submit plans or update committed placements. GitOps delivery is
+not wired yet.
 
 Runner logs are written under `logs/koi/<run-id>/`:
 
@@ -175,7 +190,7 @@ export KOI_FOUNDRY_DEEPSEEK_API_KEY='...'
 .venv/bin/python -m src.orchestrator.runner \
   --model DeepSeek-V4-Pro \
   --ticks 1 \
-  --tick-interval-sec 0
+  --tick-interval-sec 1
 ```
 
 The supported model routes are `gpt-5.6-sol`, `DeepSeek-V4-Pro`, and

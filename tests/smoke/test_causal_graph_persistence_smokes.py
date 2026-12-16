@@ -10,17 +10,17 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import psycopg
-from db.postgres import postgres_pool
 from psycopg import sql
-from src.bootstrap.initialization import init_causal_graph
-from src.core.causal_graph_store_adapter import (
+from src.agent.bootstrap.initialization import init_causal_graph
+from src.agent.core.causal_graph_store_adapter import (
     PostgresConfidenceService,
     PostgresMechanismRegistry,
     parse_seed_tables,
 )
+from src.agent.validation.icp import ICPResult
+from src.agent.validation.quadrants import Quadrant
 from src.core.models import Mechanism
-from src.validation.icp import ICPResult
-from src.validation.quadrants import Quadrant
+from src.system.db.postgres import postgres_pool
 
 
 class CausalGraphPersistenceTests(unittest.TestCase):

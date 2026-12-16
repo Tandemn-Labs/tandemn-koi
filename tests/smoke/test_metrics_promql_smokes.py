@@ -5,9 +5,13 @@ import os
 import subprocess
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/infra/metrics/profiles"
+from src.system.infra.metrics.backends.prometheus import collect_measurements
+from src.system.infra.metrics.base import QueryResult
+
+PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/system/infra/metrics/profiles"
 IMAGE = os.environ.get("KOI_TEST_PROMETHEUS_IMAGE")
 
 
@@ -20,7 +24,13 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
         inputs = []
 
         def add(metric, replica, values, **labels):
-            tags = {"job_id": "job_1", "rank_id": "rank_1", "instance": replica, **labels}
+            tags = {
+                "cluster_id": "west",
+                "job_id": "job_1",
+                "rank_id": "rank_1",
+                "instance": replica,
+                **labels,
+            }
             selector = ",".join(f"{key}={json.dumps(value)}" for key, value in tags.items())
             inputs.append({"series": metric + "{" + selector + "}", "values": values})
 
@@ -51,8 +61,6 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
         ):
             for metric, value in (("USED", used), ("FREE", free), ("RESERVED", reserved)):
                 add("DCGM_FI_DEV_FB_" + metric, replica, f"{value}+0x10", gpu_index=gpu)
-        for replica in ("a", "b"):
-            add("vllm:cache_config_info", replica, "1+0x10", num_gpu_blocks="4096", block_size="16")
 
         for replica, running, waiting, throughput, usage in (
             ("a", 2, 1, 2, 0.25),
@@ -97,6 +105,39 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
                 add(f"sglang:{metric}_sum", "empty", "0+0x10", rank_id=rank_id)
                 add(f"sglang:{metric}_count", "empty", f"0+{count}x10", rank_id=rank_id)
 
+        # The same job/rank labels can exist in another cluster or be missing a cluster label.
+        for cluster_id in ("east", ""):
+            add("vllm:generation_tokens_total", "a", "0+1000x10", cluster_id=cluster_id)
+            add("sglang:gen_throughput", "a", "1000+0x10", cluster_id=cluster_id)
+            add("DCGM_FI_DEV_FB_FREE", "a", "1000+0x10", cluster_id=cluster_id, gpu_index="0")
+        add("sglang:gen_throughput", "a", "1000+0x10", job_id="job_2", rank_id="rank_1")
+        add("sglang:gen_throughput", "a", "1000+0x10", job_id="job_1", rank_id="rank_3")
+
+        class CaptureQueries:
+            def __init__(self):
+                self.queries = []
+
+            def query_range(self, query, **_):
+                self.queries.append(query)
+                return QueryResult(())
+
+        def render(queries, ranks):
+            capture = CaptureQueries()
+            start = datetime(2026, 11, 19, tzinfo=UTC)
+            collect_measurements(
+                capture,
+                ranks,
+                {name: item["expression"] for name, item in queries.items()},
+                cluster_id="west",
+                start=start,
+                end=start + timedelta(minutes=1),
+                step_seconds=10,
+            )
+            return dict(zip(queries, capture.queries, strict=True))
+
+        ranks = [("job_1", "rank_1"), ("job_1", "rank_2"), ("job_2", "rank_3")]
+        vllm, dcgm, sglang = (render(profile, ranks) for profile in (vllm, dcgm, sglang))
+
         expected = [
             ("prefix_cache_hit_fraction", vllm, 0.5),
             ("prompt_tokens_per_request", vllm, 10),
@@ -119,24 +160,8 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
             ("decode_observations_per_second", sglang, 200),
         ]
         checks = []
-        checks.append(
-            {
-                "expr": vllm["num_kv_blocks_mean"]["expression"].replace(
-                    "__KOI_RANK_FILTER__", 'job_id="job_1",rank_id="rank_1"'
-                ),
-                "eval_time": "1m",
-                "exp_samples": [
-                    {
-                        "labels": '{job_id="job_1",rank_id="rank_1",num_gpu_blocks="4096"}',
-                        "value": 1,
-                    }
-                ],
-            }
-        )
         for name, profile, value in expected:
-            expression = profile[name]["expression"].replace(
-                "__KOI_RANK_FILTER__", 'job_id="job_1",rank_id="rank_1"'
-            )
+            expression = profile[name]
             checks.append(
                 {
                     "expr": f"abs(({expression}) - {value}) < bool 0.000001",
@@ -144,11 +169,10 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
                     "exp_samples": [{"labels": '{job_id="job_1",rank_id="rank_1"}', "value": 1}],
                 }
             )
+        sglang_raw = json.loads((PROFILE_DIR / "sglang_promql.json").read_text())["queries"]
         for rank_id in ("rank_empty", "rank_zero"):
             for name in ("prompt_tokens_per_request", "generated_tokens_per_request"):
-                expression = sglang[name]["expression"].replace(
-                    "__KOI_RANK_FILTER__", f'job_id="job_1",rank_id="{rank_id}"'
-                )
+                expression = render({name: sglang_raw[name]}, [("job_1", rank_id)])[name]
                 samples = (
                     []
                     if rank_id == "rank_empty"
@@ -156,17 +180,11 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
                 )
                 checks.append({"expr": expression, "eval_time": "1m", "exp_samples": samples})
         for profile in (vllm, dcgm, sglang):
-            for item in profile.values():
-                first = item["expression"].replace(
-                    "__KOI_RANK_FILTER__", 'job_id="job_1",rank_id=~"rank_1|rank_2"'
-                )
-                second = item["expression"].replace(
-                    "__KOI_RANK_FILTER__", 'job_id="job_2",rank_id="rank_3"'
-                )
+            for expression in profile.values():
                 # Discard results after evaluation to check every rendered query's syntax.
                 checks.append(
                     {
-                        "expr": f"(({first}) or ({second})) and on (job_id, rank_id) vector(0)",
+                        "expr": f"({expression}) and on (job_id, rank_id) vector(0)",
                         "eval_time": "1m",
                         "exp_samples": [],
                     }
