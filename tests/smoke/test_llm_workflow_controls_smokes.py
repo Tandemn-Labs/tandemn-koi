@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from resource_fixtures import capture_snapshot
 from resource_fixtures import rank as planned_rank
 from src.agent.agent import AgentTrace, KoiAgentHarness, RLMRuntime, SpecialistRunner
+from src.agent.learning.slow_loop import SlowState
 from src.agent.tools import agent_tools
 from src.core.models import ActionType, Plan, PlanAction, RankPlanningView
 from src.orchestrator import debug_logging, runner
@@ -142,7 +143,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                 side_effect=lambda plan, _snapshot: plan,
             ),
         ):
-            selected = harness.run_agent_loop(None, None, None, None, tick=7)
+            selected = harness.run_agent_loop(None, SlowState(tick=7), None, None, tick=7)
 
         self.assertIs(selected, valid_negative)
         scored_events = [
@@ -505,8 +506,6 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             args = runner.parse_args(
                 [
-                    "--user-id",
-                    "user_1",
                     "--api-key",
                     "test-key",
                     "--surrogate-call-budget",

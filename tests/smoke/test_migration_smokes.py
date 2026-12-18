@@ -95,7 +95,7 @@ def test_concurrent_and_repeated_migrations(migration_database):
             SELECT count(*) FROM information_schema.tables
             WHERE table_schema = 'public' AND table_name <> 'schema_migrations'
             """
-        ).fetchone() == (13,)
+        ).fetchone() == (12,)
         for table in (
             "job_intent",
             "job_engine_arguments",
@@ -257,29 +257,31 @@ def test_concurrent_and_repeated_migrations(migration_database):
         conn.execute("INSERT INTO causal_mechanisms (mechanism_id) VALUES ('mechanism-1')")
         assert conn.execute(
             "INSERT INTO master_table "
-            "(tick, job_id, rank_id, reasoning, v_predicted, y_predicted, mechanism_id) "
-            "VALUES (1, 'job-1', 'rank-1', 'initial prediction', "
-            "'{\"utilization\": 0.5}', '{\"ttft_ms\": 100}', 'mechanism-1') "
-            "RETURNING job_status, v_observed, y_observed"
-        ).fetchone() == ("pending", None, None)
-        conn.execute(
-            "INSERT INTO master_table (tick, job_id, rank_id, reasoning) "
-            "VALUES (2, 'job-1', 'rank-1', 'next tick')"
-        )
-        assert conn.execute(
-            "UPDATE master_table SET v_observed = '{\"utilization\": [0.6]}', "
-            "y_observed = '{\"ttft_ms\": [110]}', job_status = 'running' "
-            "WHERE tick = 1 AND job_id = 'job-1' AND rank_id = 'rank-1' "
+            "(tick, job_id, rank_id, evidence_env_label, reasoning, "
+            "v_predicted, y_predicted, v_observed, y_observed, mechanism_id) "
+            "VALUES (1, 'job-1', 'rank-1', '{reserved,aws,region,zone,H100}', '', "
+            "'{\"utilization\": 0.5}', '{\"ttft_ms\": 100}', "
+            '\'{"utilization": {"values":[0.6],"timestamps":[100],"compared":true,"partial":false}}\', '
+            '\'{"ttft_ms": {"values":[110],"timestamps":[100],"compared":true,"partial":false}}\', '
+            "'mechanism-1') "
             "RETURNING v_predicted, y_predicted, v_observed, y_observed"
         ).fetchone() == (
             {"utilization": 0.5},
             {"ttft_ms": 100},
-            {"utilization": [0.6]},
-            {"ttft_ms": [110]},
+            {
+                "utilization": {
+                    "values": [0.6],
+                    "timestamps": [100],
+                    "compared": True,
+                    "partial": False,
+                }
+            },
+            {"ttft_ms": {"values": [110], "timestamps": [100], "compared": True, "partial": False}},
         )
         assert conn.execute(
-            "SELECT job_status, v_observed, y_observed FROM master_table "
-            "WHERE tick = 2 AND job_id = 'job-1' AND rank_id = 'rank-1'"
+            "INSERT INTO master_table (tick, job_id, rank_id, evidence_env_label, reasoning) "
+            "VALUES (2, 'job-1', 'rank-1', '{reserved,aws,region,zone,H100}', '') "
+            "RETURNING job_status, v_observed, y_observed"
         ).fetchone() == ("pending", None, None)
         assert (
             conn.execute(

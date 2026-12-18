@@ -145,7 +145,7 @@ Run the planning loop from this repo root:
 DATABASE_URL='postgresql://...' \
 KOI_RESOURCE_MAP_ADDRESS='resource-map:50051' \
 KOI_PROMETHEUS_URL='https://metrics.example' \
-OPENAI_API_KEY='...' TANDEMN_USER_ID='usr_...' \
+OPENAI_API_KEY='...' \
 .venv/bin/python -m src.orchestrator.runner \
   --ticks 0 \
   --tick-interval-sec 300 \
@@ -164,8 +164,10 @@ The CLI connects to the TDCP gRPC Resource Map service over plaintext on a
 trusted internal network. The metrics endpoint must already include vLLM,
 SGLang, and DCGM series with `cluster_id`, `job_id`, and `rank_id` labels
 matching the Resource Map. Set `KOI_PROMETHEUS_BEARER_TOKEN` if the endpoint
-requires authentication. `TANDEMN_USER_ID` and `TANDEMN_POSTGRES_URL` are used
-only by the legacy evidence service, not by telemetry.
+requires authentication. Koi writes fleet-wide rank evidence to `master_table`
+using the same `DATABASE_URL` as its planning inputs.
+
+For a container build, supply the TDCP checkout with `docker build --build-context tdcp=../tdcp .`.
 
 Koi does not submit plans or update committed placements. GitOps delivery is
 not wired yet.

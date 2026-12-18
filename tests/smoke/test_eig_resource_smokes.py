@@ -722,8 +722,8 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                 (40, "retired"),
             ):
                 conn.execute(
-                    "INSERT INTO master_table (tick, job_id, rank_id, rank_status, reasoning) "
-                    "VALUES (%s, %s, 'prior-rank', 'failed', '')",
+                    "INSERT INTO master_table (tick, job_id, rank_id, rank_status, reasoning, evidence_env_label) "
+                    "VALUES (%s, %s, 'prior-rank', 'failed', '', '{reserved,aws,region,zone,H100}')",
                     (tick, job_id),
                 )
             conn.execute(

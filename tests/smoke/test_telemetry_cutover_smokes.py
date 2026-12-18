@@ -16,7 +16,9 @@ import pytest
 from resource_fixtures import observe, rank, resource_map
 from src.orchestrator import fsm_states, runner
 from tdcp import resource_map_pb2, resource_map_service_pb2, resource_map_service_pb2_grpc
-from test_migration_smokes import migration_database as migration_database
+from test_migration_smokes import migration_database
+
+__all__ = ["migration_database"]
 
 PROMETHEUS_IMAGE = os.getenv("KOI_TEST_PROMETHEUS_IMAGE")
 
@@ -103,7 +105,7 @@ def prometheus():
 
 
 def test_cutover_uses_saved_window_and_observed_ranks(
-    migration_database,  # noqa: F811
+    migration_database,
     prometheus,
     monkeypatch,
     tmp_path,
@@ -114,7 +116,7 @@ def test_cutover_uses_saved_window_and_observed_ranks(
         ("job", "west", "shared", "vllm", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
         ("job", "east", "sgl", "sglang", resource_map_pb2.WORKLOAD_PHASE_DEGRADED),
         ("job", "east", "missing", "sglang", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
-        ("job", "east", "pending", "sglang", resource_map_pb2.WORKLOAD_PHASE_PENDING),
+        ("job", "east", "failed", "sglang", resource_map_pb2.WORKLOAD_PHASE_FAILED),
         ("other", "east", "shared", "sglang", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
     ):
         kind = "batch" if job == "other" else "online"
@@ -155,14 +157,9 @@ def test_cutover_uses_saved_window_and_observed_ranks(
     response = resource_map_service_pb2.GetCurrGlobalRMResponse(global_resource_map=rm)
     servicer = resource_map_service_pb2_grpc.ResourceMapServiceServicer()
     servicer.GetCurrGlobalRM = Mock(return_value=response)
-    evidence = Mock(
-        iter_decided_per_mechanism=Mock(return_value=[]), get_all_rows=Mock(return_value=[])
-    )
     monkeypatch.setenv("DATABASE_URL", migration_database)
     monkeypatch.delenv("KOI_PROMETHEUS_BEARER_TOKEN", raising=False)
     monkeypatch.setattr(fsm_states, "_DEFAULT_RUNNER", None)
-    monkeypatch.setattr(runner, "PostgresClient", Mock())
-    monkeypatch.setattr(runner, "EvidenceService", Mock(return_value=evidence))
     monkeypatch.setattr(runner, "init_surrogate_stack", Mock())
     monkeypatch.setattr(
         runner, "KoiAgentHarness", Mock(return_value=Mock(run_agent_loop=Mock(return_value=None)))
@@ -186,8 +183,6 @@ def test_cutover_uses_saved_window_and_observed_ranks(
                     "1",
                     "--tick-interval-sec",
                     "1",
-                    "--user-id",
-                    "local",
                     "--api-key",
                     "local",
                     "--prometheus-url",
@@ -210,11 +205,17 @@ def test_cutover_uses_saved_window_and_observed_ranks(
     servicer.GetCurrGlobalRM.assert_called_once()
     assert (ctx.telemetry_start, ctx.telemetry_end) == (start, end)
     assert ctx.telemetry_diagnostics["missing_ranks"] == [{"job_id": "job", "rank_id": "missing"}]
-    assert ("job", "pending") not in ctx.telemetry
+    assert ("job", "failed") not in ctx.telemetry
     rows = {(row.job_id, row.rank_id): row for row in ctx.evidence_rows}
-    assert set(rows) == {("job", "shared"), ("job", "sgl"), ("other", "shared")}
+    assert set(rows) == {
+        ("job", "shared"),
+        ("job", "sgl"),
+        ("job", "missing"),
+        ("job", "failed"),
+        ("other", "shared"),
+    }
     assert rows["job", "shared"].y_observed_mean == {"throughput_token_per_sec": 0.0}
-    assert rows["job", "shared"].V_observed_trajectory["sm_utilization"].tolist() == [0.5] * 6
+    assert rows["job", "shared"].v_observed["sm_utilization"].values == [0.5] * 6
     assert rows["job", "sgl"].y_observed_mean == {"throughput_token_per_sec": 12.0}
     assert ctx.telemetry["job", "sgl"].timestamps["throughput_token_per_sec"].tolist() == [
         start.timestamp() + offset for offset in range(10, 61, 10)
@@ -224,6 +225,18 @@ def test_cutover_uses_saved_window_and_observed_ranks(
     assert all(not row.icp_result_per_edge for row in rows.values())
     assert ctx.active_health["job"]["observed"]["throughput_token_per_sec"] is None
     with psycopg.connect(migration_database) as conn:
+        assert conn.execute(
+            "SELECT rank_status, job_status, v_observed, y_observed, rank_beta, rank_dro, j_realized "
+            "FROM master_table WHERE job_id = 'job' AND rank_id = 'failed'"
+        ).fetchone() == ("failed", "running", None, None, None, None, None)
+        assert (
+            conn.execute(
+                "SELECT j_realized FROM master_table WHERE job_id = 'job' AND rank_id = 'shared'"
+            ).fetchone()[0]
+            == rows["job", "shared"].j_realized
+            < 0
+        )
+        assert conn.execute("SELECT count(*) FROM master_table").fetchone() == (5,)
         assert (
             conn.execute("SELECT * FROM placement ORDER BY job_id, rank_id").fetchall()
             == placements

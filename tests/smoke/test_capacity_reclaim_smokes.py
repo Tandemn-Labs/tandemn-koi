@@ -3,12 +3,12 @@ work-conserving floor (at most one per tick), never displace real gains, and
 equal primary scores prefer more simulated GPUs remaining."""
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import src.agent.tools.agent_tools as agent_tools
 from resource_fixtures import observe, rank, resource_map, snapshot
+from src.agent.learning.slow_loop import SlowState
 from src.system.infra.resource_map import ResourceMapManager
 
 
@@ -79,7 +79,7 @@ def _joint(candidates, free_nodes=8, swap_budget=2):
             agent_tools._CTX,
             resource_map=ResourceMapManager(),
             cluster_snapshot=captured,
-            slow_loop=SimpleNamespace(get_sss_swap_budget_t=lambda: swap_budget),
+            slow_state=SlowState(tick=1, B_t=swap_budget),
         ),
         patch.object(agent_tools, "get_priority", return_value=[]),
     ):
@@ -200,7 +200,7 @@ def test_gpu_leftover_tiebreak_replaces_the_full_swap_commitment(solver_mode):
             agent_tools._CTX,
             resource_map=manager,
             cluster_snapshot=captured,
-            slow_loop=SimpleNamespace(get_sss_swap_budget_t=lambda: 2),
+            slow_state=SlowState(tick=1, B_t=2),
         ),
         patch.object(agent_tools, "get_priority", return_value=[]),
     ):

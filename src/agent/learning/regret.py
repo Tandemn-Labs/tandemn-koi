@@ -118,7 +118,7 @@ class RegretCalculator:
         triples = [
             (row, mid, q)
             for row, mid, q in evidence_store.iter_decided_per_mechanism(window, current)
-            if row.env_label == env
+            if row.evidence_env_label == env
         ]
         if not triples:
             return None

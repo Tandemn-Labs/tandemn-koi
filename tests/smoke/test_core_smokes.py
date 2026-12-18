@@ -1,15 +1,11 @@
 import unittest
 from copy import deepcopy
-from datetime import UTC, datetime
 from uuid import UUID
 
-import numpy as np
-from sqlalchemy import text
 from src.agent.core.candidate_graph import CandidateGraph
 from src.agent.core.confidence_service import ConfidenceService
-from src.agent.core.evidence_service import EvidenceService, inclusive_lookback_bounds
+from src.agent.core.evidence_service import inclusive_lookback_bounds
 from src.agent.core.mechanism_registry import MechanismRegistry
-from src.agent.prediction.calibration import build_prediction_context, calibrate_prediction
 from src.agent.validation.icp import ICPResult
 from src.agent.validation.quadrants import Quadrant
 from src.core.models import (
@@ -17,7 +13,6 @@ from src.core.models import (
     ActionType,
     Edge,
     EdgeMetadata,
-    EvidenceRow,
     Mechanism,
     MechanismMetadata,
     Node,
@@ -29,49 +24,7 @@ from src.core.models import (
     deployment_ladder_identity,
     deployment_rank_identity,
 )
-from tandemn_system_data.clients import PostgresClient
-from tandemn_system_data.db import UserRow
-from tandemn_system_data.ids import new_user_id
 from tdcp import resource_map_pb2
-
-
-def make_row(
-    row_id,
-    tick,
-    job_id="job_1",
-    rank_id="rank_1",
-    env_label=("reserved", "aws", "us-east-1", "use1-az1", "H100"),
-    mechanism_ids=None,
-    icp_result_per_edge=None,
-    q_label_per_mechanism=None,
-):
-    return EvidenceRow(
-        row_id=row_id,
-        tick=tick,
-        deploy_timestamp_utc=float(tick),
-        job_id=job_id,
-        rank_id=rank_id,
-        env_label=env_label,
-        X={"batch_size": 8, "type": "online", "request_rate": 10.0},
-        V_observed_trajectory={"kv_cache_pressure": np.array([0.2, 0.3])},
-        V_predicted_trajectory={"kv_cache_pressure": np.array([0.2, 0.2])},
-        y_observed_trajectory={"ttft_ms": np.array([100.0, 110.0])},
-        y_predicted={"ttft_ms": 100.0},
-        y_observed_mean={"ttft_ms": 105.0},
-        residuals_per_v={"kv_cache_pressure": np.array([0.0, 0.1])},
-        residuals_per_y={"ttft_ms": np.array([0.0, 10.0])},
-        mechanism_ids=mechanism_ids or [],
-        cusum_per_mechanism={},
-        q_label_per_mechanism=q_label_per_mechanism or {},
-        icp_result_per_edge=icp_result_per_edge or {},
-        w_t_snapshot={"ttft_ms": 1.0},
-        z_star_snapshot={"ttft_ms": 100.0},
-        J_realized=-5.0,
-        sigma_realized=1.0,
-        deployment_id=f"deploy-{row_id}",
-        evidence_available_timestamp_utc=float(tick) + 0.5,
-        prediction_lineage={"schema_version": 3, "composite_version": "test-v1"},
-    )
 
 
 def test_deployment_identity_includes_resolved_launch_settings():
@@ -667,149 +620,6 @@ class CoreSmokeTests(unittest.TestCase):
             )["quality"],
             "reject",
         )
-
-    def test_evidence_service_indexes(self):
-        client = PostgresClient()
-        user_id = new_user_id()
-        with client.begin() as session:
-            session.add(
-                UserRow(user_id=user_id, name="koi core smoke", created_at=datetime.now(UTC))
-            )
-
-        store = EvidenceService(user_id=user_id, postgres_client=client)
-        env_a = ("reserved", "aws", "us-east-1", "use1-az1", "H100")
-        env_b = ("reserved", "aws", "us-west-2", "usw2-az1", "H100")
-        rows = [
-            make_row(
-                "row_1",
-                1,
-                env_label=env_a,
-                mechanism_ids=["M1", "M2"],
-                icp_result_per_edge={"e1": ICPResult.ACCEPT, "e2": ICPResult.UNDECIDED},
-                q_label_per_mechanism={"M1": Quadrant.Q1, "M2": None},
-            ),
-            make_row(
-                "row_2",
-                2,
-                env_label=env_b,
-                mechanism_ids=["M1"],
-                icp_result_per_edge={"e1": ICPResult.REJECT},
-                q_label_per_mechanism={"M1": Quadrant.Q3},
-            ),
-            make_row(
-                "row_3",
-                3,
-                job_id="job_2",
-                rank_id="rank_2",
-                env_label=env_a,
-                mechanism_ids=["M2"],
-                icp_result_per_edge={"e2": ICPResult.REJECT},
-                q_label_per_mechanism={"M2": Quadrant.Q4},
-            ),
-        ]
-        try:
-            for row in rows:
-                store.append_row(row)
-
-            self.assertEqual(
-                [r.row_id for r in store.get_row("job_1", "rank_1")], ["row_1", "row_2"]
-            )
-            self.assertEqual(
-                [r.row_id for r in store.get_rows_in_window((1, 2))], ["row_1", "row_2"]
-            )
-            self.assertEqual([r.row_id for r in store.get_rows_for_edge("e1")], ["row_1", "row_2"])
-            self.assertEqual([r.row_id for r in store.get_rows_for_edge("e1", limit=1)], ["row_2"])
-            self.assertEqual(
-                [r.row_id for r in store.get_rows_for_mechanism("M1")], ["row_1", "row_2"]
-            )
-            self.assertEqual(
-                [r.row_id for r in store.get_rows_for_environment(env_a)], ["row_1", "row_3"]
-            )
-            self.assertEqual(store.count_visits_per_edge("e1"), 2)
-            self.assertEqual(store.count_envs_per_edge("e1"), 2)
-            self.assertEqual(store.last_touched_per_edge("e1"), 2)
-            self.assertEqual(store.q3_rate_window("e1", (1, 3)), 0.5)
-            self.assertEqual(
-                [(row.row_id, mid, q) for row, mid, q in store.iter_decided_per_mechanism(3, 3)],
-                [
-                    ("row_1", "M1", Quadrant.Q1),
-                    ("row_2", "M1", Quadrant.Q3),
-                    ("row_3", "M2", Quadrant.Q4),
-                ],
-            )
-            reloaded = EvidenceService(user_id=user_id, postgres_client=client)
-            persisted = reloaded.get_row("job_1", "rank_1")[0]
-            self.assertEqual(persisted.deployment_id, "deploy-row_1")
-            self.assertEqual(persisted.evidence_available_timestamp_utc, 1.5)
-            self.assertEqual(persisted.prediction_lineage["composite_version"], "test-v1")
-        finally:
-            with client.begin() as session:
-                session.execute(
-                    text("delete from users where user_id = :user_id"), {"user_id": user_id}
-                )
-
-    def test_persisted_lineage_drives_calibration_after_reload(self):
-        client = PostgresClient()
-        user_id = new_user_id()
-        config = {
-            "model_id": "model",
-            "gpu_type": "H100",
-            "weight_dtype": "bf16",
-            "engine_name": "vllm",
-            "engine_version": "0.22.0",
-            "dp": 1,
-        }
-        features = {"type": "online"}
-        context = build_prediction_context(config, features, scenario="peak")
-        with client.begin() as session:
-            session.add(
-                UserRow(
-                    user_id=user_id,
-                    name="koi calibration smoke",
-                    created_at=datetime.now(UTC),
-                )
-            )
-
-        try:
-            store = EvidenceService(user_id=user_id, postgres_client=client)
-            for index in range(5):
-                row = make_row(f"cal-{index}", index + 1)
-                row.y_predicted = {"throughput_token_per_sec": 100.0}
-                row.y_observed_mean = {"throughput_token_per_sec": 120.0}
-                row.y_observed_trajectory = {"throughput_token_per_sec": np.array([120.0])}
-                row.residuals_per_y = {"throughput_token_per_sec": np.array([20.0])}
-                row.deployment_id = f"deploy-cal-{index}"
-                row.evidence_available_timestamp_utc = float(index + 1)
-                row.prediction_lineage = {
-                    "schema_version": 3,
-                    "composite_version": "test-v1",
-                    "context": context,
-                    "pre_calibration": {
-                        "y_hat": {"throughput_token_per_sec": 100.0},
-                        "v_hat": {},
-                    },
-                }
-                store.append_row(row)
-
-            reloaded = EvidenceService(user_id=user_id, postgres_client=client)
-            result = calibrate_prediction(
-                {"throughput_token_per_sec": 100.0},
-                {},
-                config,
-                features,
-                reloaded,
-                "test-v1",
-                scenario="peak",
-                as_of_timestamp_utc=100.0,
-            )
-
-            self.assertEqual(result.status, "learned")
-            self.assertGreater(result.y_hat["throughput_token_per_sec"], 100.0)
-        finally:
-            with client.begin() as session:
-                session.execute(
-                    text("delete from users where user_id = :user_id"), {"user_id": user_id}
-                )
 
     def test_confidence_service_updates(self):
         edge_id = "shared_prefix_length_avg->kvcache_hit_rate"

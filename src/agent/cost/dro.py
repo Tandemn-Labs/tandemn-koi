@@ -63,7 +63,7 @@ class DRO:
         # Coverage flags: True iff realized y fell inside predicted band.
         self._coverage_history: deque[bool] = deque(maxlen=window)
         # Per-objective residual ring buffers, the empirical P_hat_t.
-        self._residual_capacity = residual_capacity
+        self.residual_capacity = residual_capacity
         self._residuals_per_dim: dict[str, deque[float]] = {}
 
     # ----------------- DRO BAND -----------------
@@ -286,6 +286,15 @@ class DRO:
 
     # RESIDUAL HISTORY
 
+    def restore_residual_history(self, history: dict[str, list[float]]) -> None:
+        self._residuals_per_dim = {
+            name: deque(values, maxlen=self.residual_capacity) for name, values in history.items()
+        }
+
+    def publish(self, staged: "DRO") -> None:
+        self.epsilon = staged.epsilon
+        self._residuals_per_dim = staged._residuals_per_dim
+
     def get_residual_history(
         self,
         dim: str,
@@ -332,7 +341,7 @@ class DRO:
             y = obs_y.get(obj)
             if y is None:
                 continue
-            buf = self._residuals_per_dim.setdefault(obj, deque(maxlen=self._residual_capacity))
+            buf = self._residuals_per_dim.setdefault(obj, deque(maxlen=self.residual_capacity))
             buf.append(float(y) - float(y_hat))
 
     # CHANCE CONSTRAINT

@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.agent import KoiAgentHarness
+from src.agent.learning.slow_loop import SlowState
 from src.agent.tools import agent_tools
 from src.core.models import Plan, PlanAction, RankPlanningView, target_key
 from src.deployment_x import assemble_deployment_x, build_deployment_x
@@ -147,12 +148,12 @@ def test_budget_and_final_validator_use_same_swap_replacement():
     observe(rm, "job", rank(tp=4, maximum=2, rank_id="old"))
     snap = snapshot({"job": {}}, rm=rm)
     manager = ResourceMapManager()
-    slow = SimpleNamespace(state=SimpleNamespace(tick=1, B_t=2), get_sss_swap_budget_t=lambda: 2)
     with patch.multiple(
         agent_tools._CTX,
         resource_map=manager,
         cluster_snapshot=snap,
-        slow_loop=slow,
+        slow_loop=SimpleNamespace(state=SlowState(tick=0, B_t=0)),
+        slow_state=SlowState(tick=1, B_t=2),
         user_envelopes=None,
         validated_budget_book=None,
     ):
@@ -183,7 +184,7 @@ def test_joint_selection_preserves_scores_but_checks_pod_geometry():
         agent_tools._CTX,
         resource_map=ResourceMapManager(),
         cluster_snapshot=snap,
-        slow_loop=SimpleNamespace(get_sss_swap_budget_t=lambda: 2),
+        slow_state=SlowState(tick=1, B_t=2),
     ):
         selected = agent_tools.jointly_select_placements(candidates)["chosen"]
     assert {c["job_id"] for c in selected} == {"a", "b"}
@@ -266,7 +267,7 @@ def test_joint_swaps_do_not_spend_another_jobs_release():
         agent_tools._CTX,
         resource_map=ResourceMapManager(),
         cluster_snapshot=snap,
-        slow_loop=SimpleNamespace(get_sss_swap_budget_t=lambda: 2),
+        slow_state=SlowState(tick=1, B_t=2),
     ):
         selected = agent_tools.jointly_select_placements(candidates)["chosen"]
     assert [candidate["job_id"] for candidate in selected] == ["busy"]

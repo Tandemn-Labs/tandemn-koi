@@ -179,7 +179,7 @@ class SlowLoop:
         self.z_star_top_k = int(cfg.get("z_star_top_k", 200))
 
         n_obj = max(1, len(self.objectives))
-        initial_weights = dict.fromkeys(self.objectives, 1.0 / n_obj)
+        self.default_weights = dict.fromkeys(self.objectives, 1.0 / n_obj)
 
         # Per-workload-mode objective weights (POLICY, operator-set - NOT learned).
         # batch favors throughput + cost (maximize served tokens/s, minimize $/token);
@@ -221,7 +221,7 @@ class SlowLoop:
         # TODO - HACK
 
         self.state = SlowState(
-            w_t=initial_weights,
+            w_t=dict(self.default_weights),
             z_star_t=initial_z_star,
             lambda_swit=float(cfg.get("lambda_initial", 0.05)),
             beta_t=float(cfg.get("beta_initial", 0.5)),
@@ -558,8 +558,7 @@ class SlowLoop:
                      = best y_j across H_t + delta_j   (maximized objectives)
 
         Slack delta_j keeps the gradient alive even at empirical optimum.
-        Reads r.y_observed_mean (the denormalized per-objective scalar
-        stored on EvidenceRow at build time). When job_features is given
+        Uses observed means, including metrics S2 did not compare. When job_features is given
         and the store supports retrieve_similar_rows, the "best" is taken
         over similar rows for a per-job z_star.
 
@@ -577,8 +576,8 @@ class SlowLoop:
 
         if job_features is not None and hasattr(store, "retrieve_similar_rows"):
             rows = store.retrieve_similar_rows(job_features, top_k=self.z_star_top_k)
-        elif hasattr(store, "get_all_rows"):
-            rows = store.get_all_rows(limit=self.z_star_top_k)
+        elif hasattr(store, "get_recent_outcome_rows"):
+            rows = store.get_recent_outcome_rows(limit=self.z_star_top_k)
         else:
             rows = []
 
@@ -676,10 +675,13 @@ class SlowLoop:
     # ------------------------------------------------------------------
     # Meta timescale: CUSUM recalibration
     # ------------------------------------------------------------------
-
+    # TODO (hetarth) : review this - we are adding a tick object here such that
+    # after a restart - it can fall back to the last tick which has the data for re-fitting
     def recalibrate_cusum_params(
         self,
         window: int | None = None,
+        *,
+        tick: int,
     ) -> tuple[dict[str, tuple[float, float]], dict[str, tuple[float, float]]]:
         """Refresh (delta, h) tables for V and Y CUSUM from recent residuals.
 
@@ -692,6 +694,7 @@ class SlowLoop:
         Args:
             window: Look-back window in ticks. Defaults to
                 self.recalibration_window.
+            tick: Inclusive end of the V history window.
 
         Returns:
             Tuple of (v_params, y_params), each a dict mapping a
@@ -707,17 +710,13 @@ class SlowLoop:
         for v_name in self.tracked_v_variables:
             if hasattr(self.evidence_store, "get_residual_history_per_v"):
                 v_history[v_name] = self.evidence_store.get_residual_history_per_v(
-                    v_name, look_back
+                    v_name, look_back, tick=tick
                 )
 
         y_history: dict[str, Iterable[float]] = {}
         for y_name in self.objectives:
             if hasattr(self.dro, "get_residual_history"):
                 y_history[y_name] = self.dro.get_residual_history(y_name, look_back)
-            elif hasattr(self.evidence_store, "get_residual_history_per_y"):
-                y_history[y_name] = self.evidence_store.get_residual_history_per_y(
-                    y_name, look_back
-                )
 
         v_params = self.cusum.update_cusum_from_history(v_history) if v_history else {}
         y_params = self.cusum.update_cusum_from_history(y_history) if y_history else {}

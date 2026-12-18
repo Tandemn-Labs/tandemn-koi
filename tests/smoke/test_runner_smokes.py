@@ -63,8 +63,6 @@ class RunnerSmokeTests(unittest.TestCase):
         with patch.dict(runner.os.environ, {}, clear=True):
             args = runner.parse_args(
                 [
-                    "--user-id",
-                    "user_1",
                     "--api-key",
                     "test-key",
                     "--prometheus-url",
@@ -86,7 +84,6 @@ class RunnerSmokeTests(unittest.TestCase):
             patch.object(runner.agent_tools, "configure_partial_online_admission"),
             patch.multiple(
                 runner,
-                PostgresClient=DEFAULT,
                 init_causal_graph=DEFAULT,
                 EvidenceService=DEFAULT,
                 DRO=DEFAULT,
@@ -108,6 +105,7 @@ class RunnerSmokeTests(unittest.TestCase):
                 confidence_service,
             )
             dependencies["ResourceMapManager"].return_value = resource_map
+            dependencies["EvidenceService"].return_value.get_fleet_settings.return_value = None
             built, _, _, _ = runner.build_runner(args, pool=self.pool, resource_map_stub=stub)
 
         dependencies["init_causal_graph"].assert_called_once_with(self.pool)
@@ -150,8 +148,6 @@ class RunnerSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as log_dir:
             code = runner.main(
                 [
-                    "--user-id",
-                    "user_1",
                     "--api-key",
                     "key",
                     "--log-level",
@@ -166,7 +162,7 @@ class RunnerSmokeTests(unittest.TestCase):
             )
 
         self.assertEqual(code, 0)
-        self.assertEqual(captured["args"].user_id, "user_1")
+        self.assertFalse(hasattr(captured["args"], "user_id"))
         self.assertEqual(captured["tick"], 42)
         self.assertIs(captured["pool"], self.pool)
         self.channel_factory.assert_called_once_with("127.0.0.1:50051")
@@ -190,8 +186,6 @@ class RunnerSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as log_dir:
             code = runner.main(
                 [
-                    "--user-id",
-                    "user_1",
                     "--api-key",
                     "key",
                     "--tick",

@@ -170,15 +170,6 @@ def init_slow_state(config):
     pass
 
 
-def init_evidence_store(user_id: str, postgres_client=None):
-    from src.agent.core.evidence_service import EvidenceService
-
-    return EvidenceService(
-        user_id=user_id,
-        postgres_client=postgres_client,
-    )
-
-
 def init_surrogate_stack(
     evidence_store=None,
     peer_mode: str = "shadow",
