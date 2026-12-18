@@ -637,7 +637,7 @@ class KoiAgentHarness:
 
         Args:
             cluster_snapshot: State snapshot from S0.
-            slow_state: SlowState from S3.
+            slow_state: Settings loaded by S4 for this exact tick.
             evidence_store: The evidence ledger.
             mechanism_registry: The mechanism registry.
             tick: Current tick id.
@@ -650,10 +650,13 @@ class KoiAgentHarness:
         # one_trajectory) see the SAME objects - never a boot-bound instance
         # diverging from the one the FSM passes. Then fail fast if any
         # planning dependency is still unbound, before burning trajectory turns.
+        if slow_state is None or slow_state.tick != tick:
+            raise RuntimeError(f"Missing fleet settings for planning tick {tick}")
         agent_tools.bind_tools(
             evidence_store=evidence_store,
             mechanism_registry=mechanism_registry,
             cluster_snapshot=cluster_snapshot,
+            slow_state=slow_state,
         )
         agent_tools.assert_planning_ready()
         self._current_tick = tick
@@ -779,7 +782,10 @@ class KoiAgentHarness:
         runtime.bind(
             cluster_snapshot=repl_snapshot,
             state=repl_snapshot,
-            slow_state=slow_state,
+            # TODO (hetarth): there are a lot of deepcopies going on
+            # FIgure out if passing them to REPL is the right way using
+            # deepcopy or not
+            slow_state=copy.deepcopy(slow_state),
             evidence_store=evidence_store,
             mechanism_registry=mechanism_registry,
             plan=None,

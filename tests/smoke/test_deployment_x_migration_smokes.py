@@ -6,6 +6,7 @@ from uuid import UUID
 
 import pytest
 from resource_fixtures import rank, snapshot
+from src.agent.learning.slow_loop import SlowState
 from src.agent.tools import agent_tools
 from src.core.models import ActionType, Plan, PlanAction
 from src.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
@@ -139,7 +140,8 @@ def test_optimizer_returns_the_resolved_placement_it_evaluated(frozen_inputs):
         patch.multiple(
             agent_tools._CTX,
             tchebycheff_module=object(),
-            slow_loop=SimpleNamespace(get_sss_wt=lambda: {}, get_sss_z_star_t=lambda: {}),
+            slow_loop=object(),
+            slow_state=SlowState(tick=1),
         ),
         patch.object(agent_tools, "_predict_outcome_core", side_effect=predict) as predict_core,
         patch.object(

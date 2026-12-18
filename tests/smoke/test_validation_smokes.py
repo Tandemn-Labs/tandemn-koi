@@ -8,35 +8,32 @@ from src.agent.core.mechanism_registry import MechanismRegistry
 from src.agent.validation.cusum import Cusum, CusumDirection, CusumResult
 from src.agent.validation.icp import ICP, ICPResult
 from src.agent.validation.quadrants import Quadrant, QuadrantValidator
-from src.core.models import Edge, EdgeMetadata, EvidenceRow, Mechanism, Node, Plan
+from src.core.models import Edge, EdgeMetadata, EvidenceMetric, EvidenceRow, Mechanism, Node, Plan
 from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator
 
 
 def make_row(row_id, env_label, residuals_per_v=None, residuals_per_y=None, quadrant=None):
+    def samples(residuals):
+        return {
+            name: EvidenceMetric(values.tolist(), list(range(len(values))), compared=True)
+            for name, values in (residuals or {}).items()
+        }
+
     return EvidenceRow(
-        row_id=row_id,
         tick=1,
-        deploy_timestamp_utc=0.0,
         job_id="job_1",
         rank_id=row_id,
-        env_label=env_label,
-        X={},
-        V_observed_trajectory={},
-        V_predicted_trajectory={},
-        y_observed_trajectory={},
-        y_predicted={},
-        y_observed_mean={},
-        residuals_per_v=residuals_per_v or {},
-        residuals_per_y=residuals_per_y or {},
+        evidence_env_label=env_label,
+        job_status="running",
+        rank_status="running",
+        v_observed=samples(residuals_per_v),
+        y_observed=samples(residuals_per_y),
+        v_predicted=dict.fromkeys(residuals_per_v or {}, 0.0),
+        y_predicted=dict.fromkeys(residuals_per_y or {}, 0.0),
         mechanism_ids=["M_demo"],
         cusum_per_mechanism={"M_demo": (CusumResult.MATCHED, CusumResult.MATCHED)},
         q_label_per_mechanism={"M_demo": quadrant} if quadrant is not None else {},
-        icp_result_per_edge={},
-        w_t_snapshot={},
-        z_star_snapshot={},
-        J_realized=0.0,
-        sigma_realized=0.0,
     )
 
 
@@ -255,9 +252,12 @@ class ValidationSmokeTests(unittest.TestCase):
             def __init__(self, rows_by_edge):
                 self.rows_by_edge = rows_by_edge
 
-            def get_rows_for_edge(self, edge_id, limit=None):
-                rows = list(self.rows_by_edge.get(edge_id, []))
-                return rows if limit is None else rows[-limit:]
+            def get_rows_for_edge(self, edge_id, *, before_tick=None):
+                return [
+                    row
+                    for row in self.rows_by_edge.get(edge_id, [])
+                    if before_tick is None or row.tick < before_tick
+                ]
 
         def make_rows(edge, residuals_by_env):
             rows = []

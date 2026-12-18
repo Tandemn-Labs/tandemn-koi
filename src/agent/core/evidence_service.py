@@ -1,294 +1,284 @@
-"""In-memory EvidenceRow ledger with secondary indexes.
+"""Append-only rank evidence in Koi's PostgreSQL database."""
 
-The service is the v0 append-only evidence store used by S2/S3, ICP, EIG,
-slow-loop recalibration, and agent diagnostics. Tandemn Store persistence is
-the eventual backend, but callers should depend on this query contract rather
-than the current dictionary implementation.
-"""
-
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict
-from typing import Any
+from datetime import UTC, datetime
 
 import numpy as np
+from psycopg import Connection, sql
+from psycopg.rows import DictRow
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+from src.agent.learning.slow_loop import SlowState
 from src.agent.validation.cusum import CusumResult
 from src.agent.validation.icp import ICPResult
 from src.agent.validation.quadrants import Quadrant
-from src.core.models import EvidenceRow
-from tandemn_system_data.clients import (  # type: ignore[import-untyped]
-    EvidenceStore as StoreEvidenceStore,
-)
-from tandemn_system_data.clients import (
-    PostgresClient,
-)
-from tandemn_system_data.models import (  # type: ignore[import-untyped]
-    EvidenceRow as StoreEvidenceRow,
-)
-
-DEFAULT_ROW_READ_LIMIT = 200
+from src.core.models import EnvLabel, EvidenceMetric, EvidenceRow
 
 
 def inclusive_lookback_bounds(upper_tick: int, prior_ticks: int) -> tuple[int, int]:
     """Return the current tick plus the requested number of prior ticks."""
-    return max(0, int(upper_tick) - int(prior_ticks)), int(upper_tick)
+    return max(0, upper_tick - prior_ticks), upper_tick
 
 
-def _coerce_enum(value: Any, enum_cls):
-    """Best-effort enum round-trip for values serialized through JSON."""
-    if value is None or isinstance(value, enum_cls):
-        return value
-    text = str(value.value if hasattr(value, "value") else value).rsplit(".", 1)[-1]
-    for member in enum_cls:
-        if text in (member.name, member.value, member.name.lower(), str(member.value).lower()):
-            return member
-    return value
+def _encode(row: EvidenceRow) -> tuple:
+    def observations(series: dict[str, EvidenceMetric]) -> Jsonb | None:
+        return Jsonb({name: asdict(metric) for name, metric in series.items()}) if series else None
+
+    return (
+        *row.key,
+        list(row.evidence_env_label),
+        row.job_status,
+        row.rank_status,
+        Jsonb(row.x_snapshot),
+        Jsonb(row.v_predicted),
+        Jsonb(row.y_predicted),
+        observations(row.v_observed),
+        observations(row.y_observed),
+        Jsonb(row.prediction_lineage),
+        row.mechanism_ids,
+        row.mechanism_id,
+        Jsonb(
+            {
+                mid: [value.value if value is not None else None for value in pair]
+                for mid, pair in row.cusum_per_mechanism.items()
+            }
+        ),
+        Jsonb(
+            {
+                mid: q.value if q is not None else None
+                for mid, q in row.q_label_per_mechanism.items()
+            }
+        ),
+        Jsonb({edge: result.value for edge, result in row.icp_result_per_edge.items()}),
+        row.reasoning,
+        row.j_realized,
+    )
 
 
-def _normalize_quadrants(raw: dict[str, Any]) -> dict[str, object | None]:
-    return {mid: _coerce_enum(q, Quadrant) for mid, q in (raw or {}).items()}
-
-
-def _normalize_icp_results(raw: dict[str, Any]) -> dict[str, object]:
-    return {edge_id: _coerce_enum(result, ICPResult) for edge_id, result in (raw or {}).items()}
-
-
-def _normalize_cusum_pairs(raw: dict[str, Any]) -> dict[str, tuple[object, object]]:
-    out: dict[str, tuple[object, object]] = {}
-    for mid, value in (raw or {}).items():
-        if isinstance(value, (list, tuple)) and len(value) == 2:
-            out[mid] = (
-                _coerce_enum(value[0], CusumResult),
-                _coerce_enum(value[1], CusumResult),
-            )
-    return out
-
-
-def _normalize_array_dict(raw: dict[str, Any]) -> dict[str, Any]:
-    """Convert JSON list values back to arrays while leaving scalars intact."""
-    out: dict[str, Any] = {}
-    for key, value in (raw or {}).items():
-        if isinstance(value, np.ndarray):
-            out[key] = value
-        elif isinstance(value, (list, tuple)):
-            out[key] = np.asarray(value, dtype=float)
-        else:
-            out[key] = value
-    return out
-
-
-def _to_store_row(row: EvidenceRow) -> StoreEvidenceRow:
-    """Convert Koi's EvidenceRow dataclass to Tandemn Store's wire row."""
-    return StoreEvidenceRow(**asdict(row))
-
-
-def _from_store_row(row: StoreEvidenceRow) -> EvidenceRow:
-    """Convert Tandemn Store's EvidenceRow wire row to Koi's dataclass."""
-    data = asdict(row)
-    for field in ("residuals_per_v", "residuals_per_y"):
-        data[field] = _normalize_array_dict(data.get(field, {}))
-    data["cusum_per_mechanism"] = _normalize_cusum_pairs(row.cusum_per_mechanism)
-    data["q_label_per_mechanism"] = _normalize_quadrants(row.q_label_per_mechanism)
-    data["icp_result_per_edge"] = _normalize_icp_results(row.icp_result_per_edge)
-    return EvidenceRow(**data)
+def _decode(record: dict) -> EvidenceRow:
+    record["evidence_env_label"] = tuple(record["evidence_env_label"])
+    for field in ("v_observed", "y_observed"):
+        record[field] = {
+            name: EvidenceMetric(**series) for name, series in (record[field] or {}).items()
+        }
+    record["cusum_per_mechanism"] = {
+        mid: tuple(CusumResult(value) if value is not None else None for value in pair)
+        for mid, pair in record["cusum_per_mechanism"].items()
+    }
+    record["q_label_per_mechanism"] = {
+        mid: Quadrant(q) if q is not None else None
+        for mid, q in record["q_label_per_mechanism"].items()
+    }
+    record["icp_result_per_edge"] = {
+        edge: ICPResult(result) for edge, result in record["icp_result_per_edge"].items()
+    }
+    return EvidenceRow(**record)
 
 
 class EvidenceService:
-    """Koi-compatible EvidenceRow API backed by Tandemn Store."""
+    def __init__(self, pool: ConnectionPool[Connection[DictRow]]):
+        self._pool = pool
 
-    def __init__(
+    def get_fleet_settings(self, tick: int | None = None) -> SlowState | None:
+        """Read one exact tick, or the latest completed tick at startup."""
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT tick, lambda_t AS lambda_swit, beta_t, b_t AS "B_t",
+                       epsilon_dro, z_star AS z_star_t
+                FROM slow_state_fleet WHERE (%s::integer IS NULL OR tick = %s::integer)
+                ORDER BY tick DESC LIMIT 1
+                """,
+                (tick, tick),
+            ).fetchone()
+        return SlowState(**row) if row is not None else None
+
+    def save_fleet_settings(self, conn: Connection, state: SlowState) -> None:
+        """Insert the S3 completion row on the confidence transaction."""
+        conn.execute(
+            "INSERT INTO slow_state_fleet (tick, lambda_t, beta_t, b_t, epsilon_dro, z_star) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (
+                state.tick,
+                state.lambda_swit,
+                state.beta_t,
+                state.B_t,
+                state.epsilon_dro,
+                Jsonb(state.z_star_t),
+            ),
+        )
+
+    def last_fit_tick(self, cadence: int) -> int | None:
+        """A completed S3 on the fixed fit schedule also completed the fit."""
+        if cadence <= 0:
+            return None
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT max(tick) AS tick FROM slow_state_fleet WHERE tick > 0 AND mod(tick, %s) = 0",
+                (cadence,),
+            ).fetchone()
+        assert row is not None
+        return row["tick"]
+
+    def write_tick(self, rows: Sequence[EvidenceRow]) -> None:
+        """Commit the whole S2 batch or raise without saving any of it."""
+        if not rows:
+            return
+        if any(row.tick != rows[0].tick for row in rows):
+            raise ValueError("an evidence batch must belong to one tick")
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cursor:
+            cursor.executemany(
+                """INSERT INTO master_table (
+                    tick, job_id, rank_id, evidence_env_label, job_status, rank_status,
+                    x_snapshot, v_predicted, y_predicted, v_observed, y_observed,
+                    prediction_lineage, mechanisms, mechanism_id, cusum_per_mechanism,
+                    q_label_per_mechanism, icp_result_per_edge, reasoning, j_realized
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                map(_encode, rows),
+            )
+
+    def _rows(
         self,
-        user_id: str,
-        postgres_client=None,
-    ):
-        self.user_id = user_id
-        self._postgres_client = postgres_client or PostgresClient()
-        self._store = StoreEvidenceStore(self._postgres_client)
+        where: sql.Composable,
+        params: tuple,
+        *,
+        limit: int | None = None,
+        by_time: bool = False,
+    ) -> list[EvidenceRow]:
+        # Select the latest matching rows, then hand them back in chronological order.
+        order = sql.SQL("created_at DESC, ") if by_time else sql.SQL("")
+        query = sql.SQL("""
+            SELECT tick, job_id, rank_id, evidence_env_label, job_status, rank_status,
+                   x_snapshot, v_predicted, y_predicted, v_observed, y_observed,
+                   prediction_lineage, mechanisms AS mechanism_ids, mechanism_id,
+                   cusum_per_mechanism, q_label_per_mechanism, icp_result_per_edge,
+                   reasoning, j_realized, created_at
+            FROM master_table WHERE {}
+            ORDER BY {}tick DESC, job_id DESC, rank_id DESC LIMIT %s
+        """).format(where, order)
+        with self._pool.connection() as conn:
+            records = conn.execute(
+                query, (*params, None if limit is None else max(0, limit))
+            ).fetchall()
+        return [_decode(record) for record in reversed(records)]
 
-    def append_row(self, row: EvidenceRow) -> str:
-        """Persist one evidence row.
-
-        Args:
-            row: EvidenceRow produced by S2 for one deployed rank.
-
-        Returns:
-            The stored row_id.
-
-        Raises:
-            ValueError: If row_id already exists. Evidence rows are replayable
-                facts, so duplicate ids indicate non-idempotent ingestion.
-        """
-        if self._store.get(row.row_id) is not None:
-            raise ValueError(f"Row with ID {row.row_id} already exists")
-        self._store.put(self.user_id, _to_store_row(row))
-        return row.row_id
-
-    def get_row(self, job_id: str, rank_id: str) -> list[EvidenceRow]:
-        """Return rows for one (job_id, rank_id) pair."""
-        return self._convert_many(self._store.rows_for_rank(self.user_id, job_id, rank_id))
+    def current_tick(self) -> int:
+        with self._pool.connection() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(tick), 0) AS tick FROM plans").fetchone()
+        assert row is not None
+        return row["tick"]
 
     def get_rows_in_window(self, window: tuple[int, int]) -> list[EvidenceRow]:
-        """Return rows with tick in the inclusive (start_tick, end_tick) window."""
-        start_tick, end_tick = window
-        return self._convert_many(self._store.rows_in_window(self.user_id, start_tick, end_tick))
+        return self._rows(sql.SQL("tick BETWEEN %s AND %s"), window)
 
-    def get_all_rows(self, limit: int | None = DEFAULT_ROW_READ_LIMIT) -> list[EvidenceRow]:
-        """Return rows in tick order, optionally capped to the latest N rows."""
-        if limit is not None and hasattr(self._store, "latest"):
-            return self._convert_many(self._store.latest(self.user_id, limit=int(limit)))
-        rows = self.get_rows_in_window((0, self.current_tick()))
-        if limit is not None:
-            return rows[-int(limit) :] if int(limit) > 0 else []
-        return rows
+    def get_rows_for_job(
+        self, job_id: str, *, limit: int | None = None, measured_only: bool = False
+    ) -> list[EvidenceRow]:
+        where: sql.Composable = sql.SQL("job_id = %s")
+        if measured_only:
+            where += sql.SQL(" AND (v_observed IS NOT NULL OR y_observed IS NOT NULL)")
+        return self._rows(where, (job_id,), limit=limit)
+
+    def get_recent_outcome_rows(self, limit: int) -> list[EvidenceRow]:
+        return self._rows(sql.SQL("y_observed IS NOT NULL"), (), limit=limit)
+
+    def retrieve_similar_rows(self, job_features: dict, top_k: int = 200) -> list[EvidenceRow]:
+        workload_type = (
+            job_features.get("workload_type")
+            or job_features.get("type")
+            or job_features.get("kind")
+        )
+        if workload_type is None:
+            return self.get_recent_outcome_rows(top_k)
+        return self._rows(
+            sql.SQL(
+                "y_observed IS NOT NULL AND lower(COALESCE(x_snapshot->>'workload_type', x_snapshot->>'type')) = %s"
+            ),
+            (str(workload_type).lower(),),
+            limit=top_k,
+        )
 
     def get_rows_available_before(
         self, timestamp_utc: float, limit: int = 1000
     ) -> list[EvidenceRow]:
-        """Return bounded evidence that was available before a replay cutoff."""
-        return self._convert_many(
-            self._store.latest_before(
-                self.user_id,
-                float(timestamp_utc),
-                limit=int(limit),
-            )
+        return self._rows(
+            sql.SQL("created_at < %s AND (v_observed IS NOT NULL OR y_observed IS NOT NULL)"),
+            (datetime.fromtimestamp(timestamp_utc, UTC),),
+            limit=limit,
+            by_time=True,
         )
 
-    def retrieve_similar_rows(
-        self,
-        job_features: dict[str, Any],
-        top_k: int = 200,
+    def get_rows_for_edge(
+        self, edge_id: str, *, before_tick: int | None = None
     ) -> list[EvidenceRow]:
-        """Return recent rows with the same workload type when available."""
-        return self._convert_many(
-            self._store.retrieve_similar_rows(self.user_id, job_features, top_k=top_k)
-        )
+        where = sql.SQL("icp_result_per_edge ? %s")
+        if before_tick is not None:
+            return self._rows(where + sql.SQL(" AND tick < %s"), (edge_id, before_tick))
+        return self._rows(where, (edge_id,))
 
-    def get_rows_for_edge(self, edge_id: str, limit: int | None = None) -> list[EvidenceRow]:
-        """Return rows whose ICP result touched edge_id."""
-        return self._convert_many(self._store.rows_for_edge(self.user_id, edge_id, limit))
+    def envs_for_edge(self, edge_id: str) -> set[EnvLabel]:
+        with self._pool.connection() as conn:
+            return {
+                tuple(row["evidence_env_label"])
+                for row in conn.execute(
+                    "SELECT DISTINCT evidence_env_label FROM master_table WHERE icp_result_per_edge ? %s",
+                    (edge_id,),
+                )
+            }
 
-    def get_rows_for_mechanism(
-        self,
-        mechanism_id: str,
-        limit: int | None = None,
-    ) -> list[EvidenceRow]:
-        """Return rows where the mechanism was applicable to the rank."""
-        return self._convert_many(self._store.rows_for_mechanism(self.user_id, mechanism_id, limit))
-
-    def get_rows_for_job(self, job_id: str) -> list[EvidenceRow]:
-        """Return all rows for one job id."""
-        return self._convert_many(self._store.rows_for_job(self.user_id, job_id))
-
-    def get_rows_for_environment(self, envs: Any) -> list[EvidenceRow]:
-        """Return rows observed in one ICP environment label."""
-        return self._convert_many(
-            self._store.rows_for_environment(self.user_id, self._env_tuple(envs))
-        )
-
-    def get_recently_decided(self, window: int) -> list[EvidenceRow]:
-        """Return rows from the current tick and ``window`` prior ticks."""
-        return self.get_rows_in_window(inclusive_lookback_bounds(self.current_tick(), window))
-
-    def count_visits_per_edge(self, edge_id: str) -> int:
-        """Return row count indexed to one edge."""
-        return len(self.get_rows_for_edge(edge_id))
-
-    def envs_for_edge(self, edge_id: str) -> set:
-        """Return environments where an edge has evidence rows.
-
-        EIG's validator-support gate needs the env set itself, not just the
-        count, because a new candidate may add one more environment.
-        """
-        return {row.env_label for row in self.get_rows_for_edge(edge_id)}
-
-    def count_envs_per_edge(self, edge_id: str) -> int:
-        """Return distinct environment count for one edge."""
-        return len(self.envs_for_edge(edge_id))
-
-    def current_tick(self) -> int:
-        """Return the latest tick observed by the store."""
-        return self._store.current_tick(self.user_id)
-
-    def get_residual_history_per_v(self, v_name: str, window: int) -> np.ndarray:
-        """Return concatenated V residuals for CUSUM recalibration."""
-        return self._residual_history(v_name, window, "residuals_per_v")
-
-    def get_residual_history_per_y(self, y_name: str, window: int) -> np.ndarray:
-        """Return concatenated Y residuals for CUSUM recalibration."""
-        return self._residual_history(y_name, window, "residuals_per_y")
-
-    def _residual_history(self, name: str, window: int, field: str) -> np.ndarray:
-        """Concatenate residuals from the current tick and ``window`` prior ticks."""
-        cutoff, upper = inclusive_lookback_bounds(self.current_tick(), window)
-        chunks = []
-        for row in self.get_rows_in_window((cutoff, upper)):
-            arr = getattr(row, field, {}).get(name)
-            if arr is not None and len(arr) > 0:
-                chunks.append(np.asarray(arr, dtype=float))
-        if not chunks:
-            return np.array([], dtype=float)
-        return np.concatenate(chunks)
-
-    def last_touched_per_edge(self, edge_id: str) -> int | None:
-        """Return latest tick for rows indexed to one edge, if any."""
-        rows = self.get_rows_for_edge(edge_id)
-        if not rows:
-            return None
-        return max(row.tick for row in rows)
-
-    def q3_rate_window(self, edge_id: str, window: tuple[int, int]) -> float:
-        """Return fraction of decided edge rows with any Q3 mechanism label."""
-        start_tick, end_tick = window
-        q3_count = 0
-        decided_count = 0
-
-        for row in self.get_rows_for_edge(edge_id):
-            if row.tick < start_tick or row.tick > end_tick:
-                continue
-
-            q_labels = [q for q in row.q_label_per_mechanism.values() if q is not None]
-            if not q_labels:
-                continue
-
-            decided_count += 1
-            if any((q.value if hasattr(q, "value") else q) == "Q3" for q in q_labels):
-                q3_count += 1
-
-        if decided_count == 0:
-            return 0.0
-        return q3_count / decided_count
-
-    # def write_theory_narrative(self, evidence_row_id, narrative):
-    #     # Placeholder: write a narrative to an EvidenceRow, return Bool
-    # TODO
-
-    # def aggregate(self):
-    #     # Placeholder: aggregate evidence (dashboard use)
-    # TODO
-    #     pass
+    def count_mechanism_failures(self, mechanism_id: str, env: EnvLabel, after_tick: int) -> int:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """SELECT count(*) AS count FROM (
+                       SELECT 1 FROM master_table
+                       WHERE tick > %s AND evidence_env_label = %s
+                         AND q_label_per_mechanism ->> %s IN ('Q3', 'Q4')
+                       LIMIT 200
+                   ) AS failures""",
+                (after_tick, list(env), mechanism_id),
+            ).fetchone()
+        assert row is not None
+        return row["count"]
 
     def iter_decided_per_mechanism(
         self, window: int, tick: int | None = None
-    ) -> Iterator[tuple[EvidenceRow, str, object]]:
-        """Yield decisions from the current tick and ``window`` prior ticks.
-
-        A single EvidenceRow can contribute multiple triples because S2 fans
-        one rank's telemetry out to every applicable mechanism.
-        """
-        upper = self.current_tick() if tick is None else int(tick)
-        cutoff, upper = inclusive_lookback_bounds(upper, window)
-        for row in self.get_rows_in_window((cutoff, upper)):
+    ) -> Iterator[tuple[EvidenceRow, str, Quadrant]]:
+        bounds = inclusive_lookback_bounds(self.current_tick() if tick is None else tick, window)
+        for row in self._rows(
+            sql.SQL("tick BETWEEN %s AND %s AND q_label_per_mechanism <> '{}'"), bounds
+        ):
             for mid, q in row.q_label_per_mechanism.items():
                 if q is not None:
                     yield row, mid, q
 
-    @staticmethod
-    def _convert_many(rows) -> list[EvidenceRow]:
-        return [_from_store_row(row) for row in rows]
+    def get_residual_history_per_v(self, v_name: str, window: int, *, tick: int) -> np.ndarray:
+        rows = self._rows(
+            sql.SQL("tick BETWEEN %s AND %s AND v_observed -> %s @> '{\"compared\": true}'"),
+            (*inclusive_lookback_bounds(tick, window), v_name),
+        )
+        chunks = [row.residuals_per_v[v_name] for row in rows]
+        return np.concatenate(chunks) if chunks else np.array([], dtype=float)
 
-    @staticmethod
-    def _env_tuple(envs: Any) -> tuple[str, ...]:
-        if isinstance(envs, str):
-            return tuple(envs.split("|"))
-        if isinstance(envs, (list, tuple)):
-            return tuple(str(part) for part in envs)
-        return (str(envs),)
+    # TODO (hetarth): used for restart protection - revisit after migration is done
+    def completed_y_history(self, tick: int, limit: int) -> dict[str, list[float]]:
+        """Return the latest eligible rank-average errors per metric, oldest first."""
+        history: dict[str, list[float]] = {}
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT metric, values, prediction FROM (
+                    SELECT metric, series->'values' AS values, m.y_predicted->metric AS prediction,
+                           row_number() OVER (PARTITION BY metric ORDER BY m.tick DESC,
+                               m.job_id COLLATE "C" DESC, m.rank_id COLLATE "C" DESC) AS recency
+                    FROM master_table AS m JOIN slow_state_fleet AS s USING (tick)
+                    CROSS JOIN LATERAL jsonb_each(m.y_observed) AS observation(metric, series)
+                    WHERE m.tick <= %s AND series @> '{"compared": true}'
+                ) AS residuals WHERE recency <= %s ORDER BY metric, recency DESC
+                """,
+                (tick, limit),
+            )
+            for row in rows:
+                error = float(np.mean(row["values"])) - float(np.mean(row["prediction"]))
+                history.setdefault(row["metric"], []).append(error)
+        return history

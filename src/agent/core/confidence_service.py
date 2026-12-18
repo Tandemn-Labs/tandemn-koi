@@ -5,7 +5,8 @@ environment coverage, recency, and Q histograms. The FSM applies updates in
 S3 after EvidenceRows are written, keeping observation collection idempotent.
 """
 
-from typing import Any
+from copy import copy, deepcopy
+from typing import Any, Self
 
 from src.config.hyperparameters import EDGE_BETA_UPDATE, MECHANISM_BETA_UPDATE
 from src.core.models import EdgeConfidenceRecord, MechanismConfidenceRecord
@@ -23,6 +24,25 @@ class ConfidenceService:
         """Store graph and registry references used as metadata tables."""
         self.candidate_graph = candidate_graph
         self.mechanism_registry = mechanism_registry
+
+    def stage_updates(self) -> Self:
+        """Share the graph structure but keep uncommitted confidence private."""
+        staged = copy(self)
+        staged.candidate_graph = copy(self.candidate_graph)
+        staged.mechanism_registry = copy(self.mechanism_registry)
+        staged.candidate_graph.edge_metadata_table = deepcopy(
+            self.candidate_graph.edge_metadata_table
+        )
+        staged.mechanism_registry.mechanism_metadata_table = deepcopy(
+            self.mechanism_registry.mechanism_metadata_table
+        )
+        return staged
+
+    def publish(self, staged: "ConfidenceService") -> None:
+        self.candidate_graph.edge_metadata_table = staged.candidate_graph.edge_metadata_table
+        self.mechanism_registry.mechanism_metadata_table = (
+            staged.mechanism_registry.mechanism_metadata_table
+        )
 
     def get_edge_confidence(self, edge_id: str) -> float:
         """Return c(e) = alpha / (alpha + beta) for one edge."""

@@ -13,7 +13,7 @@ One tick is a closed learning loop:
     S1 OBSERVE        Collect rank observations for the saved time window.
     S2 VALIDATE       Per rank: residuals -> applicable mechanisms ->
                       per-mechanism (V-CUSUM, Y-CUSUM) -> per-mechanism Q ->
-                      ICP per edge -> one EvidenceRow appended.
+                      ICP per edge -> one evidence batch committed.
     S3 SLOW_UPDATE    1) Decision-band coverage, then DRO residual ingestion.
                       2) Beta(alpha, beta) fan-out: every decided
                          (row, mechanism) pair updates that mechanism and
@@ -65,6 +65,7 @@ lives in agent.py; the tools live in agent_tools.py.
 
 import copy
 import logging
+import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
@@ -74,12 +75,15 @@ from enum import Enum
 from typing import Any, cast
 
 import numpy as np
+from src.agent.learning.slow_loop import SlowState
+from src.agent.prediction.tchebycheff import compute_tchebycheff
 from src.agent.validation.cusum import CusumResult
 from src.agent.validation.icp import ICPResult
 from src.config.hyperparameters import PARTIAL_DIVERGENCE_BETA
 from src.core.models import (
     SWAP_BUDGET_ACTIONS,
     ActionType,
+    EvidenceMetric,
     EvidenceRow,
     Plan,
     PlanAction,
@@ -212,8 +216,6 @@ class TickRunner:
             slow_state) -> result(.feasible, .violations).
         candidate_graph: CandidateGraph; defaults to the one inside
             confidence_service.
-        tchebycheff: Optional module exposing compute_tchebycheff, used to
-            stamp J_realized on evidence rows. None -> J_realized = 0.0.
         trace_logger: Optional sink with persist_tick(ctx).
         tick_interval_sec: Tick period; S7 sleeps the remainder.
         recalibrate_every: Meta-cadence (ticks) for CUSUM (delta, h)
@@ -221,7 +223,6 @@ class TickRunner:
         on_tick_start: Optional zero-arg hook run in S0. Boot wires
             agent_tools.reset_tick_caches here so the shared envelope and the
             validated BudgetBook cannot leak across ticks.
-        typical_ranges: Per-objective scale; defaults to slow_loop's.
     """
 
     def __init__(
@@ -240,12 +241,10 @@ class TickRunner:
         agent,
         plan_validator,
         candidate_graph=None,
-        tchebycheff=None,
         trace_logger=None,
         tick_interval_sec: int = 300,
         recalibrate_every: int = 100,
         on_tick_start=None,
-        typical_ranges: dict[str, float] | None = None,
         pool=None,
     ):
         self.evidence_store = evidence_store
@@ -264,13 +263,11 @@ class TickRunner:
         self.candidate_graph = candidate_graph or getattr(
             confidence_service, "candidate_graph", None
         )
-        self.tchebycheff = tchebycheff
         self.trace = trace_logger
         self.tick_interval_sec = int(tick_interval_sec)
         self.should_stop: Callable[[], bool] | None = None
         self.recalibrate_every = int(recalibrate_every)
         self.on_tick_start = on_tick_start
-        self.typical_ranges = typical_ranges or getattr(slow_loop, "typical_ranges", {})
 
         self._bundle_cache: dict[str, _MechanismBundle] = {}
         self._last_submission_tick: int | None = None
@@ -432,27 +429,70 @@ class TickRunner:
         (committed + scope matches, restricted to bundles fully observable
         in this rank's telemetry); run V-CUSUM and Y-CUSUM per mechanism;
         classify a Q per mechanism; run ICP once per edge in the union of
-        applicable bundles; append one EvidenceRow. S3 evaluates the
+        applicable bundles; commit one row per reported rank. S3 evaluates the
         immutable decision-time DRO band before feeding this row's residual.
 
         No Beta updates here - S2 writes evidence, S3 reads it.
         """
         self.resource_map.reconcile_job_statuses(ctx.cluster_snapshot)
-        # TODO(evidence PR): persist all RM rank statuses; learn only from rows with evidence.
-        w_t_snapshot = self.slow_loop.get_sss_wt()
-        z_star_snapshot = self.slow_loop.get_sss_z_star_t()
         cached_v_params = self.slow_loop.get_sss_cusum_params_v()
         cached_y_params = self.slow_loop.get_sss_cusum_params_y()
+        w_t = self.slow_loop.get_sss_wt()
+        z_star_t = self.slow_loop.get_sss_z_star_t()
+        typical_ranges = self.slow_loop.typical_ranges
         snapshot = ctx.cluster_snapshot
+        rows: list[EvidenceRow] = []
         health_samples: dict[str, list[dict[str, float]]] = defaultdict(list)
-        seen_streak_keys: set[tuple[str, str]] = set()
+        starved_streaks: dict[tuple[str, str], int] = {}
+        # TODO (hetarth): there should be a more graceful way to
+        # store dead shapes and obvious non-tries
+        dead_shapes = copy.deepcopy(self._dead_shapes)
         tick_icp_details: dict[str, dict[str, Any]] = {}
         x_fields = getattr(self.candidate_graph, "x", ())
 
-        for (job_id, rank_id), observations in ctx.telemetry.items():
-            # Even an empty rank contributes a row to health coverage, not evidence.
-            v_obs = cast(dict[str, np.ndarray], observations.v)
-            y_obs = cast(dict[str, np.ndarray], observations.y)
+        reported = (
+            (job_id, rank_id, job, rank)
+            for job_id, job in sorted(snapshot.job_intents.items())
+            for rank_id, rank in sorted(job.ranks.items())
+            if rank.resource_state is not None
+        )
+        for job_id, rank_id, job, rank in reported:
+            planning = rank.planning
+            features = ctx.deployment_x.resolve(job_id, rank_id)
+            x = {name: value for name, value in features.items() if name in x_fields}
+            x["workload_type"] = features["workload_type"]
+            env_label = placement_environment(rank.placement, snapshot)
+            phase = resource_map_pb2.WorkloadPhase.Name(rank.resource_state.status.phase)
+            row = EvidenceRow(
+                tick=ctx.tick,
+                job_id=job_id,
+                rank_id=rank_id,
+                evidence_env_label=env_label,
+                job_status=job.job["status"],
+                rank_status=phase.removeprefix("WORKLOAD_PHASE_").lower(),
+                x_snapshot=x,
+                v_predicted=dict(planning.predicted_v or {}),
+                y_predicted=dict(planning.predicted_y or {}),
+                # TODO (hetarth): Revisit prediction lineage in V1.
+                prediction_lineage=planning.prediction_lineage or {},
+                mechanism_id=planning.mechanism_id,
+                # TODO (hetarth): Have the agent provide a rationale per evidence row.
+                reasoning="",
+            )
+            rows.append(row)
+            observations = ctx.telemetry.get((job_id, rank_id))
+            if observations is None:
+                continue
+            v_obs = {
+                name: arr
+                for name, arr in cast(dict[str, np.ndarray], observations.v).items()
+                if len(arr)
+            }
+            y_obs = {
+                name: arr
+                for name, arr in cast(dict[str, np.ndarray], observations.y).items()
+                if len(arr)
+            }
             y_observed_mean = {name: float(np.mean(arr)) for name, arr in y_obs.items() if len(arr)}
             usable_v = {
                 name: arr for name, arr in v_obs.items() if name not in observations.partial_fields
@@ -472,20 +512,26 @@ class TickRunner:
             if not v_obs and not y_obs:
                 continue
 
-            job = snapshot.get_job_detail(job_id)
-            rank = job.ranks[rank_id]
-            planning = rank.planning
-            features = ctx.deployment_x.resolve(job_id, rank_id)
-            x = {name: value for name, value in features.items() if name in x_fields}
-            x["workload_type"] = features["workload_type"]
-            env_label = placement_environment(rank.placement, snapshot)
-            v_pred = dict(planning.predicted_v or {})
-            y_pred = dict(planning.predicted_y or {})
+            scoreable = {
+                name: value
+                for name, value in y_observed_mean.items()
+                if name in w_t and name in z_star_t and name in typical_ranges
+            }
+            if scoreable:
+                try:
+                    score = compute_tchebycheff(scoreable, w_t, z_star_t, typical_ranges)
+                    if math.isfinite(score):
+                        row.j_realized = score
+                except (TypeError, ValueError, ArithmeticError):
+                    log.exception("Could not score evidence row %s", row.key)
+
+            v_pred, y_pred = row.v_predicted, row.y_predicted
 
             residuals_per_v = self._residuals(usable_v, v_pred)
             comparable_y_obs = {
                 name: arr for name, arr in y_obs.items() if name not in observations.partial_fields
             }
+            # TODO (hetarth): Re-evaluate these queue rules separately from the evidence migration.
             if job.job["kind"] == "online":
                 if queue_depth is None or queue_depth <= 0:
                     comparable_y_obs.pop("throughput_token_per_sec", None)
@@ -494,6 +540,8 @@ class TickRunner:
                     comparable_y_obs.pop("p99_ttft_ms", None)
                     comparable_y_obs.pop("p99_tpot_ms", None)
             residuals_per_y = self._residuals(comparable_y_obs, y_pred)
+            row.v_observed = self._evidence_metrics(v_obs, observations, residuals_per_v)
+            row.y_observed = self._evidence_metrics(y_obs, observations, residuals_per_y)
             # Zero throughput with a backlog is the strongest observation a rank can
             # make: the shape ran and served nothing. Remember it for the run and let
             # it classify below even though no latency could be measured.
@@ -505,18 +553,18 @@ class TickRunner:
                 and queue_depth > 0
             )
             streak_key = (job_id, rank_id)
-            seen_streak_keys.add(streak_key)
+            # TODO (hetarth): this seems like a hack - not memory safe
+            # this cache can keep ever growing and ultimately crash...
+            # revisit during making-koirestart-safe PR.
             if starved:
-                self._starved_streaks[streak_key] = self._starved_streaks.get(streak_key, 0) + 1
-            else:
-                self._starved_streaks.pop(streak_key, None)
-                if observed_tps is not None and observed_tps > 0.0:
-                    # The shape serves after all (recovered, or fixed mid-run): lift
-                    # the mark so it can be proposed again.
-                    self._clear_dead_shape(job.job, env_label, x)
-            dead_rank = starved and self._starved_streaks[streak_key] >= _DEAD_SHAPE_STREAK_TICKS
+                starved_streaks[streak_key] = self._starved_streaks.get(streak_key, 0) + 1
+            elif observed_tps is not None and observed_tps > 0.0:
+                self._clear_dead_shape(job.job, env_label, x, dead_shapes)
+            dead_rank = starved_streaks.get(streak_key, 0) >= _DEAD_SHAPE_STREAK_TICKS
             if dead_rank and queue_depth is not None:
-                self._record_dead_shape(ctx, job_id, rank_id, job.job, env_label, x, queue_depth)
+                self._record_dead_shape(
+                    ctx, job_id, rank_id, job.job, env_label, x, queue_depth, dead_shapes
+                )
 
             applicable = self._applicable_mechanisms(
                 features,
@@ -627,52 +675,85 @@ class TickRunner:
                     diagnostic["icp"] = [icp_diagnostics[edge_id] for edge_id in edge_ids]
             ctx.mechanism_diagnostics.extend(rank_diagnostics)
 
-            j_realized = self._j_realized(y_observed_mean, w_t_snapshot, z_star_snapshot)
-            row = EvidenceRow(
-                row_id=f"{ctx.tick}_{job_id}_{rank_id}",
-                tick=ctx.tick,
-                # TODO (hetarth) shortcut: RM reports no launch time; use capture time until EvidenceRow migrates.
-                # TODO : finish this in Evidence Row PR
-                deploy_timestamp_utc=snapshot.captured_at.timestamp(),
-                job_id=job_id,
-                rank_id=rank_id,
-                env_label=env_label,
-                X=x,
-                V_observed_trajectory=v_obs,
-                V_predicted_trajectory=v_pred,
-                y_observed_trajectory=y_obs,
-                y_predicted=y_pred,
-                y_observed_mean=y_observed_mean,
-                residuals_per_v=residuals_per_v,
-                residuals_per_y=residuals_per_y,
-                mechanism_ids=[m.mechanism_id for m in applicable],
-                cusum_per_mechanism=cusum_per_mech,
-                q_label_per_mechanism=q_per_mech,
-                icp_result_per_edge=icp_per_edge,
-                w_t_snapshot=w_t_snapshot,
-                z_star_snapshot=z_star_snapshot,
-                J_realized=j_realized,
-                # forward-looking sigma terms (EIG, switch cost) are zero at
-                # observation time; v0 stamps the realized exploit term only
-                sigma_realized=j_realized,
-                # TODO (hetarth) - what is deployment_id? another ID for what reason?
-                deployment_id=(planning.prediction_lineage or {}).get("deployment_id"),
-                evidence_available_timestamp_utc=time.time(),
-                # TODO (hetarth) - why are we getting it from planning table and not deployment table?
-                prediction_lineage=planning.prediction_lineage,
-            )
-            self.evidence_store.append_row(row)
-            ctx.evidence_rows.append(row)
+            row.mechanism_ids = [m.mechanism_id for m in applicable]
+            row.cusum_per_mechanism = cusum_per_mech
+            row.q_label_per_mechanism = q_per_mech
+            row.icp_result_per_edge = icp_per_edge
 
-        # A rank that left the active set takes its streak with it.
-        self._starved_streaks = {
-            key: streak for key, streak in self._starved_streaks.items() if key in seen_streak_keys
-        }
+        self.evidence_store.write_tick(rows)
+        ctx.evidence_rows = rows
+        self._starved_streaks = starved_streaks
+        self._dead_shapes = dead_shapes
         ctx.active_health = self._update_active_health(ctx, health_samples)
 
         return FSMState.S3_SLOW_UPDATE
 
+    # TODO (hetarth): revisit restart safety here: if S2 write to DB fails
+    # S3 does not run. It shoulnt be this fragile.
     def S3(self, ctx: TickContext) -> FSMState:
+        """Commit the prepared learning changes before making them visible."""
+        # TODO (hetarth): document this behavior - first, save the state of the slow loop
+        # (staging) and then committing to DB and then resuming. Important restart behavior.
+        staged = copy.copy(self)
+        staged.confidence_service = self.confidence_service.stage_updates()
+        staged.mechanism_registry = staged.confidence_service.mechanism_registry
+        staged.dro = copy.deepcopy(self.dro)
+        staged.slow_loop = copy.copy(self.slow_loop)
+        staged.slow_loop.state = copy.deepcopy(self.slow_loop.state)
+        staged.slow_loop.dro = staged.dro
+        prepared = copy.copy(ctx)
+        did_confidence_update = staged._update_learning(prepared)
+        with self._pool.connection() as conn, conn.transaction():
+            if did_confidence_update:
+                staged.confidence_service.save(conn)
+            self.evidence_store.save_fleet_settings(conn, prepared.new_slow_state)
+
+        self.confidence_service.publish(staged.confidence_service)
+        self.dro.publish(staged.dro)
+        self.slow_loop.state = prepared.new_slow_state
+        self.slow_loop.target_swap_rate = staged.slow_loop.target_swap_rate
+        self.slow_loop.target_slope = staged.slow_loop.target_slope
+        ctx.new_slow_state = prepared.new_slow_state
+        ctx.confidence_diagnostics = prepared.confidence_diagnostics
+        ctx.slow_update_diagnostics = prepared.slow_update_diagnostics
+        if ctx.slow_update_diagnostics["cusum_recalibration"]["ran"]:
+            log.info("CUSUM (delta, h) recalibrated at tick %d", ctx.tick)
+        return FSMState.S4_AGENTIC_PLAN
+
+    def restore_learning(self) -> None:
+        """Restore S3 settings, DRO history, and the last completed scheduled fit."""
+        saved = self.evidence_store.get_fleet_settings()
+        if saved is None:
+            return
+        saved.w_t = dict(self.slow_loop.default_weights)
+        self.slow_loop.state = saved
+        self.dro.epsilon = saved.epsilon_dro
+        fit_tick = self.evidence_store.last_fit_tick(self.recalibrate_every)
+        history_tick = fit_tick if fit_tick is not None else saved.tick
+        self.dro.restore_residual_history(
+            self.evidence_store.completed_y_history(history_tick, self.dro.residual_capacity)
+        )
+        if fit_tick is not None:
+            self.slow_loop.recalibrate_cusum_params(tick=fit_tick)
+        if history_tick != saved.tick:
+            self.dro.restore_residual_history(
+                self.evidence_store.completed_y_history(saved.tick, self.dro.residual_capacity)
+            )
+
+    def _settings_for_tick(self, ctx: TickContext) -> SlowState:
+        settings = self.evidence_store.get_fleet_settings(ctx.tick)
+        if settings is None:
+            raise RuntimeError(f"Missing fleet settings for tick {ctx.tick}")
+        settings.w_t = dict(self.slow_loop.default_weights)
+        # These diagnostics are not settings and are only available in the current tick.
+        if ctx.new_slow_state is not None and ctx.new_slow_state.tick == ctx.tick:
+            settings.regret_slope = ctx.new_slow_state.regret_slope
+            settings.q1_rate = ctx.new_slow_state.q1_rate
+            settings.observed_swap_rate = ctx.new_slow_state.observed_swap_rate
+            settings.observed_coverage = ctx.new_slow_state.observed_coverage
+        return settings
+
+    def _update_learning(self, ctx: TickContext) -> bool:
         """Apply the learning updates, then refresh the slow-loop knobs.
 
         Part 1 - Evaluate decision-time DRO coverage, then append every
@@ -700,7 +781,9 @@ class TickRunner:
             comparable_y = set(row.residuals_per_y)
             self.dro.append_residual_history(
                 pred_y={
-                    name: value for name, value in row.y_predicted.items() if name in comparable_y
+                    name: float(np.mean(value))
+                    for name, value in row.y_predicted.items()
+                    if name in comparable_y
                 },
                 obs_y={
                     name: value
@@ -744,13 +827,13 @@ class TickRunner:
                             observable_edges,
                             PARTIAL_DIVERGENCE_BETA,
                             icp_results=row.icp_result_per_edge,
-                            env_label=row.env_label,
+                            env_label=row.evidence_env_label,
                             tick=ctx.tick,
                         )
                         did_confidence_update = True
                         ctx.confidence_diagnostics.append(
                             {
-                                "evidence_row_id": row.row_id,
+                                "evidence_key": row.key,
                                 "job_id": row.job_id,
                                 "rank_id": row.rank_id,
                                 "mechanism_id": mid,
@@ -764,11 +847,11 @@ class TickRunner:
                 mechanism_before = self._mechanism_confidence_snapshot(mid)
                 mechanism_delta = self.confidence_service.get_delta_c_mechanism(q)
                 self.confidence_service.apply_delta_c_mechanism(
-                    mid, q, env_label=row.env_label, tick=ctx.tick
+                    mid, q, env_label=row.evidence_env_label, tick=ctx.tick
                 )
                 did_confidence_update = True
                 diagnostic = {
-                    "evidence_row_id": row.row_id,
+                    "evidence_key": row.key,
                     "job_id": row.job_id,
                     "rank_id": row.rank_id,
                     "mechanism_id": mid,
@@ -783,7 +866,7 @@ class TickRunner:
                 try:
                     mech = self.mechanism_registry.get_mechanism(mid)
                 except KeyError:
-                    log.warning("row %s references unknown mechanism %s", row.row_id, mid)
+                    log.warning("row %s references unknown mechanism %s", row.key, mid)
                     ctx.confidence_diagnostics.append(diagnostic)
                     continue
                 for edge_id in mech.edge_ids:
@@ -791,7 +874,7 @@ class TickRunner:
                     edge_before = self._edge_confidence_snapshot(edge_id)
                     edge_delta = self.confidence_service.get_delta_c_edge(q, icp_result)
                     self.confidence_service.apply_delta_c_edge(
-                        edge_id, q, icp_result, env_label=row.env_label, tick=ctx.tick
+                        edge_id, q, icp_result, env_label=row.evidence_env_label, tick=ctx.tick
                     )
                     diagnostic["edges"].append(
                         {
@@ -803,10 +886,6 @@ class TickRunner:
                         }
                     )
                 ctx.confidence_diagnostics.append(diagnostic)
-
-        flush_confidence = getattr(self.confidence_service, "flush", None)
-        if did_confidence_update and callable(flush_confidence):
-            flush_confidence()
 
         observed_swap_rate = self._observed_swap_rate(ctx)
         r2_gradient = self._r2_gradient(ctx)
@@ -821,21 +900,15 @@ class TickRunner:
         )
 
         recalibration = {"ran": False}
-        if (
-            self.recalibrate_every > 0
-            and ctx.tick > 0
-            and ctx.tick % self.recalibrate_every == 0
-            and hasattr(self.slow_loop, "recalibrate_cusum_params")
-        ):
+        if self.recalibrate_every > 0 and ctx.tick > 0 and ctx.tick % self.recalibrate_every == 0:
             recalibration = {
                 "ran": True,
                 "before_v": slow_before.get("cusum_params_v", {}),
                 "before_y": slow_before.get("cusum_params_y", {}),
             }
-            params_v, params_y = self.slow_loop.recalibrate_cusum_params()
+            params_v, params_y = self.slow_loop.recalibrate_cusum_params(tick=ctx.tick)
             recalibration["after_v"] = params_v
             recalibration["after_y"] = params_y
-            log.info("CUSUM (delta, h) recalibrated at tick %d", ctx.tick)
 
         ctx.slow_update_diagnostics = {
             "inputs": {
@@ -854,7 +927,7 @@ class TickRunner:
             "cusum_recalibration": recalibration,
         }
 
-        return FSMState.S4_AGENTIC_PLAN
+        return did_confidence_update
 
     def S4(self, ctx: TickContext) -> FSMState:
         """Run the root RLM planner once; it returns the candidate plan.
@@ -866,7 +939,7 @@ class TickRunner:
         """
         ctx.candidate_plan = self.agent.run_agent_loop(
             cluster_snapshot=ctx.cluster_snapshot,
-            slow_state=ctx.new_slow_state,
+            slow_state=self._settings_for_tick(ctx),
             evidence_store=self.evidence_store,
             mechanism_registry=self.mechanism_registry,
             tick=ctx.tick,
@@ -881,15 +954,16 @@ class TickRunner:
         agent for one repair iteration; a second failure keeps the running
         cluster untouched and defers pending jobs.
         """
+        slow_state = self._settings_for_tick(ctx)
         if ctx.candidate_plan is None:
-            log.warning("S4 returned no plan at tick %d; keep-all fallback", ctx.tick)
+            log.error("S4 returned no plan at tick %d; keep-all fallback", ctx.tick)
             ctx.validated_plan = self._fallback_keep_all(ctx)
             return FSMState.S6_DEPLOY
 
         result = self.plan_validator.val_plan(
             plan=ctx.candidate_plan,
             cluster_snapshot=ctx.cluster_snapshot,
-            slow_state=ctx.new_slow_state,
+            slow_state=slow_state,
         )
         if result.feasible:
             ctx.validated_plan = ctx.candidate_plan
@@ -1221,6 +1295,7 @@ class TickRunner:
         env_label: Any,
         x: dict[str, Any],
         queue_depth: float,
+        dead_shapes: dict,
     ) -> None:
         model_id = features.get("model_id") or x.get("model_id")
         gpu_type = env_gpu_type(env_label) or x.get("gpu_type")
@@ -1231,7 +1306,7 @@ class TickRunner:
         except (TypeError, ValueError):
             return
         key = (str(model_id), str(gpu_type), tp, pp)
-        entry = self._dead_shapes.setdefault(
+        entry = dead_shapes.setdefault(
             key,
             {
                 "model_id": str(model_id),
@@ -1253,7 +1328,7 @@ class TickRunner:
         )
 
     def _clear_dead_shape(
-        self, features: dict[str, Any], env_label: Any, x: dict[str, Any]
+        self, features: dict[str, Any], env_label: Any, x: dict[str, Any], dead_shapes: dict
     ) -> None:
         model_id = features.get("model_id") or x.get("model_id")
         gpu_type = env_gpu_type(env_label) or x.get("gpu_type")
@@ -1263,7 +1338,7 @@ class TickRunner:
             key = (str(model_id), str(gpu_type), int(x.get("tp") or 1), int(x.get("pp") or 1))
         except (TypeError, ValueError):
             return
-        self._dead_shapes.pop(key, None)
+        dead_shapes.pop(key, None)
 
     # TODO (hetarth): clean this up, not really needed.
     # the evidence row should be the
@@ -1590,6 +1665,20 @@ class TickRunner:
         }
 
     @staticmethod
+    def _evidence_metrics(
+        samples: dict[str, np.ndarray], observations: RankObservations, compared: dict
+    ) -> dict[str, EvidenceMetric]:
+        return {
+            name: EvidenceMetric(
+                values=values.tolist(),
+                timestamps=observations.timestamps[name].tolist(),
+                partial=name in observations.partial_fields,
+                compared=name in compared,
+            )
+            for name, values in samples.items()
+        }
+
+    @staticmethod
     def _residuals(observed: dict[str, Any], predicted: dict[str, Any]) -> dict[str, np.ndarray]:
         """Per-variable residual arrays; scalar predictions broadcast."""
         out: dict[str, np.ndarray] = {}
@@ -1780,35 +1869,6 @@ class TickRunner:
             return None
         return self.candidate_graph.edge_table.get(edge_id)
 
-    def _j_realized(
-        self,
-        y_observed_mean: dict[str, float],
-        w_t: dict[str, float],
-        z_star: dict[str, float],
-    ) -> float:
-        """Realized Tchebycheff J over objectives present everywhere.
-
-        Stamped on the row for outcome-regret dashboards. 0.0 when no
-        tchebycheff module was wired or no objective is jointly covered.
-        """
-        if self.tchebycheff is None or not y_observed_mean:
-            return 0.0
-        keys = [k for k in y_observed_mean if k in w_t and k in z_star and k in self.typical_ranges]
-        if not keys:
-            return 0.0
-        try:
-            return float(
-                self.tchebycheff.compute_tchebycheff(
-                    y_hat={k: y_observed_mean[k] for k in keys},
-                    w_t=w_t,
-                    z_star_t=z_star,
-                    normalization_range=self.typical_ranges,
-                )
-            )
-        except Exception:
-            log.exception("J_realized computation failed")
-            return 0.0
-
     # ------------------------------------------------------------------
     # S3 helpers
     # ------------------------------------------------------------------
@@ -1938,7 +1998,7 @@ class TickRunner:
                 }
             row_details.append(
                 {
-                    "row_id": row.row_id,
+                    "evidence_key": row.key,
                     "inside": row_inside,
                     "evaluable": status is not None,
                     "objectives": objectives,

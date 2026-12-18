@@ -1,8 +1,8 @@
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from resource_fixtures import rank, resource_map, snapshot
+from src.agent.learning.slow_loop import SlowState
 from src.agent.tools import agent_tools
 from src.core.models import ActionType, Plan, PlanAction
 from src.deployment_x import materialize_launch_config
@@ -67,7 +67,7 @@ def test_tool_and_validator_keep_model_sharding_checks(tp, pp, field, value):
         cluster_snapshot=snap,
         plan_validator=validator,
         resource_map=ResourceMapManager(),
-        slow_loop=SimpleNamespace(state=SimpleNamespace(B_t=2)),
+        slow_state=SlowState(tick=1, B_t=2),
     ):
         assert not agent_tools.config_runnable(proposed, snap.job_intents["job"].job)[0]
         checked = agent_tools.check_feasibility(plan)

@@ -40,7 +40,6 @@ from src.system.infra.metrics.backends.prometheus import PrometheusReader
 from src.system.infra.metrics.base import load_plugins
 from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator
-from tandemn_system_data.clients import PostgresClient  # type: ignore[import-untyped]
 from tdcp import resource_map_service_pb2_grpc
 
 log = logging.getLogger("koi.runner")
@@ -88,7 +87,6 @@ def _positive_int(value: str) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the runner CLI."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--user-id", default=os.getenv("TANDEMN_USER_ID"))
     parser.add_argument(
         "--start-tick",
         "--tick",
@@ -231,8 +229,6 @@ def configure_logging(level: str, log_file=None) -> None:
 
 def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
     """Build the TickRunner using the runner process's database pool."""
-    if not args.user_id:
-        raise SystemExit("TANDEMN_USER_ID or --user-id is required")
     base_url, api_key, temperature, max_tokens, token_limit_param = resolve_llm_settings(args)
     if not api_key:
         raise SystemExit("OPENAI_API_KEY, an Azure Foundry key, or --api-key is required")
@@ -258,8 +254,7 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
     os.environ["RUST_LOG"] = str(args.rust_log)
 
     candidate_graph, mechanism_registry, confidence_service = init_causal_graph(pool)
-    client = PostgresClient()
-    evidence_store = EvidenceService(user_id=args.user_id, postgres_client=client)
+    evidence_store = EvidenceService(pool)
     dro = DRO()
     regret = RegretCalculator()
     cusum = Cusum()
@@ -345,10 +340,10 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         plan_validator=validator,
         pool=pool,
         candidate_graph=candidate_graph,
-        tchebycheff=tchebycheff_module,
         tick_interval_sec=args.tick_interval_sec,
         on_tick_start=agent_tools.reset_tick_caches,
     )
+    runner.restore_learning()
     return runner, evidence_store, agent, llm
 
 

@@ -16,7 +16,6 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "scipy>=1.11.0",
     "sqlalchemy>=2.0",
-    "tandemn-store",
     "tdcp",
     "uvicorn>=0.32",
 ]
@@ -67,5 +66,4 @@ strict_equality = true
 show_error_codes = true
 
 [tool.uv.sources]
-tandemn-store = { path = "../tandemn-store", editable = true }
 tdcp = { path = "../tdcp", editable = true }

@@ -10,6 +10,7 @@ import src.agent.tools.agent_tools as agent_tools
 from resource_fixtures import live_resources, rank, snapshot
 from resource_fixtures import rank as planned_rank
 from src import deployment_x
+from src.agent.learning.slow_loop import SlowState
 
 ENV = "reserved|aws|r1|z1|H100"
 
@@ -188,10 +189,9 @@ def _joint(candidates, free_instances=0, free_gpus=0, actives=()):
             }
         }
     }
-    slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: 2})()
     with (
         patch.object(agent_tools._CTX, "resource_map", object()),
-        patch.object(agent_tools._CTX, "slow_loop", slow_loop),
+        patch.object(agent_tools._CTX, "slow_state", SlowState(tick=1, B_t=2)),
         patch.object(agent_tools, "get_resource_map", return_value=resources),
         patch.object(agent_tools, "instance_catalog", return_value=specs),
         patch.object(agent_tools, "get_pending_jobs", return_value=[]),

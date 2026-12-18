@@ -149,6 +149,7 @@ CREATE TABLE master_table (
     tick INTEGER NOT NULL CHECK (tick >= 0),
     job_id TEXT NOT NULL REFERENCES jobs (job_id),
     rank_id TEXT NOT NULL,
+    evidence_env_label TEXT[] NOT NULL CHECK (cardinality(evidence_env_label) = 5),
     mechanisms TEXT[] NOT NULL DEFAULT '{}',
     -- debt, probably need removal soon - not needed for now
     cusum_per_mechanism JSONB NOT NULL DEFAULT '{}'
@@ -158,6 +159,7 @@ CREATE TABLE master_table (
     icp_result_per_edge JSONB NOT NULL DEFAULT '{}'
         CHECK (jsonb_typeof(icp_result_per_edge) = 'object'),
     -- shortcut: snapshot resolved X per evidence row; replace with joins over immutable tick-scoped source revisions when available.
+    -- TODO (hetarth): this is only till we freeze the X SChema and keep it strongly typed. for later.
     x_snapshot JSONB NOT NULL DEFAULT '{}'
         CHECK (jsonb_typeof(x_snapshot) = 'object'),
     reasoning TEXT NOT NULL,
@@ -165,6 +167,7 @@ CREATE TABLE master_table (
     rank_status TEXT,  -- only one thing thats added,
     rank_beta DOUBLE PRECISION,
     rank_dro DOUBLE PRECISION,
+    j_realized DOUBLE PRECISION,
     v_predicted JSONB NOT NULL DEFAULT '{}'
         CHECK (jsonb_typeof(v_predicted) = 'object'),
     y_predicted JSONB NOT NULL DEFAULT '{}'
@@ -181,6 +184,11 @@ CREATE TABLE master_table (
 
 CREATE INDEX master_table_rank_history_idx
     ON master_table (job_id, rank_id, tick DESC);
+
+CREATE INDEX master_table_created_at_idx ON master_table (created_at DESC);
+-- the above index to find the latest evidence before a given time
+CREATE INDEX master_table_edge_idx ON master_table USING GIN (icp_result_per_edge);
+-- fast retrieval of the edges that exist in all the row's JSON
 
 -- not sure if we need a check on the rank_traffic_share here... TODO
 CREATE TABLE placement (
@@ -235,22 +243,21 @@ CREATE TABLE placement (
     PRIMARY KEY (job_id, rank_id)
 );
 
-CREATE TABLE slow_state_job (
-    tick INTEGER,
-    job_id TEXT REFERENCES jobs (job_id),
-    w_t JSONB,
-    z_star JSONB,
-    PRIMARY KEY (tick, job_id)
-);
+-- CREATE TABLE slow_state_job (
+--     tick INTEGER,
+--     job_id TEXT REFERENCES jobs (job_id),
+--     w_t JSONB,
+--     z_star JSONB,
+--     PRIMARY KEY (tick, job_id)
+-- );
 
-CREATE TABLE slow_state_cluster (
-    tick INTEGER,
-    cluster_id TEXT,
-    lambda_t DOUBLE PRECISION,
-    beta_t DOUBLE PRECISION,
-    b_t INTEGER,
-    epsilon_dro DOUBLE PRECISION,
-    PRIMARY KEY (tick, cluster_id)
+CREATE TABLE slow_state_fleet (
+    tick INTEGER PRIMARY KEY,
+    lambda_t DOUBLE PRECISION NOT NULL,
+    beta_t DOUBLE PRECISION NOT NULL,
+    b_t INTEGER NOT NULL,
+    epsilon_dro DOUBLE PRECISION NOT NULL,
+    z_star JSONB NOT NULL CHECK (jsonb_typeof(z_star) = 'object')
 );
 
 CREATE TABLE causal_nodes (

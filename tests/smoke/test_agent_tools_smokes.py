@@ -7,6 +7,7 @@ from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
 from src.agent.core.candidate_graph import CandidateGraph
 from src.agent.core.mechanism_registry import MechanismRegistry
+from src.agent.learning.slow_loop import SlowState
 from src.agent.prediction.surrogate import (
     SurrogateExecutionError,
     SurrogateMemoryNoFit,
@@ -55,7 +56,7 @@ def _proposed_rank(
 
 
 class _DRO:
-    def compute_dro_band(self, y_hat):
+    def compute_dro_band(self, y_hat, *, epsilon_dro):
         return {}
 
 
@@ -135,7 +136,7 @@ class _ResourceMap(ResourceMapManager):
 
 
 class _EvidenceStore:
-    def get_rows_for_job(self, job_id):
+    def get_rows_for_job(self, job_id, *, limit=None, measured_only=False):
         return []
 
     def retrieve_similar_rows(self, job_features, top_k=10):
@@ -195,9 +196,11 @@ class _RecordingSurrogate:
 
 class AgentToolsSmokeTests(unittest.TestCase):
     def setUp(self):
-        binding = patch.object(agent_tools._CTX, "cluster_snapshot", _Snapshot())
-        binding.start()
-        self.addCleanup(binding.stop)
+        self.enterContext(
+            patch.multiple(
+                agent_tools._CTX, cluster_snapshot=_Snapshot(), slow_state=SlowState(tick=1)
+            )
+        )
 
     def test_rank_prediction_payload_attaches_allocation_price(self):
         manager = ResourceMapManager()
@@ -1171,18 +1174,11 @@ class AgentToolsSmokeTests(unittest.TestCase):
             def snapshot(self):
                 return snapshot
 
-        class SlowLoop:
-            state = type("State", (), {"tick": 1})()
-
-            @staticmethod
-            def get_sss_swap_budget_t():
-                return 10
-
         saved = {
             name: getattr(agent_tools._CTX, name)
             for name in (
                 "resource_map",
-                "slow_loop",
+                "slow_state",
                 "user_envelopes",
                 "validated_budget_book",
                 "cluster_snapshot",
@@ -1190,7 +1186,7 @@ class AgentToolsSmokeTests(unittest.TestCase):
         }
         try:
             agent_tools._CTX.resource_map = BudgetResourceMap()
-            agent_tools._CTX.slow_loop = SlowLoop()
+            agent_tools._CTX.slow_state = SlowState(tick=1, B_t=10)
             agent_tools._CTX.user_envelopes = None
             agent_tools._CTX.cluster_snapshot = snapshot
             book = agent_tools.allocate_budget_book()
@@ -1349,16 +1345,20 @@ class AgentToolsSmokeTests(unittest.TestCase):
             for name in ("surrogate", "candidate_graph", "dro")
         }
         surrogate = ScenarioSurrogate()
+        dro = Mock(epsilon=0.05)
+        dro.compute_dro_band.return_value = {}
+        agent_tools._CTX.slow_state.epsilon_dro = 0.37
         saved_calls = agent_tools._surrogate_calls
         saved_cache = dict(agent_tools._prediction_cache)
         try:
-            agent_tools.bind_tools(surrogate=surrogate, candidate_graph=object(), dro=_DRO())
+            agent_tools.bind_tools(surrogate=surrogate, candidate_graph=object(), dro=dro)
             agent_tools._surrogate_calls = 0
             agent_tools._prediction_cache.clear()
             mean = agent_tools._predict_outcome_core({}, {}, scenario="mean")
             peak = agent_tools._predict_outcome_core({}, {}, scenario="peak")
             stress = agent_tools._predict_outcome_core({}, {}, scenario="peak_all_multiturn_stress")
             mean_cached = agent_tools._predict_outcome_core({}, {}, scenario="mean")
+            agent_tools.compute_slo_dro({"p99_ttft_ms": 10}, {"p99_ttft_ms": 9})
             calls_after = agent_tools._surrogate_calls
         finally:
             agent_tools._surrogate_calls = saved_calls
@@ -1371,6 +1371,10 @@ class AgentToolsSmokeTests(unittest.TestCase):
         self.assertEqual(peak["y_hat"]["throughput_token_per_sec"], 20.0)
         self.assertEqual(stress["y_hat"]["throughput_token_per_sec"], 20.0)
         self.assertEqual(mean_cached["y_hat"]["throughput_token_per_sec"], 10.0)
+        self.assertEqual(
+            {call.kwargs["epsilon_dro"] for call in dro.compute_dro_band.call_args_list}, {0.37}
+        )
+        self.assertEqual(dro.dro_chance_constraint.call_args.kwargs["epsilon_dro"], 0.37)
         self.assertEqual(calls_after, 2)
         self.assertEqual(
             surrogate.calls,

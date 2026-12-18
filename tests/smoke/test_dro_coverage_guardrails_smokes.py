@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from src.agent.cost.dro import DRO
 from src.agent.learning.slow_loop import SlowLoop
-from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
+from src.orchestrator.fsm_states import TickContext, TickRunner
 
 
 def test_missing_swap_feedback_does_not_update_switch_penalty():
@@ -60,10 +60,10 @@ def _row(*, band=None, observed=11.0, predicted=10.0, required=None, q_labels=No
     if required is not None:
         lineage["decision_required_objectives"] = required
     return SimpleNamespace(
-        row_id="1_job_1_rank_1",
+        key=(1, "job_1", "rank_1"),
         job_id="job_1",
         rank_id="rank_1",
-        env_label=("reserved", "aws", "region", "zone", "H100"),
+        evidence_env_label=("reserved", "aws", "region", "zone", "H100"),
         q_label_per_mechanism=q_labels or {},
         icp_result_per_edge={},
         residuals_per_y={"latency": np.array([observed - predicted])},
@@ -143,9 +143,9 @@ class DROCoverageGuardrailSmokes(unittest.TestCase):
         runner, slow_loop = _coverage_runner(dro)
         ctx = TickContext(tick=1, evidence_rows=[_row()])
 
-        next_state = runner.S3(ctx)
+        did_update_confidence = runner._update_learning(ctx)
 
-        self.assertEqual(next_state, FSMState.S4_AGENTIC_PLAN)
+        self.assertFalse(did_update_confidence)
         self.assertEqual(ctx.confidence_diagnostics, [])
         self.assertEqual(dro.epsilon, 0.2)
         self.assertEqual(slow_loop.state.epsilon_dro, 0.2)
@@ -183,7 +183,7 @@ class DROCoverageGuardrailSmokes(unittest.TestCase):
                 side_effect=AssertionError("coverage must not reconstruct a DRO band"),
             ) as compute_band,
         ):
-            runner.S3(ctx)
+            runner._update_learning(ctx)
 
         coverage = ctx.slow_update_diagnostics["dro"]["coverage"]
         self.assertTrue(coverage["has_signal"])
@@ -203,7 +203,7 @@ class DROCoverageGuardrailSmokes(unittest.TestCase):
             evidence_rows=[_row(band=malformed_band, required=["latency"])],
         )
 
-        runner.S3(ctx)
+        runner._update_learning(ctx)
 
         coverage = ctx.slow_update_diagnostics["dro"]["coverage"]
         self.assertTrue(coverage["has_signal"])
@@ -211,49 +211,6 @@ class DROCoverageGuardrailSmokes(unittest.TestCase):
         self.assertEqual(coverage["value"], 0.0)
         self.assertEqual(coverage["evaluable_row_count"], 1)
         self.assertGreater(slow_loop.state.epsilon_dro, 0.2)
-
-    def test_residual_is_durable_before_confidence_failure(self):
-        dro = DRO()
-        runner, _ = _coverage_runner(dro)
-        band = {"latency": {"lower": 0.0, "upper": 20.0}}
-        row = _row(
-            band=band,
-            observed=11.0,
-            predicted=10.0,
-            required=["latency"],
-            q_labels={"mechanism": "Q1"},
-        )
-        ctx = TickContext(tick=1, evidence_rows=[row])
-        events = []
-        coverage_status = dro._coverage_status
-        append_residual = dro.append_residual_history
-
-        def record_coverage(outcome, decision_band, required_objectives=None):
-            events.append("coverage")
-            return coverage_status(outcome, decision_band, required_objectives)
-
-        def record_append(*, pred_y, obs_y):
-            events.append("append")
-            append_residual(pred_y=pred_y, obs_y=obs_y)
-
-        def fail_confidence(*args, **kwargs):
-            events.append("confidence")
-            raise RuntimeError("confidence write failed")
-
-        runner.confidence_service.get_mechanism_alpha_beta.return_value = (1.0, 1.0)
-        runner.confidence_service.get_mechanism_confidence.return_value = 0.5
-        runner.confidence_service.get_mechanism_visit_count.return_value = 0
-        runner.confidence_service.get_delta_c_mechanism.return_value = (1.0, 0.0)
-        runner.confidence_service.apply_delta_c_mechanism.side_effect = fail_confidence
-        with (
-            patch.object(dro, "_coverage_status", side_effect=record_coverage),
-            patch.object(dro, "append_residual_history", side_effect=record_append),
-            self.assertRaises(RuntimeError),
-        ):
-            runner.S3(ctx)
-
-        self.assertEqual(events[:3], ["coverage", "append", "confidence"])
-        np.testing.assert_array_equal(dro.get_residual_history("latency"), np.array([1.0]))
 
 
 if __name__ == "__main__":

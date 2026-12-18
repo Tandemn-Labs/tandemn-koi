@@ -113,7 +113,6 @@ from src.core.models import (
     RankPlanningView,
     deployment_ladder_identity,
     deployment_rank_identity,
-    env_gpu_type,
     target_key,
 )
 from src.deployment_x import (
@@ -333,6 +332,7 @@ class _ToolContext:
     """References to every component the tools wrap. Bound once at boot."""
 
     slow_loop = None
+    slow_state = None
     dro = None
     evidence_store = None
     mechanism_registry = None
@@ -415,12 +415,19 @@ def _require(*names: str) -> None:
         raise RuntimeError(f"agent_tools needs {missing} bound. Call bind_tools(...) at boot.")
 
 
+def _fleet_settings():
+    if _CTX.slow_state is None:
+        raise RuntimeError("Planning tools need the fleet settings for this tick")
+    return _CTX.slow_state
+
+
 # Components every planning run needs. Asserted once at the start of the S4
 # loop so a wiring gap surfaces at tick start with the full list, not one
 # tool at a time deep inside a trajectory. plan_validator is absent
 # (K_P pre-screen is optional; S5 is authoritative).
 _PLANNING_DEPENDENCIES = (
     "slow_loop",
+    "slow_state",
     "dro",
     "evidence_store",
     "mechanism_registry",
@@ -603,6 +610,7 @@ def reset_tick_caches() -> None:
     global _partial_online_truncated_searches
     global _placement_decision_sequence
     _CTX.cluster_snapshot = None
+    _CTX.slow_state = None
     _CTX.user_envelopes = None
     _CTX.validated_budget_book = None
     with _SURROGATE_EXECUTION_LOCK:
@@ -1074,8 +1082,7 @@ def get_slow_state_summary() -> dict[str, Any]:
         epsilon_dro, regret_slope, q1_rate, observed_swap_rate,
         observed_coverage.
     """
-    _require("slow_loop")
-    s = _CTX.slow_loop.state
+    s = _fleet_settings()
     return {
         "tick": s.tick,
         "w_t": dict(s.w_t),
@@ -1127,7 +1134,7 @@ def get_recent_theory_blobs(window: int = 20) -> list[dict[str, Any]]:
     rows = store.get_rows_in_window((max(0, current - int(window)), current))
     out = []
     for r in rows:
-        blob = getattr(r, "theory_blob", None)
+        blob = r.reasoning
         if not blob:
             continue
         q_labels = {
@@ -1234,7 +1241,9 @@ def get_priority() -> list[dict[str, Any]]:
 def get_regret_slope(window: int = 20) -> float:
     """Return the mean recent (1 - Q1 rate). High means still learning."""
     _require("slow_loop")
-    return float(_CTX.slow_loop.get_sss_regret_slope(int(window)))
+    return float(
+        _CTX.slow_loop.compute_regret_slope(window=int(window), tick=_fleet_settings().tick)
+    )
 
 
 def get_gpu_capacity(gpu_type: str) -> dict[str, int]:
@@ -1274,8 +1283,8 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
     view = snapshot.get_job_detail(job_id)
     descriptor = view.job
 
-    rows = _CTX.evidence_store.get_rows_for_job(job_id)
-    recent_rows = rows[-5:]
+    # TODO (hetarth): get rid of this magic number
+    recent_rows = _CTX.evidence_store.get_rows_for_job(job_id, limit=5, measured_only=True)
     recent_q = []
     blobs = []
     for r in recent_rows:
@@ -1284,8 +1293,8 @@ def get_job_brief(job_id: str) -> dict[str, Any]:
             for mid, q in getattr(r, "q_label_per_mechanism", {}).items()
         }
         recent_q.append({"tick": r.tick, "q_labels": q_labels})
-        if getattr(r, "theory_blob", None):
-            blobs.append({"tick": r.tick, "theory_blob": r.theory_blob})
+        if r.reasoning:
+            blobs.append({"tick": r.tick, "theory_blob": r.reasoning})
 
     features = _sanitize_agent_features(descriptor)
     model_id = features["model_id"]
@@ -1363,7 +1372,6 @@ def allocate_budget_book() -> dict[str, Any]:
     specialist is free to propose the best GPU for its job, and the root
     reconciles the ONE shared pool jointly instead of guessing the split up front.
     """
-    _require("slow_loop")
     resources = get_resource_map()
     envelope = get_user_envelopes()
     pending = _snapshot().pending_jobs()
@@ -1445,7 +1453,6 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
     Returns:
         {"ok": bool, "violations": List[str]}.
     """
-    _require("slow_loop")
     violations: list[str] = []
     envelope = get_user_envelopes()
     resources = get_resource_map()
@@ -1491,7 +1498,7 @@ def validate_budget_book(budget_book: dict[str, Any]) -> dict[str, Any]:
         ):
             implied_swaps += 1
 
-    b_t = _CTX.slow_loop.get_sss_swap_budget_t()
+    b_t = _fleet_settings().B_t
     if implied_swaps > b_t:
         violations.append(f"implied swaps {implied_swaps} exceed swap budget B_t={b_t}")
 
@@ -2572,44 +2579,14 @@ def get_similar_deployments(
         "mechanism_ids", "q_labels", "y_observed_mean"}.
     """
     _require("evidence_store")
-    store = _CTX.evidence_store
-
-    if hasattr(store, "retrieve_similar_rows"):
-        rows = store.retrieve_similar_rows(job_features, top_k=max(int(top_k) * 4, int(top_k)))
-    else:
-        current = store.current_tick()
-        rows = store.get_rows_in_window((max(0, current - 50), current))
-        wanted_gpu = job_features.get("gpu_type")
-        wanted_type = job_features.get("type") or job_features.get("workload_type")
-        wanted_type = str(wanted_type).lower() if wanted_type is not None else None
-        if wanted_gpu or wanted_type:
-            rows = [
-                r
-                for r in rows
-                if (wanted_gpu is None or env_gpu_type(r.env_label) == wanted_gpu)
-                and (
-                    wanted_type is None
-                    or str(r.X.get("type") or r.X.get("workload_type")).lower() == wanted_type
-                )
-            ]
-        rows = rows[-int(top_k) :]
-
-    wanted_type = job_features.get("workload_type") or job_features.get("type")
-    if wanted_type is not None:
-        wanted_type = str(wanted_type).lower()
-        rows = [
-            row
-            for row in rows
-            if str(row.X.get("workload_type") or row.X.get("type") or "").lower() == wanted_type
-        ]
-        rows = rows[-int(top_k) :]
+    rows = _CTX.evidence_store.retrieve_similar_rows(job_features, top_k=int(top_k))
 
     return [
         {
             "tick": r.tick,
             "job_id": r.job_id,
             "rank_id": r.rank_id,
-            "env_label": r.env_label,
+            "env_label": r.evidence_env_label,
             "mechanism_ids": list(getattr(r, "mechanism_ids", [])),
             "q_labels": {
                 mid: (q.value if hasattr(q, "value") else q)
@@ -2786,6 +2763,7 @@ def _predict_outcome_core(
     compatible with older callers but is canonicalized to Direct AIC.
     """
     _require("candidate_graph", "dro", "surrogate")
+    epsilon_dro = _fleet_settings().epsilon_dro
     ep = job_config.get("ep", 1)
     if type(ep) is not int or ep != 1:
         raise SurrogateUnsupportedConfig(f"ep must be exactly 1 in this Koi version (got {ep!r})")
@@ -2875,7 +2853,7 @@ def _predict_outcome_core(
     offsets = ((prediction_lineage or {}).get("calibration") or {}).get("offsets_y") or {}
     lower_throughput = ((prediction_lineage or {}).get("fusion") or {}).get("lower_throughput")
 
-    dro_band = _CTX.dro.compute_dro_band(y_hat or {})
+    dro_band = _CTX.dro.compute_dro_band(y_hat or {}, epsilon_dro=epsilon_dro)
     return {
         "y_hat": y_hat or {},
         "y_hat_raw": y_hat_raw,
@@ -3156,10 +3134,7 @@ def get_z_star(job_features: dict[str, Any] | None = None) -> dict[str, float]:
     Returns:
         Dict objective -> reference value.
     """
-    _require("slow_loop")
-    if job_features is not None and hasattr(_CTX.slow_loop, "get_sss_z_star_t_for_scope"):
-        return dict(_CTX.slow_loop.get_sss_z_star_t_for_scope(job_features))
-    return dict(_CTX.slow_loop.get_sss_z_star_t())
+    return dict(_fleet_settings().z_star_t)
 
 
 def _scoreable_y_hat(y_hat, weights, reference, ranges) -> dict:
@@ -3188,8 +3163,8 @@ def compute_tchebycheff(
         J <= 0.
     """
     _require("tchebycheff_module", "slow_loop")
-    weights = wt if wt is not None else _CTX.slow_loop.get_sss_wt()
-    reference = _seeded_z_star(z_star if z_star is not None else _CTX.slow_loop.get_sss_z_star_t())
+    weights = wt if wt is not None else _fleet_settings().w_t
+    reference = _seeded_z_star(z_star if z_star is not None else _fleet_settings().z_star_t)
     ranges = _seeded_ranges(_CTX.slow_loop.typical_ranges)
     y_score = _scoreable_y_hat(y_hat, weights, reference, ranges)
     if not y_score:
@@ -3245,8 +3220,8 @@ def optimize_config(
     _require("surrogate", "tchebycheff_module", "slow_loop")
     snapshot = _snapshot()
     base_rank = RankPlanningView.from_dict(base_config, job_kind=snapshot.job_kinds()[job_id])
-    weights = objective_weights if objective_weights is not None else _CTX.slow_loop.get_sss_wt()
-    reference = _seeded_z_star(_CTX.slow_loop.get_sss_z_star_t())
+    weights = objective_weights if objective_weights is not None else _fleet_settings().w_t
+    reference = _seeded_z_star(_fleet_settings().z_star_t)
     core = base_rank.placement.to_dict()
     target_fields = {"cluster_id", "pool_id", "node_type_id"}
     candidate_fields = target_fields | {
@@ -3370,14 +3345,14 @@ def compute_switching_cost(
     Returns:
         {"c_coldstart", "c_parallel", "c_kill", "c_risk", "total"}.
     """
-    _require("switchcost_module", "dro", "slow_loop")
+    _require("switchcost_module", "dro")
     L_prev = _materialize_chain_list(ladder_prev)
     L_new = _materialize_chain_list(ladder_new)
     bundle = _CTX.switchcost_module.compute_switch_cost(
         L_prev=L_prev,
         L_new=L_new,
         residual_history=_CTX.dro,
-        epsilon_dro=_CTX.slow_loop.get_sss_radius_dro(),
+        epsilon_dro=_fleet_settings().epsilon_dro,
         pricing_map=_switch_pricing_map(),
         slo_thresholds=slo_thresholds,
         pred_y_new=pred_y_new,
@@ -3399,7 +3374,9 @@ def compute_slo_dro(
         Dict objective -> probability plus "_any_violated".
     """
     _require("dro")
-    return _CTX.dro.dro_chance_constraint(pred_y=y_hat, slo_thresholds=slo_thresholds)
+    return _CTX.dro.dro_chance_constraint(
+        pred_y=y_hat, slo_thresholds=slo_thresholds, epsilon_dro=_fleet_settings().epsilon_dro
+    )
 
 
 # NOTE: compute_cusum / compute_icp / c_d_classification were intentionally
@@ -3617,14 +3594,11 @@ def _compute_sigma(plan, finalization: bool) -> dict[str, Any]:
             )
         served_fraction_by_job[action.job_id] = served_fraction
 
-    # w_t (objective weights) is fetched PER JOB in the loop below - it is per-workload-
-    # mode (batch favors throughput+cost, online favors latency), so it is NOT global.
-    # z_star is fetched PER JOB in the loop; z*/ranges are seeded against domain
-    # priors so an unseeded slow loop (z*=0, range=1.0) cannot collapse J to ~-50.
+    settings = _fleet_settings()
     ranges = _seeded_ranges(_CTX.slow_loop.typical_ranges)
-    beta = _CTX.slow_loop.get_sss_eig_incentive_t()
-    lam = _CTX.slow_loop.get_sss_lambda_switch()
-    eps_dro = _CTX.slow_loop.get_sss_radius_dro()
+    beta = settings.beta_t
+    lam = settings.lambda_swit
+    eps_dro = settings.epsilon_dro
     pricing_map = _switch_pricing_map()
     # Cost as a weighted OPTIMIZE objective: w_cost is the MARKET knob (0 reserved,
     # > 0 pay-per-use). Kept SECONDARY to the SLO by scoring the $/token gap ABOVE
@@ -3643,9 +3617,9 @@ def _compute_sigma(plan, finalization: bool) -> dict[str, Any]:
         ladder_dicts = _ranks_as_dicts(action)
         job_features = _job_features_for(snapshot, job_id)
         # Per-workload-mode objective weights: batch favors throughput+cost, online
-        # favors latency (get_sss_wt honors the mode; falls back to global if unset).
+        # favors latency (fall back to the fleet weights if a mode has no profile).
         job_mode = job_features["kind"]
-        w_t = _CTX.slow_loop.get_sss_wt(job_type=job_mode)
+        w_t = _CTX.slow_loop.w_by_mode.get(job_mode) or settings.w_t
         w_cost = float((w_t or {}).get("cost_per_token", 0.0) or 0.0)
         assessment = action.prediction_assessment
         exploratory = _is_exploratory_assessment(assessment)
@@ -3863,6 +3837,7 @@ def _compute_sigma(plan, finalization: bool) -> dict[str, Any]:
             _CTX.dro.dro_chance_constraint(
                 pred_y=y_hat,
                 slo_thresholds=slo_thresholds,
+                epsilon_dro=eps_dro,
             ).get("_any_violated", 0.0)
         )
 
@@ -5237,10 +5212,7 @@ def build_scored_candidates(
     # cheaper AND SLO-meeting, the single pool still wins. A cheapest-first ordering
     # whose cheapest pool already meets alone collapses to <2 ranks -> no composite.
     # scored_by_job[jid] aligns with frames_by_job[jid].
-    try:
-        w_cost = float((_CTX.slow_loop.get_sss_wt() or {}).get("cost_per_token", 0.0) or 0.0)
-    except Exception:
-        w_cost = 0.0
+    w_cost = float(_fleet_settings().w_t.get("cost_per_token", 0.0) or 0.0)
     if not budget_exhausted:
         for jid, frames in frames_by_job.items():
             results = scored_by_job.get(jid) or []
@@ -5831,12 +5803,7 @@ def jointly_select_placements(
     }
     pending_job_order = [view.job["job_id"] for view in snapshot.pending_jobs()]
     pending_job_ids = set(pending_job_order)
-    slow_loop = getattr(_CTX, "slow_loop", None)
-    swap_budget = (
-        int(slow_loop.get_sss_swap_budget_t())
-        if slow_loop is not None and hasattr(slow_loop, "get_sss_swap_budget_t")
-        else 0
-    )
+    swap_budget = _fleet_settings().B_t
 
     def penalty(jid: str) -> float:
         return UNSERVED_PENALTY * max(1.0, priority_by_job.get(jid, 1.0))
@@ -6272,7 +6239,7 @@ def check_feasibility(plan) -> dict[str, Any]:
     Returns:
         {"feasible": bool, "violations": List[str]}.
     """
-    _require("plan_validator", "resource_map", "slow_loop")
+    _require("plan_validator", "resource_map")
     # Materialize omitted jobs (active -> keep, waiting -> defer) BEFORE
     # validation, exactly as the harness does to the committed plan. Otherwise
     # C2 coverage rejects any plan that legitimately relies on auto-defer, the
@@ -6293,7 +6260,7 @@ def check_feasibility(plan) -> dict[str, Any]:
     result = _CTX.plan_validator.val_plan(
         plan=typed,
         cluster_snapshot=_snapshot(),
-        slow_state=_CTX.slow_loop.state,
+        slow_state=_fleet_settings(),
     )
     # Return BOTH keys (ok + feasible) so either planner convention reads it
     # right - check_feasibility historically used "feasible" while every other
@@ -6391,7 +6358,7 @@ def check_coverage(plan) -> dict[str, Any]:
     _require("slow_loop")
     typed = _as_plan(plan)
     snapshot = _snapshot() if getattr(_CTX, "resource_map", None) is not None else None
-    z_star = _CTX.slow_loop.get_sss_z_star_t()
+    z_star = _fleet_settings().z_star_t
     ranges = _CTX.slow_loop.typical_ranges
     objectives = list(z_star.keys())
     scores = dict.fromkeys(objectives, 0.0)
@@ -6461,16 +6428,8 @@ def check_past_failure(plan, window: int = 20) -> dict[str, Any]:
             mech_id = rank.planning.mechanism_id or action.mechanism_id
             if mech_id is None:
                 continue
-            bad = 0
-            for row in store.get_rows_for_mechanism(mech_id, limit=200):
-                if row.tick <= cutoff:
-                    continue
-                if tuple(row.env_label) != placement_environment(rank.placement, _snapshot()):
-                    continue
-                q = row.q_label_per_mechanism.get(mech_id)
-                q_text = q.value if hasattr(q, "value") else q
-                if q_text in ("Q3", "Q4"):
-                    bad += 1
+            env = placement_environment(rank.placement, _snapshot())
+            bad = store.count_mechanism_failures(mech_id, env, after_tick=cutoff)
             if bad:
                 failures.append(
                     {

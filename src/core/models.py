@@ -1,10 +1,18 @@
 import json
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime
 from enum import Enum
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import numpy as np
 from tdcp import resource_map_pb2
+
+if TYPE_CHECKING:
+    # think of TYPE_CHECKING as saying “this import is for mypy, not for running Koi.”
+    from src.agent.validation.cusum import CusumResult
+    from src.agent.validation.icp import ICPResult
+    from src.agent.validation.quadrants import Quadrant
 
 EnvLabel = tuple[str, str, str, str, str]
 ENV_MARKET_INDEX = 0
@@ -83,39 +91,85 @@ class MechanismConfidenceRecord:
     metadata: MechanismMetadata
 
 
+@dataclass(frozen=True)
+class EvidenceMetric:
+    """Measured samples and their Unix timestamps, in observation order."""
+
+    values: list[float]
+    timestamps: list[float]
+    # TODO (hetarth): Document these - True if telemetry collection reported incomplete data for this metric.
+    partial: bool = False
+    # True if S2 subtracted the prediction from the measured samples.
+    compared: bool = False
+
+    def __post_init__(self):
+        if not self.values or len(self.values) != len(self.timestamps):
+            raise ValueError("each evidence sample requires one timestamp")
+
+
 @dataclass
 class EvidenceRow:
-    row_id: str  # f"{tick}_{job_id}_{rank_id}"
-    tick: int  # integer FSM tick id
-    deploy_timestamp_utc: float  # forensics; replay anchoring
+    """What one reported rank did in one tick, with its original prediction."""
+
+    # TODO (hetarth): eventually youll end up adding rank beta and rank dro
+    # over here (check what in dro tho) and theory blob which is
+    # one theory of placement per rank.
+    tick: int
     job_id: str
     rank_id: str
-    env_label: EnvLabel  # (market, cloud, region, zone, gpu_type)
-    X: dict[str, object]  # ~60 decision variables
-    V_observed_trajectory: dict[str, np.ndarray]  # sub-tick V samples (all measured V's)
-    V_predicted_trajectory: dict[str, np.ndarray]  # surrogate's V_hat(t)
-    y_observed_trajectory: dict[str, np.ndarray]  # sub-tick Y samples - Y-CUSUM input
-    y_predicted: dict[str, float]  # surrogate's y_hat (scalar; CUSUM broadcasts)
-    y_observed_mean: dict[str, float]  # mean of y_observed_trajectory per obj
-    residuals_per_v: dict[str, np.ndarray]  # V_obs - V_pred - ICP + CUSUM recalibration
-    residuals_per_y: dict[str, np.ndarray]  # y_obs - y_hat - ICP + DRO coverage tracking
-    mechanism_ids: list[str]  # all whose scope matched (includes committed)
-    cusum_per_mechanism: dict[str, tuple[object, object]]  # mid -> (v_verdict, y_verdict)
-    q_label_per_mechanism: dict[str, object | None]  # None = bundle not observable this rank.
-    # Q comes from the two CUSUM axes only; ICP modulates EDGE update magnitude
-    # via EDGE_BETA_UPDATE's "undecided" row and never nulls the Q (nulling on
-    # undecided ICP would freeze all learning until n_env_min envs exist).
-    icp_result_per_edge: dict[str, object]
-    w_t_snapshot: dict[str, float]  # Tchebycheff weights
-    z_star_snapshot: dict[str, float]  #
-    J_realized: float  # achieved Tchebycheff scalar
-    sigma_realized: float  #
-    theory_blob: str | None = None
-    # Groups correlated observations from one immutable deployment epoch.
-    deployment_id: str | None = None
-    evidence_available_timestamp_utc: float | None = None
-    # Lets calibration match persisted residuals to their prediction provenance.
-    prediction_lineage: dict | None = None
+    evidence_env_label: EnvLabel
+    job_status: str
+    rank_status: str
+    x_snapshot: dict[str, object] = field(default_factory=dict)
+    v_predicted: dict = field(default_factory=dict)
+    y_predicted: dict = field(default_factory=dict)
+    v_observed: dict[str, EvidenceMetric] = field(default_factory=dict)
+    y_observed: dict[str, EvidenceMetric] = field(default_factory=dict)
+    prediction_lineage: dict = field(default_factory=dict)
+    mechanism_ids: list[str] = field(default_factory=list)
+    mechanism_id: str | None = None  # mechanism chosen with the original prediction
+    cusum_per_mechanism: dict[str, tuple["CusumResult | None", "CusumResult | None"]] = field(
+        default_factory=dict
+    )
+    q_label_per_mechanism: dict[str, "Quadrant | None"] = field(default_factory=dict)
+    icp_result_per_edge: dict[str, "ICPResult"] = field(default_factory=dict)
+    reasoning: str = ""
+    j_realized: float | None = None
+    created_at: datetime | None = None
+
+    # @property is usually added for derived features
+    # such as timestamp, mean, residuals etc
+    @property
+    def key(self) -> tuple[int, str, str]:
+        return self.tick, self.job_id, self.rank_id
+
+    @property
+    def evidence_available_timestamp_utc(self) -> float | None:
+        return self.created_at.timestamp() if self.created_at is not None else None
+
+    @property
+    def V_observed_trajectory(self) -> dict[str, list[float]]:
+        return {name: series.values for name, series in self.v_observed.items()}
+
+    @property
+    def y_observed_mean(self) -> dict[str, float]:
+        return {name: float(np.mean(series.values)) for name, series in self.y_observed.items()}
+
+    @staticmethod
+    def _residuals(observed: dict[str, EvidenceMetric], predicted: dict) -> dict[str, np.ndarray]:
+        return {
+            name: np.asarray(series.values, dtype=float) - np.asarray(predicted[name], dtype=float)
+            for name, series in observed.items()
+            if series.compared
+        }
+
+    @property
+    def residuals_per_v(self) -> dict[str, np.ndarray]:
+        return self._residuals(self.v_observed, self.v_predicted)
+
+    @property
+    def residuals_per_y(self) -> dict[str, np.ndarray]:
+        return self._residuals(self.y_observed, self.y_predicted)
 
 
 # ======================================================================

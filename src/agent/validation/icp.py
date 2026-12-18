@@ -67,9 +67,8 @@ class ICP:
             n_permutations : permutation-test trials (only if test="permutation")
         Outputs: ICPResult
         Notes:
-            No surrogate call here; residuals are pre-computed and stored
-            at deploy time. This function just groups them by env and runs
-            the chosen statistical test.
+            No surrogate call here; the history uses the predictions and
+            comparisons saved by S2.
         """
         return self.compute_icp_details_per_edge(
             edge=edge,
@@ -94,9 +93,7 @@ class ICP:
         before_tick: int | None = None,
     ) -> dict:
         """Return an ICP result with the statistics needed to interpret it."""
-        rows = evidence_store.get_rows_for_edge(edge.edge_id, limit=None)
-        if before_tick is not None:
-            rows = [row for row in rows if int(row.tick) < int(before_tick)]
+        rows = evidence_store.get_rows_for_edge(edge.edge_id, before_tick=before_tick)
         details = {
             "edge_id": edge.edge_id,
             "result": ICPResult.UNDECIDED,
@@ -115,13 +112,11 @@ class ICP:
 
         by_env: dict[Hashable, list[float]] = defaultdict(list)
         for r in rows:
-            # EvidenceRow stores residual series by destination variable;
-            # an edge's ICP residual is the residual of edge.dst.
             residuals_by_name = r.residuals_per_v if edge.dst_type == "V" else r.residuals_per_y
             residuals = residuals_by_name.get(edge.dst)
             if residuals is None:
                 continue
-            by_env[r.env_label].extend(np.asarray(residuals, dtype=float).ravel())
+            by_env[r.evidence_env_label].extend(np.asarray(residuals, dtype=float).ravel())
 
         details["environments"] = [
             {

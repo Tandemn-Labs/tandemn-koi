@@ -73,13 +73,16 @@ class PostgresConfidenceService(ConfidenceService):
 
     def flush(self) -> None:
         with self._pool.connection() as conn, conn.transaction():
-            save_edge_metadata(conn, self.candidate_graph.edge_metadata_table)
-            for mechanism_id, mechanism in self.mechanism_registry.mechanism_table.items():
-                save_mechanism(
-                    conn,
-                    mechanism,
-                    self.mechanism_registry.mechanism_metadata_table[mechanism_id],
-                )
+            self.save(conn)
+
+    def save(self, conn) -> None:
+        save_edge_metadata(conn, self.candidate_graph.edge_metadata_table)
+        for mechanism_id, mechanism in self.mechanism_registry.mechanism_table.items():
+            save_mechanism(
+                conn,
+                mechanism,
+                self.mechanism_registry.mechanism_metadata_table[mechanism_id],
+            )
 
 
 def save_edge_metadata(conn, metadata_table: dict[str, EdgeMetadata]) -> None:

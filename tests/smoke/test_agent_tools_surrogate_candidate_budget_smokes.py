@@ -15,6 +15,7 @@ from resource_fixtures import (
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
 from resource_fixtures import snapshot as global_snapshot
+from src.agent.learning.slow_loop import SlowState
 from src.agent.tools import agent_tools
 from src.core.models import target_key
 from src.system.infra.resource_map import ResourceMapManager
@@ -22,7 +23,7 @@ from src.system.infra.resource_map import ResourceMapManager
 
 class _DRO:
     @staticmethod
-    def compute_dro_band(y_hat):
+    def compute_dro_band(y_hat, *, epsilon_dro):
         return {
             objective: {
                 "point": float(value),
@@ -74,26 +75,7 @@ class _SlowLoop:
 class _SigmaSlowLoop:
     def __init__(self):
         self.typical_ranges = dict(agent_tools.DEFAULT_TYPICAL_RANGES)
-
-    @staticmethod
-    def get_sss_wt(*_args, **_kwargs):
-        return {"throughput_token_per_sec": 1.0, "cost_per_token": 0.0}
-
-    @staticmethod
-    def get_sss_z_star_t(*_args, **_kwargs):
-        return dict(agent_tools.DEFAULT_COLD_START_Z_STAR)
-
-    @staticmethod
-    def get_sss_eig_incentive_t():
-        return 0.0
-
-    @staticmethod
-    def get_sss_lambda_switch():
-        return 0.0
-
-    @staticmethod
-    def get_sss_radius_dro():
-        return 0.0
+        self.w_by_mode = {}
 
 
 class _Tchebycheff:
@@ -137,6 +119,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 "dro",
                 "resource_map",
                 "slow_loop",
+                "slow_state",
                 "specialist_runner",
                 "surrogate",
                 "validated_budget_book",
@@ -146,6 +129,7 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         agent_tools.configure_partial_online_admission("off")
         agent_tools.reset_tick_caches()
         agent_tools._CTX.cluster_snapshot = capture_snapshot()
+        agent_tools._CTX.slow_state = SlowState(tick=1, B_t=0)
 
     def tearDown(self):
         agent_tools.reset_tick_caches()
@@ -282,6 +266,20 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
         stack.enter_context(patch.object(agent_tools, "_materialize_ladder", return_value=object()))
         stack.enter_context(patch.object(agent_tools, "_materialize_chain_list", return_value=[]))
         stack.enter_context(patch.object(agent_tools._CTX, "slow_loop", _SigmaSlowLoop()))
+        stack.enter_context(
+            patch.object(
+                agent_tools._CTX,
+                "slow_state",
+                SlowState(
+                    tick=1,
+                    beta_t=0.0,
+                    lambda_swit=0.0,
+                    epsilon_dro=0.0,
+                    w_t={"throughput_token_per_sec": 1.0, "cost_per_token": 0.0},
+                    z_star_t=dict(agent_tools.DEFAULT_COLD_START_Z_STAR),
+                ),
+            )
+        )
         stack.enter_context(patch.object(agent_tools._CTX, "tchebycheff_module", _Tchebycheff()))
         stack.enter_context(patch.object(agent_tools._CTX, "eig_module", _EIG()))
         stack.enter_context(patch.object(agent_tools._CTX, "switchcost_module", _SwitchCost()))
@@ -2411,11 +2409,11 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
                 "queue_slo_verified": False,
             },
         }
-        slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: 1})()
+        settings = SlowState(tick=1, B_t=1)
 
         with (
             patch.object(agent_tools._CTX, "resource_map", object()),
-            patch.object(agent_tools._CTX, "slow_loop", slow_loop),
+            patch.object(agent_tools._CTX, "slow_state", settings),
             patch.object(agent_tools, "get_resource_map", return_value=resources),
             patch.object(agent_tools, "instance_catalog", return_value=specs),
             patch.object(agent_tools, "get_pending_jobs", return_value=[]),
@@ -2491,10 +2489,10 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             }
             for index in range(2)
         ]
-        slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: 1})()
+        settings = SlowState(tick=1, B_t=1)
         with (
             patch.object(agent_tools._CTX, "resource_map", object()),
-            patch.object(agent_tools._CTX, "slow_loop", slow_loop),
+            patch.object(agent_tools._CTX, "slow_state", settings),
             patch.object(agent_tools, "get_resource_map", return_value=resources),
             patch.object(agent_tools, "instance_catalog", return_value=specs),
             patch.object(agent_tools, "get_pending_jobs", return_value=[]),
@@ -2529,11 +2527,11 @@ class SurrogateCandidateBudgetSmokeTests(unittest.TestCase):
             {**base, "sigma": 100.0, "swap_gain_over_keep": 1.0, "marker": "absolute"},
             {**base, "sigma": 1.0, "swap_gain_over_keep": 3.0, "marker": "gain"},
         ]
-        slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: 1})()
+        settings = SlowState(tick=1, B_t=1)
 
         with (
             patch.object(agent_tools._CTX, "resource_map", object()),
-            patch.object(agent_tools._CTX, "slow_loop", slow_loop),
+            patch.object(agent_tools._CTX, "slow_state", settings),
             patch.object(agent_tools, "get_resource_map", return_value=resources),
             patch.object(agent_tools, "instance_catalog", return_value=specs),
             patch.object(agent_tools, "get_pending_jobs", return_value=[]),
@@ -2926,10 +2924,10 @@ class CriticalRescueSmokeTests(unittest.TestCase):
             }
             for index in range(2)
         ]
-        slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: 2})()
+        settings = SlowState(tick=1, B_t=2)
         with (
             patch.object(agent_tools._CTX, "resource_map", object()),
-            patch.object(agent_tools._CTX, "slow_loop", slow_loop),
+            patch.object(agent_tools._CTX, "slow_state", settings),
             patch.object(agent_tools, "get_resource_map", return_value=resources),
             patch.object(agent_tools, "instance_catalog", return_value=specs),
             patch.object(agent_tools, "get_pending_jobs", return_value=[]),
@@ -2972,10 +2970,10 @@ class CriticalRescueSmokeTests(unittest.TestCase):
                 },
             }
         ]
-        slow_loop = type("SlowLoop", (), {"get_sss_swap_budget_t": lambda self: 2})()
+        settings = SlowState(tick=1, B_t=2)
         with (
             patch.object(agent_tools._CTX, "resource_map", object()),
-            patch.object(agent_tools._CTX, "slow_loop", slow_loop),
+            patch.object(agent_tools._CTX, "slow_state", settings),
             patch.object(agent_tools, "get_resource_map", return_value=resources),
             patch.object(agent_tools, "instance_catalog", return_value=specs),
             patch.object(agent_tools, "get_pending_jobs", return_value=[]),

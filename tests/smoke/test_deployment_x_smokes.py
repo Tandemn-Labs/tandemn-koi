@@ -63,7 +63,8 @@ def test_only_submitted_plans_feed_the_next_tick(delivery):
         "x_features": build_deployment_x_index(snap, x_fields=graph.x).resolve("job_1", "rank_a")
     }
     evidence = Mock(
-        iter_decided_per_mechanism=Mock(return_value=[]), get_all_rows=Mock(return_value=[])
+        iter_decided_per_mechanism=Mock(return_value=[]),
+        get_recent_outcome_rows=Mock(return_value=[]),
     )
     dro = DRO()
     slow = SlowLoop(evidence, dro, RegretCalculator(), [name], {name: 100.0})
@@ -72,7 +73,11 @@ def test_only_submitted_plans_feed_the_next_tick(delivery):
             collect_telemetry=Mock(
                 return_value={
                     ("job_1", "rank_a"): RankObservations(
-                        v={"depth_req_q": np.array([1.0])}, y={name: np.array([70.0])}
+                        v={"depth_req_q": np.array([1.0])},
+                        y={name: np.array([70.0])},
+                        timestamps={
+                            key: np.array([END.timestamp()]) for key in ("depth_req_q", name)
+                        },
                     ),
                 }
             )
@@ -106,7 +111,7 @@ def test_only_submitted_plans_feed_the_next_tick(delivery):
     runner.S1(second)
     runner.S2(second)
     penalty = slow.state.lambda_swit
-    runner.S3(second)
+    runner._update_learning(second)
 
     (row,) = second.evidence_rows
     assert row.y_observed_mean == {name: 70.0}
@@ -610,13 +615,13 @@ class DeploymentXSmokeTests(unittest.TestCase):
         self.assertEqual(len(evidence_store.rows), 1)
         row = evidence_store.rows[0]
         self.assertEqual(row.rank_id, "rank_a")
-        self.assertEqual(row.env_label, ENV_LABEL)
-        self.assertEqual(row.X["request_arrival_rate"], 100)
-        self.assertEqual(row.X["workload_type"], "online")
-        self.assertEqual(row.X["gpu_generation"], "Hopper")
+        self.assertEqual(row.evidence_env_label, ENV_LABEL)
+        self.assertEqual(row.x_snapshot["request_arrival_rate"], 100)
+        self.assertEqual(row.x_snapshot["workload_type"], "online")
+        self.assertEqual(row.x_snapshot["gpu_generation"], "Hopper")
         self.assertEqual(row.y_predicted, {"p99_ttft_ms": 90.0})
-        self.assertEqual(row.V_predicted_trajectory, {"kv_cache_util": 0.1})
-        self.assertEqual(row.deployment_id, "deploy-a")
+        self.assertEqual(row.v_predicted, {"kv_cache_util": 0.1})
+        self.assertEqual(row.prediction_lineage["deployment_id"], "deploy-a")
         self.assertEqual(row.prediction_lineage["schema_version"], 3)
         self.assertEqual(mechanism_registry.context["type"], "online")
         self.assertEqual(mechanism_registry.context["request_arrival_rate"], 100)
@@ -836,6 +841,15 @@ class DeploymentXSmokeTests(unittest.TestCase):
                                 "p99_ttft_ms": np.array([50.0]),
                                 "p99_tpot_ms": np.array([10.0]),
                             },
+                            timestamps={
+                                key: np.array([END.timestamp()])
+                                for key in (
+                                    "depth_req_q",
+                                    "throughput_token_per_sec",
+                                    "p99_ttft_ms",
+                                    "p99_tpot_ms",
+                                )
+                            },
                             warnings=("throughput query returned partial data",)
                             if partial_throughput
                             else (),
@@ -920,10 +934,10 @@ class DeploymentXSmokeTests(unittest.TestCase):
             tick=1,
             evidence_rows=[
                 SimpleNamespace(
-                    row_id="1_job_1_rank_a",
+                    key=(1, "job_1", "rank_a"),
                     job_id="job_1",
                     rank_id="rank_a",
-                    env_label=ENV_LABEL,
+                    evidence_env_label=ENV_LABEL,
                     q_label_per_mechanism={mechanism.mechanism_id: Quadrant.Q4},
                     icp_result_per_edge=dict.fromkeys(mechanism.edge_ids, ICPResult.UNDECIDED),
                     residuals_per_y={"p99_ttft_ms": np.array([0.0])},
@@ -943,7 +957,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
             ],
         )
 
-        runner.S3(ctx)
+        runner._update_learning(ctx)
 
         confidence_change = ctx.confidence_diagnostics[0]
         self.assertEqual(confidence_change["mechanism"]["before"]["beta"], 1.0)
@@ -989,10 +1003,10 @@ class DeploymentXSmokeTests(unittest.TestCase):
             tick=1,
             evidence_rows=[
                 SimpleNamespace(
-                    row_id="1_job_1_rank_a",
+                    key=(1, "job_1", "rank_a"),
                     job_id="job_1",
                     rank_id="rank_a",
-                    env_label=ENV_LABEL,
+                    evidence_env_label=ENV_LABEL,
                     q_label_per_mechanism={mechanism.mechanism_id: None},
                     cusum_per_mechanism={mechanism.mechanism_id: (None, CusumResult.DIVERGED)},
                     residuals_per_v={"kv_cache_util": np.array([0.1])},
@@ -1005,7 +1019,7 @@ class DeploymentXSmokeTests(unittest.TestCase):
             ],
         )
 
-        runner.S3(ctx)
+        runner._update_learning(ctx)
 
         metadata = registry.mechanism_metadata_table[mechanism.mechanism_id]
         self.assertEqual(metadata.alpha, 1.0)
@@ -1023,6 +1037,10 @@ class _Telemetry:
             ("job_1", "rank_a"): RankObservations(
                 v={"kv_cache_util": np.array([0.2, 0.3]), "depth_req_q": np.zeros(2)},
                 y={"p99_ttft_ms": np.array([100.0, 110.0])},
+                timestamps={
+                    key: np.array([END.timestamp() - 10, END.timestamp()])
+                    for key in ("kv_cache_util", "depth_req_q", "p99_ttft_ms")
+                },
             )
         }
 
@@ -1031,10 +1049,10 @@ class _EvidenceStore:
     def __init__(self):
         self.rows = []
 
-    def append_row(self, row):
-        self.rows.append(row)
+    def write_tick(self, rows):
+        self.rows.extend(rows)
 
-    def get_rows_for_edge(self, edge_id, limit=None):
+    def get_rows_for_edge(self, edge_id, *, before_tick=None):
         return []
 
 
