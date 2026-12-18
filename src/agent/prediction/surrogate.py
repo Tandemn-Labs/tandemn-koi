@@ -308,7 +308,7 @@ class SurrogatePrediction:
         # this is a very AIC/DynoSim specific control
         # so TODO - maybe we can move into a different function?
         # to maintain a very modular architecture
-        objective = self._prediction_objective(job_features)
+        objective = self._prediction_objective(job_config)
         simulator_controls = self._build_simulator_controls(
             objective,
             job_config,
@@ -514,10 +514,12 @@ class SurrogatePrediction:
         return None
 
     @staticmethod
-    def _prediction_objective(job_features):
-        objective = str((job_features or {}).get("type") or "").lower()
-        if objective not in {"online", "batch"}:
-            raise ValueError("prediction job_features['type'] must be 'online' or 'batch'")
+    def _prediction_objective(deployment_features):
+        objective = deployment_features.get("workload_type")
+        if objective not in ("online", "batch"):
+            raise ValueError(
+                f"DeploymentX workload_type must be 'online' or 'batch'; got {objective!r}"
+            )
         return objective
 
     def _build_simulator_controls(
