@@ -111,7 +111,7 @@ def test_concurrent_and_repeated_migrations(migration_database):
             ("master_table", "PRIMARY KEY (tick, job_id, rank_id)"),
             ("placement", "PRIMARY KEY (job_id, rank_id)"),
             ("plans", "PRIMARY KEY (tick)"),
-            ("plan_actions", "PRIMARY KEY (tick, job_id)"),
+            ("plan_rank", "PRIMARY KEY (tick, job_id, rank_id)"),
             ("job_engine_defaults", "PRIMARY KEY (model_id, engine_name)"),
         ):
             assert conn.execute(
@@ -228,14 +228,31 @@ def test_concurrent_and_repeated_migrations(migration_database):
             conn.execute("INSERT INTO plans (tick) VALUES (3)")
         with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
             conn.execute(insert_plan, (3, first.telemetry_end, first.telemetry_end))
+        conn.execute("INSERT INTO causal_mechanisms (mechanism_id) VALUES ('mechanism-1')")
         conn.execute(
-            "INSERT INTO plan_actions (tick, job_id, action) "
-            "VALUES (1, 'job-1', 'place'), (2, 'job-1', 'keep')"
+            "INSERT INTO plan_rank (tick, job_id, rank_id, mechanism_id) "
+            "VALUES (1, 'job-1', 'rank-1', 'mechanism-1')"
         )
+        conn.execute(
+            "INSERT INTO plan_rank (tick, job_id, rank_id) "
+            "VALUES (1, 'job-1', 'rank-2'), (2, 'job-1', 'rank-1')"
+        )
+        assert conn.execute(
+            "SELECT rank_id, mechanism_id FROM plan_rank WHERE tick = 1 ORDER BY rank_id"
+        ).fetchall() == [("rank-1", "mechanism-1"), ("rank-2", None)]
         with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
-            conn.execute("INSERT INTO plan_actions (tick, job_id) VALUES (3, 'job-1')")
+            conn.execute(
+                "INSERT INTO plan_rank (tick, job_id, rank_id) VALUES (3, 'job-1', 'rank-1')"
+            )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute(
+                "INSERT INTO plan_rank (tick, job_id, rank_id, mechanism_id) "
+                "VALUES (1, 'job-1', 'rank-3', 'missing-mechanism')"
+            )
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
-            conn.execute("INSERT INTO plan_actions (tick, job_id) VALUES (1, 'job-1')")
+            conn.execute(
+                "INSERT INTO plan_rank (tick, job_id, rank_id) VALUES (1, 'job-1', 'rank-1')"
+            )
         with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
             conn.execute("UPDATE jobs SET target_p99_ttft_ms = -1 WHERE job_id = 'job-1'")
         conn.execute("UPDATE jobs SET target_p99_ttft_ms = 200 WHERE job_id = 'job-1'")
@@ -254,7 +271,6 @@ def test_concurrent_and_repeated_migrations(migration_database):
             "UPDATE placement SET max_num_seq = 128 "
             "WHERE job_id = 'job-1' AND rank_id = 'rank-1' RETURNING max_num_seq"
         ).fetchone() == (128,)
-        conn.execute("INSERT INTO causal_mechanisms (mechanism_id) VALUES ('mechanism-1')")
         assert conn.execute(
             "INSERT INTO master_table "
             "(tick, job_id, rank_id, evidence_env_label, reasoning, "

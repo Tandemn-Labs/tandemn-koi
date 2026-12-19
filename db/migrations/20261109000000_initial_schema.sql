@@ -293,12 +293,13 @@ CREATE TABLE plans (
     CHECK (telemetry_start < telemetry_end)
 );
 
-CREATE TABLE plan_actions (
+CREATE TABLE plan_rank (
     tick INTEGER REFERENCES plans (tick),
     job_id TEXT REFERENCES jobs (job_id),
-    action TEXT,
-    rationale TEXT,
-    PRIMARY KEY (tick, job_id)
+    rank_id TEXT,
+    mechanism_id TEXT REFERENCES causal_mechanisms (mechanism_id),
+    rank_rationale TEXT,
+    PRIMARY KEY (tick, job_id, rank_id)
 );
 
 

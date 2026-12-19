@@ -92,4 +92,4 @@ def test_plan_and_abort_do_not_commit_or_submit(pool, abort):
     with pool.connection() as conn:
         assert conn.execute("SELECT * FROM placement").fetchall() == before
         assert conn.execute("SELECT * FROM plans").fetchall() == assigned_window
-        assert conn.execute("SELECT * FROM plan_actions").fetchall() == []
+        assert conn.execute("SELECT * FROM plan_rank").fetchall() == []
