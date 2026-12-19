@@ -8,21 +8,27 @@ from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from src.prediction import surrogate as surrogate_module
-from src.prediction.compatibility import GPUProfile
-from src.prediction.profile_search import ModelProfile, SupportedProfile, model_profile_from_values
-from src.prediction.surrogate import (
+from resource_fixtures import rank, snapshot
+from src.agent.prediction import surrogate as surrogate_module
+from src.agent.prediction.compatibility import GPUProfile
+from src.agent.prediction.profile_search import (
+    ModelProfile,
+    SupportedProfile,
+    model_profile_from_values,
+)
+from src.agent.prediction.surrogate import (
     ONLINE_MIN_REQUESTS,
     SurrogateExecutionError,
     SurrogateMemoryNoFit,
     SurrogatePrediction,
     SurrogateUnsupportedConfig,
 )
-from src.prediction.tchebycheff import (
+from src.agent.prediction.tchebycheff import (
     DEFAULT_MAXIMIZE,
     compute_tchebycheff,
     compute_tchebycheff_dro,
 )
+from src.agent.tools.agent_tools import _rank_prediction_payload
 
 
 class MockCandidateGraph:
@@ -561,9 +567,9 @@ class PredictionSmokeTests(unittest.TestCase):
                 "max_num_batched_tokens": 128,
                 "scheduling_policy": "wspt",
                 "pp": 1,
+                "workload_type": "batch",
             },
             job_features={
-                "type": "batch",
                 "gpu_type": "H100",
                 "gpu_mem_gb": 80,
                 "isl_token_avg": 1,
@@ -604,9 +610,9 @@ class PredictionSmokeTests(unittest.TestCase):
                 "max_num_seq": 8,
                 "max_num_batched_tokens": 128,
                 "pp": 2,
+                "workload_type": "batch",
             },
             job_features={
-                "type": "batch",
                 "gpu_type": "H100",
                 "gpu_mem_gb": 80,
                 "isl_token_avg": 1,
@@ -631,38 +637,33 @@ class PredictionSmokeTests(unittest.TestCase):
             )
 
         predictor = SurrogatePrediction(objective="online")
-        predictor._estimate_num_gpu_blocks = lambda **_: 1234
         predictor.run_surrogate = run_surrogate
-        common_config = {"model_id": "m", "max_num_seq": 8, "max_num_batched_tokens": 128}
-        common_features = {"gpu_type": "H100", "isl_token_avg": 1, "osl_token_avg": 1}
-
-        predictor.compose_prediction(
-            job_config=common_config,
-            job_features={
-                **common_features,
-                "type": "online",
-                "_traffic_mode": "request_rate",
-                "request_arrival_rate": 2.0,
-            },
-            candidate_graph=MockCandidateGraph(),
-        )
-        predictor.compose_prediction(
-            job_config=common_config,
-            job_features={**common_features, "type": "batch"},
-            candidate_graph=MockCandidateGraph(),
-        )
+        proposed = rank(engine_name="vllm", max_num_seq=8, max_num_batched_tokens=2048)
+        for kind in ("online", "batch"):
+            frozen = snapshot(
+                {
+                    "job": {
+                        "kind": kind,
+                        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+                        "request_arrival_rate": 2.0,
+                    }
+                }
+            )
+            payload = _rank_prediction_payload(proposed, job_id="job", snapshot=frozen)
+            self.assertEqual(payload["job_features"], {})
+            predictor.compose_prediction(**payload, candidate_graph=MockCandidateGraph())
 
         self.assertEqual(replay_args[0]["arrival_interval_ms"], 500.0)
         self.assertNotIn("replay_concurrency", replay_args[0])
         self.assertEqual(replay_args[1]["arrival_interval_ms"], 0.0)
         self.assertIn("replay_concurrency", replay_args[1])
 
-    def test_compose_prediction_requires_job_type(self):
+    def test_compose_prediction_requires_deployment_workload_type(self):
         predictor = SurrogatePrediction()
-        with self.assertRaisesRegex(ValueError, r"job_features\['type'\]"):
+        with self.assertRaisesRegex(ValueError, "DeploymentX workload_type"):
             predictor.compose_prediction(
                 job_config={"model_id": "m"},
-                job_features={"gpu_type": "H100"},
+                job_features={"gpu_type": "H100", "type": "online"},
                 candidate_graph=MockCandidateGraph(),
             )
 
@@ -1299,7 +1300,7 @@ class PredictionSmokeTests(unittest.TestCase):
             return profiles if backend == "vllm" else ()
 
         with patch(
-            "src.prediction.aic_support.load_aic_support_profiles",
+            "src.agent.prediction.aic_support.load_aic_support_profiles",
             side_effect=load_profiles,
         ):
             matches = predictor._rank_aic_profiles(values, aic_system="a100_sxm")
@@ -1370,7 +1371,7 @@ class PredictionSmokeTests(unittest.TestCase):
             return (profile,) if backend == "vllm" else ()
 
         with patch(
-            "src.prediction.aic_support.load_aic_support_profiles",
+            "src.agent.prediction.aic_support.load_aic_support_profiles",
             side_effect=load_profiles,
         ):
             matches = predictor._rank_aic_profiles(values, aic_system="a100_sxm")
@@ -1580,6 +1581,7 @@ class PredictionSmokeTests(unittest.TestCase):
         predictor = SurrogatePrediction()
         config = {
             "model_id": "Qwen/Qwen2.5-7B-Instruct",
+            "workload_type": "online",
             "model_architecture": "Qwen2ForCausalLM",
             "model_params_b": 7.6,
             "num_hidden_layers": 28,
@@ -1609,7 +1611,6 @@ class PredictionSmokeTests(unittest.TestCase):
             "engine_version": "0.22.0",
         }
         features = {
-            "type": "online",
             "_traffic_mode": "request_rate",
             "isl_token_avg": 512,
             "osl_token_avg": 170,
@@ -1739,6 +1740,7 @@ class PredictionSmokeTests(unittest.TestCase):
         )
         job_config = {
             "model_id": "Qwen/Qwen2.5-7B-Instruct",
+            "workload_type": "batch",
             "engine_name": "vllm",
             "engine_version": "0.19.0",
             "tp": 1,
@@ -1756,7 +1758,6 @@ class PredictionSmokeTests(unittest.TestCase):
             "price_per_hour": 98.32,
         }
         job_features = {
-            "type": "batch",
             "cloud": "aws",
             "region": "us-east-1",
             "market": "reserved",
@@ -1853,6 +1854,7 @@ class PredictionSmokeTests(unittest.TestCase):
         predictor = SurrogatePrediction(objective="batch")
         job_config = {
             "model_id": "nvidia/Llama-3.1-8B-Instruct-FP8",
+            "workload_type": "batch",
             "engine_name": "vllm",
             "tp": 1,
             "pp": 2,
@@ -1864,7 +1866,6 @@ class PredictionSmokeTests(unittest.TestCase):
             "price_per_hour": 98.32,
         }
         job_features = {
-            "type": "batch",
             "cloud": "aws",
             "region": "us-east-1",
             "market": "reserved",

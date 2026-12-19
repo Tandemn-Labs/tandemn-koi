@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
-from src.prediction.calibration import (
+from src.agent.prediction.calibration import (
     build_prediction_context,
     calibrate_prediction,
     learn_throughput_fusion,

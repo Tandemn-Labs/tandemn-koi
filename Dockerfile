@@ -14,8 +14,8 @@ RUN apt-get update \
 WORKDIR /app/koi
 
 COPY pyproject.toml uv.lock ./
-COPY --from=tandemn-store pyproject.toml README.md /app/tandemn-store/
-COPY --from=tandemn-store src/ /app/tandemn-store/src/
+COPY --from=tdcp pyproject.toml README.md /app/tdcp/
+COPY --from=tdcp src/ /app/tdcp/src/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-install-project

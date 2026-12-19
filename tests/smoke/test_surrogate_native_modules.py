@@ -1,14 +1,14 @@
 import math
 
-from src.prediction.analytic_parallelism import compute_parallelism_v
-from src.prediction.analytic_v import (
+from src.agent.prediction.analytic_parallelism import compute_parallelism_v
+from src.agent.prediction.analytic_v import (
     compute_memory_v,
     kv_bytes_per_token,
     model_weight_gb,
     target_memory_fit,
 )
-from src.prediction.backends.base import Candidate
-from src.prediction.normalization import (
+from src.agent.prediction.backends.base import Candidate
+from src.agent.prediction.normalization import (
     architecture_signature,
     distance_features,
     normalize_candidate_inputs,

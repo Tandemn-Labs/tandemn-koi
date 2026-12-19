@@ -3,13 +3,18 @@
 import os
 import shutil
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import psycopg
 import pytest
 from psycopg import sql
+from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
+from src.orchestrator.runner import next_tick
+from src.system.db.postgres import postgres_pool
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("TEST_DATABASE_URL") or not shutil.which("dbmate"),
@@ -52,6 +57,35 @@ def test_concurrent_and_repeated_migrations(migration_database):
         assert second.wait(timeout=60) == 0
     subprocess.run(command, env=env, check=True, timeout=60)
 
+    with postgres_pool(migration_database) as pool:
+        assert next_tick(pool, None) == 1
+        runner = TickRunner.__new__(TickRunner)
+        runner._pool = pool
+        runner.tick_interval_sec = 17
+        runner.on_tick_start = None
+        runner.resource_map = Mock()
+        runner.resource_map.snapshot_resource_state.return_value.job_intents = {}
+        runner._deployment_ledger = {}
+        runner._annotate_dead_shapes = Mock()
+
+        first = TickContext(tick=1)
+        before = datetime.now(UTC)
+        assert runner.S0(first) == FSMState.S1_OBSERVE
+        assert before <= first.telemetry_end <= datetime.now(UTC)
+        assert first.telemetry_start.tzinfo is first.telemetry_end.tzinfo is UTC
+        assert first.telemetry_end - first.telemetry_start == timedelta(seconds=17)
+
+        runner.tick_interval_sec = 30
+        retry = TickContext(tick=1)
+        assert runner.S0(retry) == FSMState.S1_OBSERVE
+        assert retry.telemetry_start == first.telemetry_start
+        assert retry.telemetry_end == first.telemetry_end
+        with pool.connection() as conn:
+            assert conn.execute("SELECT count(*) AS count FROM master_table").fetchone() == {
+                "count": 0
+            }
+        assert next_tick(pool, None) == 2
+
     with psycopg.connect(migration_database) as conn:
         assert conn.execute("SELECT version FROM schema_migrations").fetchall() == [
             ("20261109000000",)
@@ -61,7 +95,7 @@ def test_concurrent_and_repeated_migrations(migration_database):
             SELECT count(*) FROM information_schema.tables
             WHERE table_schema = 'public' AND table_name <> 'schema_migrations'
             """
-        ).fetchone() == (13,)
+        ).fetchone() == (12,)
         for table in (
             "job_intent",
             "job_engine_arguments",
@@ -77,7 +111,7 @@ def test_concurrent_and_repeated_migrations(migration_database):
             ("master_table", "PRIMARY KEY (tick, job_id, rank_id)"),
             ("placement", "PRIMARY KEY (job_id, rank_id)"),
             ("plans", "PRIMARY KEY (tick)"),
-            ("plan_actions", "PRIMARY KEY (tick, job_id)"),
+            ("plan_rank", "PRIMARY KEY (tick, job_id, rank_id)"),
             ("job_engine_defaults", "PRIMARY KEY (model_id, engine_name)"),
         ):
             assert conn.execute(
@@ -186,56 +220,84 @@ def test_concurrent_and_repeated_migrations(migration_database):
         assert conn.execute(
             "SELECT extra_args, misc_kubernetes_labels FROM jobs WHERE job_id = 'job-1'"
         ).fetchone() == (["--enable-prefix-caching"], ["team=serving"])
-        conn.execute("INSERT INTO plans (tick) VALUES (1), (2)")
+        insert_plan = "INSERT INTO plans (tick, telemetry_start, telemetry_end) VALUES (%s, %s, %s)"
+        conn.execute(insert_plan, (2, first.telemetry_start, first.telemetry_end))
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
-            conn.execute("INSERT INTO plans (tick) VALUES (1)")
+            conn.execute(insert_plan, (1, first.telemetry_start, first.telemetry_end))
+        with pytest.raises(psycopg.errors.NotNullViolation), conn.transaction():
+            conn.execute("INSERT INTO plans (tick) VALUES (3)")
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(insert_plan, (3, first.telemetry_end, first.telemetry_end))
+        conn.execute("INSERT INTO causal_mechanisms (mechanism_id) VALUES ('mechanism-1')")
         conn.execute(
-            "INSERT INTO plan_actions (tick, job_id, action) "
-            "VALUES (1, 'job-1', 'place'), (2, 'job-1', 'keep')"
+            "INSERT INTO plan_rank (tick, job_id, rank_id, mechanism_id) "
+            "VALUES (1, 'job-1', 'rank-1', 'mechanism-1')"
         )
+        conn.execute(
+            "INSERT INTO plan_rank (tick, job_id, rank_id) "
+            "VALUES (1, 'job-1', 'rank-2'), (2, 'job-1', 'rank-1')"
+        )
+        assert conn.execute(
+            "SELECT rank_id, mechanism_id FROM plan_rank WHERE tick = 1 ORDER BY rank_id"
+        ).fetchall() == [("rank-1", "mechanism-1"), ("rank-2", None)]
         with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
-            conn.execute("INSERT INTO plan_actions (tick, job_id) VALUES (3, 'job-1')")
+            conn.execute(
+                "INSERT INTO plan_rank (tick, job_id, rank_id) VALUES (3, 'job-1', 'rank-1')"
+            )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute(
+                "INSERT INTO plan_rank (tick, job_id, rank_id, mechanism_id) "
+                "VALUES (1, 'job-1', 'rank-3', 'missing-mechanism')"
+            )
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
-            conn.execute("INSERT INTO plan_actions (tick, job_id) VALUES (1, 'job-1')")
+            conn.execute(
+                "INSERT INTO plan_rank (tick, job_id, rank_id) VALUES (1, 'job-1', 'rank-1')"
+            )
         with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
             conn.execute("UPDATE jobs SET target_p99_ttft_ms = -1 WHERE job_id = 'job-1'")
         conn.execute("UPDATE jobs SET target_p99_ttft_ms = 200 WHERE job_id = 'job-1'")
         conn.execute(
-            "INSERT INTO placement (job_id, rank_id, tensor_parallelism, max_num_seq) "
-            "VALUES ('job-1', 'rank-1', 2, 64)"
+            "INSERT INTO placement (job_id, rank_id, tensor_parallelism, max_num_seq, rank_traffic_share) "
+            "VALUES ('job-1', 'rank-1', 2, 64, 1)"
         )
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
-            conn.execute("INSERT INTO placement (job_id, rank_id) VALUES ('job-1', 'rank-1')")
+            conn.execute(
+                "INSERT INTO placement (job_id, rank_id, rank_traffic_share) VALUES ('job-1', 'rank-1', 1)"
+            )
+        for share in (0, -0.1, 1.1, float("nan"), float("inf")):
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute("UPDATE placement SET rank_traffic_share = %s", (share,))
         assert conn.execute(
             "UPDATE placement SET max_num_seq = 128 "
             "WHERE job_id = 'job-1' AND rank_id = 'rank-1' RETURNING max_num_seq"
         ).fetchone() == (128,)
-        conn.execute("INSERT INTO causal_mechanisms (mechanism_id) VALUES ('mechanism-1')")
         assert conn.execute(
             "INSERT INTO master_table "
-            "(tick, job_id, rank_id, reasoning, v_predicted, y_predicted, mechanism_id) "
-            "VALUES (1, 'job-1', 'rank-1', 'initial prediction', "
-            "'{\"utilization\": 0.5}', '{\"ttft_ms\": 100}', 'mechanism-1') "
-            "RETURNING job_status, v_observed, y_observed"
-        ).fetchone() == ("pending", None, None)
-        conn.execute(
-            "INSERT INTO master_table (tick, job_id, rank_id, reasoning) "
-            "VALUES (2, 'job-1', 'rank-1', 'next tick')"
-        )
-        assert conn.execute(
-            "UPDATE master_table SET v_observed = '{\"utilization\": [0.6]}', "
-            "y_observed = '{\"ttft_ms\": [110]}', job_status = 'running' "
-            "WHERE tick = 1 AND job_id = 'job-1' AND rank_id = 'rank-1' "
+            "(tick, job_id, rank_id, evidence_env_label, reasoning, "
+            "v_predicted, y_predicted, v_observed, y_observed, mechanism_id) "
+            "VALUES (1, 'job-1', 'rank-1', '{reserved,aws,region,zone,H100}', '', "
+            "'{\"utilization\": 0.5}', '{\"ttft_ms\": 100}', "
+            '\'{"utilization": {"values":[0.6],"timestamps":[100],"compared":true,"partial":false}}\', '
+            '\'{"ttft_ms": {"values":[110],"timestamps":[100],"compared":true,"partial":false}}\', '
+            "'mechanism-1') "
             "RETURNING v_predicted, y_predicted, v_observed, y_observed"
         ).fetchone() == (
             {"utilization": 0.5},
             {"ttft_ms": 100},
-            {"utilization": [0.6]},
-            {"ttft_ms": [110]},
+            {
+                "utilization": {
+                    "values": [0.6],
+                    "timestamps": [100],
+                    "compared": True,
+                    "partial": False,
+                }
+            },
+            {"ttft_ms": {"values": [110], "timestamps": [100], "compared": True, "partial": False}},
         )
         assert conn.execute(
-            "SELECT job_status, v_observed, y_observed FROM master_table "
-            "WHERE tick = 2 AND job_id = 'job-1' AND rank_id = 'rank-1'"
+            "INSERT INTO master_table (tick, job_id, rank_id, evidence_env_label, reasoning) "
+            "VALUES (2, 'job-1', 'rank-1', '{reserved,aws,region,zone,H100}', '') "
+            "RETURNING job_status, v_observed, y_observed"
         ).fetchone() == ("pending", None, None)
         assert (
             conn.execute(

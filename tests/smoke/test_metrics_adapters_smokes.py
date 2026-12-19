@@ -7,26 +7,24 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
-from src.infra.metrics.adapters.dcgm import DCGMAdapter
-from src.infra.metrics.adapters.vllm import VLLMAdapter
-from src.infra.metrics.backends.prometheus import collect_measurements
-from src.infra.metrics.base import (
+from src.system.infra.metrics.adapters.dcgm import DCGMAdapter
+from src.system.infra.metrics.adapters.vllm import VLLMAdapter
+from src.system.infra.metrics.backends.prometheus import collect_measurements
+from src.system.infra.metrics.base import (
     MetricQueryError,
     QueryResult,
-    RankContext,
     TimeSeries,
-    adapters_for_rank,
     load_plugins,
 )
 
 START = datetime(2026, 10, 16, tzinfo=UTC)
 END = START + timedelta(seconds=60)
 TIMES = np.array([START.timestamp(), END.timestamp()])
-PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/infra/metrics/profiles"
+PROFILE_DIR = Path(__file__).resolve().parents[2] / "src/system/infra/metrics/profiles"
 
 
-def context(job="job_1", rank="rank_1", **kwargs):
-    return RankContext(job, rank, "cluster_1", "vllm", "dcgm", **kwargs)
+def rank_key(job="job_1", rank="rank_1"):
+    return (job, rank)
 
 
 def series(values, job="job_1", rank="rank_1", timestamps=TIMES, **labels):
@@ -48,7 +46,7 @@ class FakeReader:
         # A single rank makes the rendered expression directly comparable to its profile.
         for name, item in self.queries.items():
             expected = item["expression"].replace(
-                "__KOI_RANK_FILTER__", 'job_id="job_1",rank_id="rank_1"'
+                "__KOI_RANK_FILTER__", 'cluster_id="cluster_1",job_id="job_1",rank_id="rank_1"'
             )
             if query == expected:
                 return self.results.get(name, QueryResult(()))
@@ -57,10 +55,12 @@ class FakeReader:
 
 class MetricsAdapterSmokeTests(unittest.TestCase):
     def collect(self, adapter, ranks=None):
-        return adapter.collect(ranks or [context()], start=START, end=END, step_seconds=15)
+        return adapter.collect(
+            ranks or [rank_key()], cluster_id="cluster_1", start=START, end=END, step_seconds=15
+        )
 
     def test_shared_query_helper_is_in_the_prometheus_backend(self):
-        backend = importlib.import_module("src.infra.metrics.backends.prometheus")
+        backend = importlib.import_module("src.system.infra.metrics.backends.prometheus")
         self.assertTrue(callable(getattr(backend, "collect_measurements", None)))
 
     def test_query_without_rank_filter_marker_is_rejected(self):
@@ -68,8 +68,9 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing __KOI_RANK_FILTER__"):
             collect_measurements(
                 reader,
-                [context()],
+                [rank_key()],
                 {"unscoped": "up"},
+                cluster_id="cluster_1",
                 start=START,
                 end=END,
                 step_seconds=15,
@@ -114,22 +115,9 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
         np.testing.assert_allclose(output.y["p99_tpot_ms"], [10, 20])
         np.testing.assert_array_equal(output.y["throughput_token_per_sec"], [0, 50])
         self.assertNotIn("cost_per_token", output.y)
-        self.assertEqual(len(reader.calls), len(measurements) + 1)
+        self.assertEqual(len(reader.calls), len(measurements))
         for _, start, end, step in reader.calls:
             self.assertEqual((start, end, step), (START, END, 15))
-
-    def test_slo_margin_uses_the_existing_ttft_target(self):
-        reader = FakeReader("vllm", {"ttft_p99_seconds": QueryResult((series([0.1, 0.3]),))})
-        output = self.collect(
-            VLLMAdapter(reader), [context(job_features={"target_p99_ttft_ms": 200})]
-        )[("job_1", "rank_1")]
-        np.testing.assert_allclose(output.y["slo_margin"], [0.5, -0.5])
-        for target in (None, 0, -1, float("nan"), "200", True):
-            with self.subTest(target=target):
-                output = self.collect(
-                    VLLMAdapter(reader), [context(job_features={"target_p99_ttft_ms": target})]
-                )[("job_1", "rank_1")]
-                self.assertNotIn("slo_margin", output.y)
 
     def test_dcgm_keeps_fraction_and_byte_units_and_converts_mib_to_gib(self):
         reader = FakeReader(
@@ -163,8 +151,10 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
                 reader = FakeReader(source)
                 output = self.collect(adapter_type(reader))[("job_1", "rank_1")]
                 self.assertEqual((output.v, output.y, output.timestamps), ({}, {}, {}))
-                self.assertEqual(output.features, {})
-                self.assertEqual(adapter_type(reader).collect([], start=START, end=END), {})
+                self.assertEqual(
+                    adapter_type(reader).collect([], cluster_id="cluster_1", start=START, end=END),
+                    {},
+                )
 
     def test_warnings_infos_and_sample_timestamps_survive_translation(self):
         reader = FakeReader(
@@ -183,19 +173,19 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
 
     def test_one_query_per_measurement_scopes_exact_job_rank_pairs(self):
         reader = FakeReader("vllm")
-        ranks = [context(), context(rank="rank_2"), context(job="job_2", rank="rank_3")]
+        ranks = [rank_key(), rank_key(rank="rank_2"), rank_key(job="job_2", rank="rank_3")]
         output = self.collect(VLLMAdapter(reader), ranks)
-        self.assertEqual(set(output), {(rank.job_id, rank.rank_id) for rank in ranks})
-        self.assertEqual(len(reader.calls), 13)
+        self.assertEqual(set(output), set(ranks))
+        self.assertEqual(len(reader.calls), 12)
         for query, *_ in reader.calls:
-            self.assertIn('job_id="job_1",rank_id=~"rank_1|rank_2"', query)
-            self.assertIn('job_id="job_2",rank_id="rank_3"', query)
+            self.assertIn('cluster_id="cluster_1",job_id="job_1",rank_id=~"rank_1|rank_2"', query)
+            self.assertIn('cluster_id="cluster_1",job_id="job_2",rank_id="rank_3"', query)
             self.assertNotIn("__KOI_RANK_FILTER__", query)
 
     def test_job_and_regex_labels_are_escaped(self):
         reader = FakeReader("vllm")
         job = 'job"\\\n'
-        self.collect(VLLMAdapter(reader), [context(job, "rank.1"), context(job, "rank+2")])
+        self.collect(VLLMAdapter(reader), [rank_key(job, "rank.1"), rank_key(job, "rank+2")])
         query = reader.calls[0][0]
         self.assertIn("job_id=" + json.dumps(job), query)
         self.assertIn('rank_id=~"rank\\\\.1|rank\\\\+2"', query)
@@ -207,7 +197,7 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
                     return QueryResult((series([1, 2]), series([3, 4], job="job_2")))
                 return QueryResult(())
 
-        output = self.collect(VLLMAdapter(Reader()), [context(), context(job="job_2")])
+        output = self.collect(VLLMAdapter(Reader()), [rank_key(), rank_key(job="job_2")])
         np.testing.assert_array_equal(
             output[("job_1", "rank_1")].y["throughput_token_per_sec"], [1, 2]
         )
@@ -239,95 +229,8 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
     def test_real_adapters_use_the_existing_registry(self):
         vllm = VLLMAdapter(FakeReader("vllm"))
         dcgm = DCGMAdapter(FakeReader("dcgm"))
-        self.assertEqual(adapters_for_rank(context(), load_plugins([vllm, dcgm])), (vllm, dcgm))
-
-    def test_kv_blocks_are_a_separate_timestamped_capacity_feature(self):
-        raw = series([1, 1], num_gpu_blocks="4096")
-        reader = FakeReader(
-            "vllm", {"num_kv_blocks_mean": QueryResult((raw,), ("partial config",), ("notice",))}
-        )
-        output = self.collect(VLLMAdapter(reader))[("job_1", "rank_1")]
-        np.testing.assert_array_equal(output.features["num_kv_blocks_mean"], [4096, 4096])
-        np.testing.assert_array_equal(output.timestamps["num_kv_blocks_mean"], TIMES)
-        self.assertEqual((output.v, output.y), ({}, {}))
-        self.assertTrue(any("partial config" in warning for warning in output.warnings))
-        self.assertTrue(any("notice" in info for info in output.infos))
-        np.testing.assert_array_equal(raw.values, [1, 1])
-
-    def test_kv_capacity_can_change_over_time_without_multiplying_replicas(self):
-        raw = QueryResult(
-            (
-                series([1], timestamps=TIMES[1:], num_gpu_blocks="8192"),
-                series([1], timestamps=TIMES[:1], num_gpu_blocks="4096"),
-                series([1], timestamps=TIMES[:1], num_gpu_blocks="4096"),
-            )
-        )
-        reader = FakeReader("vllm", {"num_kv_blocks_mean": raw})
-        output = self.collect(VLLMAdapter(reader))[("job_1", "rank_1")]
-        np.testing.assert_array_equal(output.features["num_kv_blocks_mean"], [4096, 8192])
-        np.testing.assert_array_equal(output.timestamps["num_kv_blocks_mean"], TIMES)
-
-    def test_kv_capacity_disagreement_is_not_an_invented_average(self):
-        raw = QueryResult(
-            (
-                series([1, 1], num_gpu_blocks="4096"),
-                series([1, 1], num_gpu_blocks="8192"),
-            )
-        )
-        reader = FakeReader("vllm", {"num_kv_blocks_mean": raw})
-        with self.assertRaisesRegex(MetricQueryError, "capacity disagreement"):
-            self.collect(VLLMAdapter(reader))
-
-    def test_zero_kv_capacity_is_preserved_and_unknown_capacity_is_absent(self):
-        for label in ("0", "None", None):
-            with self.subTest(label=label):
-                labels = {} if label is None else {"num_gpu_blocks": label}
-                raw = QueryResult((series([1], timestamps=TIMES[:1], **labels),))
-                reader = FakeReader("vllm", {"num_kv_blocks_mean": raw})
-                output = self.collect(VLLMAdapter(reader))[("job_1", "rank_1")]
-                if label == "0":
-                    np.testing.assert_array_equal(output.features["num_kv_blocks_mean"], [0])
-                    np.testing.assert_array_equal(
-                        output.timestamps["num_kv_blocks_mean"], TIMES[:1]
-                    )
-                else:
-                    self.assertEqual((output.features, output.timestamps), ({}, {}))
-                    self.assertTrue(output.warnings)
-
-    def test_kv_capacity_still_checks_identity_and_invalid_counts(self):
-        invalid = (
-            series([1, 1], num_gpu_blocks="-1"),
-            series([1, 1], num_gpu_blocks="3.5"),
-            series([1, 1], num_gpu_blocks="NaN"),
-            series([1, 1], num_gpu_blocks="4096", job="other_job"),
-            series([1, 1], num_gpu_blocks="None", job="other_job"),
-            series([1, 1], num_gpu_blocks="4096", source_id="unexpected"),
-            TimeSeries({"num_gpu_blocks": "4096"}, TIMES, np.ones(2)),
-        )
-        for raw in invalid:
-            with self.subTest(labels=raw.labels):
-                reader = FakeReader("vllm", {"num_kv_blocks_mean": QueryResult((raw,))})
-                with self.assertRaises(MetricQueryError):
-                    self.collect(VLLMAdapter(reader))
-
-    def test_kv_capacity_is_separated_by_job_and_rank(self):
-        class Reader:
-            def query_range(self, query, **kwargs):
-                if "vllm:cache_config_info" in query:
-                    return QueryResult(
-                        (
-                            series([1, 1], num_gpu_blocks="4096"),
-                            series([1, 1], job="job_2", num_gpu_blocks="8192"),
-                        )
-                    )
-                return QueryResult(())
-
-        outputs = self.collect(VLLMAdapter(Reader()), [context(), context(job="job_2")])
-        np.testing.assert_array_equal(
-            outputs[("job_1", "rank_1")].features["num_kv_blocks_mean"], [4096, 4096]
-        )
-        np.testing.assert_array_equal(
-            outputs[("job_2", "rank_1")].features["num_kv_blocks_mean"], [8192, 8192]
+        self.assertEqual(
+            load_plugins([vllm, dcgm]), {("engine", "vllm"): vllm, ("device", "dcgm"): dcgm}
         )
 
     def test_profiles_keep_existing_rank_aggregation_meanings(self):
