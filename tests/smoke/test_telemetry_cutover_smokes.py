@@ -248,4 +248,4 @@ def test_cutover_uses_saved_window_and_observed_ranks(
             start,
             end,
         )
-        assert conn.execute("SELECT * FROM plan_actions").fetchall() == []
+        assert conn.execute("SELECT * FROM plan_rank").fetchall() == []
