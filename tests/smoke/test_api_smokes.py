@@ -1,75 +1,131 @@
 """Smoke tests for Koi HTTP endpoints and job-submission schemas."""
 
+import os
 import unittest
-from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
+from psycopg import OperationalError
+from psycopg.errors import ForeignKeyViolation
 from pydantic import ValidationError
 from src.system.api.app import app
 from src.system.api.schemas import JobSubmission
 
 
 class ApiSmokeTests(unittest.TestCase):
-    """Verify process health and unimplemented endpoint responses."""
+    """Verify API health and job submission."""
 
     def setUp(self):
-        app.state.runner = None
         app.state.shutting_down = False
+        self.enterContext(patch.dict(os.environ, DATABASE_URL=""))
         self.client = self.enterContext(TestClient(app))
 
     def tearDown(self):
-        app.state.runner = None
         app.state.shutting_down = False
 
-    def test_health_without_runner_returns_503(self):
-        response = self.client.get("/health")
-
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.json(), {"status": "unhealthy"})
-
-    def test_health_with_running_process_returns_200(self):
-        app.state.runner = SimpleNamespace(returncode=None)
-
+    def test_health_returns_ok_without_runner(self):
         response = self.client.get("/health")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
 
-    def test_health_with_exited_process_returns_503(self):
-        for returncode in (0, 1, -15):
-            with self.subTest(returncode=returncode):
-                app.state.runner = SimpleNamespace(returncode=returncode)
+    def submit(self, kind="online", **fields):
+        intent = {"isl_token_avg": 200, "osl_token_avg": 100, **fields}
+        if kind == "online":
+            intent.setdefault("target_p99_ttft_ms", 500)
+            intent.setdefault("target_p99_tpot_ms", 50)
+        return self.client.post(
+            "/job",
+            json={
+                "kind": kind,
+                "spec": {
+                    "model_id": "test",
+                    "job_intent": intent,
+                    "kubernetes_labels": {"team": "research"},
+                },
+            },
+        )
 
-                response = self.client.get("/health")
+    def test_traffic_conflict_precedes_intent_field_validation(self):
+        app.state.pool = MagicMock()
+        response = self.submit(request_arrival_rate=0, max_concurrent_streaming=5, isl_token_avg=-1)
+        self.assertEqual(response.status_code, 422)
+        errors = response.json()["detail"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("mutually exclusive", errors[0]["msg"])
+        app.state.pool.connection.assert_not_called()
 
-                self.assertEqual(response.status_code, 503)
-                self.assertEqual(response.json(), {"status": "unhealthy"})
+    def test_job_insert(self):
+        app.state.pool = MagicMock()
+        execute = app.state.pool.connection.return_value.__enter__.return_value.execute
+        for kind, fields in [
+            ("online", {}),
+            ("online", {"request_arrival_rate": 10}),
+            ("online", {"max_concurrent_streaming": 5}),
+            ("online", {"request_arrival_rate": 3, "request_arrival_pattern": "Bursty",
+                        "peak_to_mean_ratio": 4}),
+            ("batch", {"deadline_hrs": 2, "total_token_budget": 5000}),
+        ]:
+            response = self.submit(kind, **fields)
+            self.assertEqual(response.status_code, 202, response.text)
+            statement, row = execute.call_args.args
+            self.assertIn("INSERT INTO jobs", statement.as_string())
+            self.assertEqual(response.json(), {"job_id": row["job_id"], "status": "queued"})
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(row["misc_kubernetes_labels"], ["team=research"])
+            self.assertEqual(
+                row["request_arrival_pattern"],
+                fields.get("request_arrival_pattern", "Poisson") if kind == "online" else None,
+            )
+            self.assertEqual(
+                row["peak_to_mean_ratio"],
+                fields.get("peak_to_mean_ratio", 1.0) if kind == "online" else None,
+            )
+            self.assertEqual(
+                row["max_concurrent_streaming"],
+                fields.get("max_concurrent_streaming") if fields else 10,
+            )
+            for key in (
+                "request_arrival_rate",
+                "deadline_hrs",
+                "total_token_budget",
+            ):
+                self.assertEqual(row[key], fields.get(key))
 
-    def test_health_reflects_process_exit(self):
-        process = SimpleNamespace(returncode=None)
-        app.state.runner = process
-        self.assertEqual(self.client.get("/health").status_code, 200)
+    def test_invalid_job_is_never_inserted(self):
+        app.state.pool = MagicMock()
+        for fields in [
+            {"request_arrival_rate": 1, "max_concurrent_streaming": 5},
+            {"max_concurrent_streaming": 5, "request_arrival_pattern": "Constant"},
+            {"max_concurrent_streaming": 1.5},
+            {"request_arrival_rate": 0},
+            {"request_arrival_rate": 1, "target_p99_ttft_ms": None},
+            {"request_arrival_rate": 1, "deadline_hrs": 2},
+            {"request_arrival_rate": 1, "isl_token_min": 300},
+            {"request_arrival_rate": 1, "multi_turn_ratio": 2},
+            {"kind": "batch", "deadline_hrs": 1},
+            {"kind": "batch", "deadline_hrs": 1, "total_token_budget": 2**63},
+            {
+                "kind": "batch",
+                "deadline_hrs": 1,
+                "total_token_budget": 1,
+                "request_arrival_rate": 1,
+            },
+        ]:
+            with self.subTest(fields=fields):
+                self.assertEqual(self.submit(**fields).status_code, 422)
+        app.state.pool.connection.assert_not_called()
 
-        process.returncode = 0
-
-        self.assertEqual(self.client.get("/health").status_code, 503)
-
-    def test_health_during_shutdown_returns_503(self):
-        app.state.runner = SimpleNamespace(returncode=None)
+    def test_job_errors(self):
+        app.state.pool = MagicMock()
+        execute = app.state.pool.connection.return_value.__enter__.return_value.execute
+        execute.side_effect = ForeignKeyViolation()
+        self.assertEqual(self.submit(request_arrival_rate=1).status_code, 422)
+        execute.side_effect = OperationalError()
+        self.assertEqual(self.submit(request_arrival_rate=1).status_code, 503)
         app.state.shutting_down = True
-
-        response = self.client.get("/health")
-
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.json(), {"status": "unhealthy"})
-
-    def test_job_returns_501_without_request_validation(self):
-        for payload in (None, {"kind": "online", "spec": {"model_id": "test"}}, {"invalid": True}):
-            with self.subTest(payload=payload):
-                response = self.client.post("/job", json=payload)
-
-                self.assertEqual(response.status_code, 501)
-                self.assertEqual(response.json(), {"detail": "Not implemented"})
+        self.assertEqual(self.submit(request_arrival_rate=1).status_code, 503)
+        self.assertEqual(execute.call_count, 2)
 
     def test_resource_map_returns_501(self):
         response = self.client.get("/resource_map")

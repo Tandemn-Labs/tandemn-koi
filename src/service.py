@@ -98,7 +98,6 @@ async def run_service(argv: list[str]) -> int:
             timeout_graceful_shutdown=HTTP_SHUTDOWN_TIMEOUT_SEC,
         )
     )
-    app.state.runner = None
     app.state.shutting_down = False
     shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -123,7 +122,6 @@ async def run_service(argv: list[str]) -> int:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-        app.state.runner = None
         for sig, handler in previous_handlers.items():
             loop.remove_signal_handler(sig)
             signal.signal(sig, handler)
@@ -138,7 +136,6 @@ async def run_service(argv: list[str]) -> int:
             *argv,
             start_new_session=True,
         )
-        app.state.runner = koi_loop_process
         log.info("started runner pid=%d", koi_loop_process.pid)
         koi_loop_exit_watcher = asyncio.create_task(koi_loop_process.wait())
         http_server_task = asyncio.create_task(server.serve())

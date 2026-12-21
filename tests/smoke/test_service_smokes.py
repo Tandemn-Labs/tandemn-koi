@@ -110,7 +110,6 @@ class ServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
             timeout_graceful_shutdown=service.HTTP_SHUTDOWN_TIMEOUT_SEC,
         )
         self.server_factory.assert_called_once()
-        self.assertIs(service.app.state.runner, self.process)
         self.process.finish(0)
         self.assertEqual(await asyncio.wait_for(self.task, timeout=2), 0)
 
@@ -132,7 +131,6 @@ class ServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(self.task, timeout=2), 7)
         self.assertTrue(self.server.should_exit)
         self.assertEqual(self.process.terminate_calls, 0)
-        self.assertIsNone(service.app.state.runner)
         self.spawn.assert_awaited_once()
 
     async def test_runner_signal_exit_maps_to_shell_status(self):
@@ -159,7 +157,7 @@ class ServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.process.terminate_calls, 1)
 
-    async def test_sigterm_marks_unhealthy_and_drains_runner(self):
+    async def test_sigterm_drains_runner_while_health_still_responds(self):
         previous_handler = signal.getsignal(signal.SIGTERM)
         await self.start_service()
         self.handlers[signal.SIGTERM]()
@@ -168,7 +166,7 @@ class ServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=service.app), base_url="http://koi"
         ) as client:
-            self.assertEqual((await client.get("/health")).status_code, 503)
+            self.assertEqual((await client.get("/health")).status_code, 200)
 
         self.assertEqual(await asyncio.wait_for(self.task, timeout=2), 0)
         self.assertEqual(self.process.terminate_calls, 1)
@@ -206,7 +204,6 @@ class ServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
 
         self.spawn.assert_awaited_once()
         self.assertFalse(self.server.started.is_set())
-        self.assertIsNone(service.app.state.runner)
 
     async def test_cancellation_still_cleans_up_runner(self):
         await self.start_service()
@@ -216,7 +213,6 @@ class ServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.process.terminate_calls, 1)
         self.assertTrue(self.server.should_exit)
-        self.assertIsNone(service.app.state.runner)
 
     async def test_uvicorn_startup_system_exit_is_contained(self):
         server = self.real_server_class(self.config.return_value)
