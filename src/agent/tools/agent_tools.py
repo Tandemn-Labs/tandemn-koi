@@ -125,7 +125,7 @@ from src.deployment_x import (
 )
 from src.system.infra.resource_map import JobPlanningView, placement_environment
 from src.validation import rank_configuration_error
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 # TODO (hetarth) : eventually agent will have access to telemetry as well, deferred
 

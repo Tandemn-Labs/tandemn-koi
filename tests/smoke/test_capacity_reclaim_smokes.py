@@ -237,7 +237,7 @@ class ReclaimFullFleetSmokeTests(unittest.TestCase):
 class ReclaimRankViewSmokeTests(unittest.TestCase):
     def test_reclaim_uses_maximum_and_observed_rank_phase(self):
         from resource_fixtures import observe, rank, resource_map, snapshot
-        from tdcp import resource_map_pb2
+        from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
         rm = resource_map()
         observe(rm, "busy", rank(tp=2, maximum=3, rank_id="r1"), chains=1)

@@ -12,7 +12,7 @@ from src.core.models import (
     RankPlanningView,
 )
 from src.system.infra.resource_map import GlobalPlanningSnapshot, JobPlanningView
-from tdcp import global_resource_map_pb2, resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import global_resource_map_pb2, resource_map_pb2
 
 
 def rank(

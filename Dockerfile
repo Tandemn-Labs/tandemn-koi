@@ -14,8 +14,6 @@ RUN apt-get update \
 WORKDIR /app/koi
 
 COPY pyproject.toml uv.lock ./
-COPY --from=tdcp pyproject.toml README.md /app/tdcp/
-COPY --from=tdcp src/ /app/tdcp/src/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-install-project

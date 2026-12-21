@@ -16,7 +16,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "scipy>=1.11.0",
     "sqlalchemy>=2.0",
-    "tdcp",
+    "tandemn-resource-map==0.0.1",
     "uvicorn>=0.32",
 ]
 
@@ -25,6 +25,8 @@ dev = [
     "ruff",
     "mypy",
     "pre-commit",
+    "types-grpcio",
+    "types-protobuf",
 ]
 
 [tool.ruff]
@@ -64,6 +66,3 @@ warn_unused_ignores = true
 no_implicit_optional = true
 strict_equality = true
 show_error_codes = true
-
-[tool.uv.sources]
-tdcp = { path = "../tdcp", editable = true }

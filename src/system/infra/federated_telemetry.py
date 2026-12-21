@@ -7,7 +7,7 @@ from math import isfinite
 
 from src.system.infra.metrics.base import MetricAdapter, MetricQueryError, RankKey, RankObservations
 from src.system.infra.resource_map import GlobalPlanningSnapshot
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 # Historical note: RM owns replica counts; the collector does not verify them.
 # TODO - A part of the telemetry bundle should also include

@@ -10,7 +10,7 @@ from src.system.infra.metrics.adapters.dcgm import DCGMAdapter
 from src.system.infra.metrics.adapters.sglang import SGLangAdapter
 from src.system.infra.metrics.adapters.vllm import VLLMAdapter
 from src.system.infra.metrics.base import MetricQueryError, QueryResult, TimeSeries, load_plugins
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 START = datetime(2026, 11, 19, 10, tzinfo=UTC)
 END = START + timedelta(seconds=30)

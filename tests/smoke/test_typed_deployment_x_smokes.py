@@ -11,7 +11,7 @@ from src.deployment_x import (
     build_deployment_x,
 )
 from src.system.api.schemas import JobSubmission
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 
 class TypedDeploymentXSmokeTests(unittest.TestCase):

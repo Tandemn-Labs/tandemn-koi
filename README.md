@@ -167,7 +167,10 @@ matching the Resource Map. Set `KOI_PROMETHEUS_BEARER_TOKEN` if the endpoint
 requires authentication. Koi writes fleet-wide rank evidence to `master_table`
 using the same `DATABASE_URL` as its planning inputs.
 
-For a container build, supply the TDCP checkout with `docker build --build-context tdcp=../tdcp .`.
+The Resource Map Python bindings come from PyPI (`tandemn-resource-map`); no
+local TDCP checkout is needed. Build the container with `docker build .`.
+Running planning ticks requires a TDCP release that includes `NodeType.zone`;
+the `0.0.1` wheel does not include that field yet.
 
 Koi does not submit plans or update committed placements. GitOps delivery is
 not wired yet.

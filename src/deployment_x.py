@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 from src.core.models import PLACEMENT_LAUNCH_FIELDS, Placement
 from src.system.api.schemas import JobEngineArguments, JobIntent, JobSpec, JobSubmission
