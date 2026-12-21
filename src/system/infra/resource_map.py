@@ -7,6 +7,7 @@ GlobalPlanningSnapshot holds those inputs for one tick.
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
@@ -31,13 +32,11 @@ class ResourceCapacityError(ValueError):
     """A valid pod layout exceeds the target's existing capacity."""
 
 
-_ACTIVE_PHASES = {
-    resource_map_pb2.WORKLOAD_PHASE_PENDING,
+_PENDING_PHASES = {
+    resource_map_pb2.WORKLOAD_PHASE_UNBOUND,
     resource_map_pb2.WORKLOAD_PHASE_STARTING,
-    resource_map_pb2.WORKLOAD_PHASE_RUNNING,
-    resource_map_pb2.WORKLOAD_PHASE_DEGRADED,
-    resource_map_pb2.WORKLOAD_PHASE_DRAINING,
 }
+_ACTIVE_PHASES = _PENDING_PHASES | {resource_map_pb2.WORKLOAD_PHASE_RUNNING}
 
 # TODO - Technically this should be a SHARED module in the python bindings that can be directly imported.
 # Better for maintainability.
@@ -297,24 +296,24 @@ class ResourceMapManager:
         # TODO: partial cluster loss and status-only evidence rows belong to the follow-up PR.
         for jid, phases in phases_by_job.items():
             view = jobs[jid]
-            if phases & {
-                resource_map_pb2.WORKLOAD_PHASE_RUNNING,
-                resource_map_pb2.WORKLOAD_PHASE_DEGRADED,
-                resource_map_pb2.WORKLOAD_PHASE_DRAINING,
-            }:
+            if resource_map_pb2.WORKLOAD_PHASE_RUNNING in phases:
                 view.job["status"] = "running"
-            elif phases & {
-                resource_map_pb2.WORKLOAD_PHASE_PENDING,
-                resource_map_pb2.WORKLOAD_PHASE_STARTING,
-            }:
+            # TODO (hetarth : I think UNBOUND should be in FAILED. Discuss.
+            elif phases & _PENDING_PHASES:
                 view.job["status"] = "pending"
             elif resource_map_pb2.WORKLOAD_PHASE_FAILED in phases:
                 view.job["status"] = "failed"
-            elif (
-                phases == {resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED}
-                and view.ranks
-                and all(entry.resource_state is not None for entry in view.ranks.values())
-            ):
+
+        reported_clusters = {
+            cluster.cluster.cluster_id for cluster in resource_map.cluster_resource_maps
+        }
+        for jid, view in jobs.items():
+            # Stored pending/running states come from earlier RM reconciliation.
+            if jid in observed_job_ids or view.job["status"] not in {"pending", "running"}:
+                continue
+            placement_clusters = {entry.placement.cluster_id for entry in view.ranks.values()}
+            # TDCP omits completed jobs; a timed-out cluster can also be absent from the view.
+            if placement_clusters and placement_clusters <= reported_clusters:
                 view.job["status"] = "finished"
         snapshot = GlobalPlanningSnapshot(
             tick, captured_at, resource_map, jobs, model_catalogs, hardware_catalog, failures
@@ -329,7 +328,7 @@ class ResourceMapManager:
         return snapshot
 
     def reconcile_job_statuses(self, snapshot: GlobalPlanningSnapshot) -> None:
-        """Persist only lifecycle states established by this tick's observed map."""
+        """Persist reported statuses and completion inferred in this tick's snapshot."""
         observed = {
             job.job_id
             for cluster in snapshot.resource_map.cluster_resource_maps
@@ -338,7 +337,11 @@ class ResourceMapManager:
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cursor:
             cursor.executemany(
                 "UPDATE jobs SET status = %s WHERE job_id = %s",
-                [(snapshot.job_intents[jid].job["status"], jid) for jid in sorted(observed)],
+                [
+                    (view.job["status"], jid)
+                    for jid, view in sorted(snapshot.job_intents.items())
+                    if jid in observed or view.job["status"] == "finished"
+                ],
             )
 
     def get_job_detail(self, job_id: str) -> JobPlanningView:
@@ -457,6 +460,14 @@ class ResourceMapManager:
         remaining = {}
         violations = []
         for cluster in resource_map.cluster_resource_maps:
+            bound_chain_ids = defaultdict(set)
+            for pool in cluster.capacity_pools:
+                for node in pool.node_types:
+                    for occupied in node.in_use:
+                        for allocation in occupied.allocations:
+                            bound_chain_ids[allocation.job_id, allocation.rank_id].add(
+                                allocation.chain_id
+                            )
             for pool in cluster.capacity_pools:
                 for node in pool.node_types:
                     target = (cluster.cluster.cluster_id, pool.id, node.id)
@@ -483,11 +494,12 @@ class ResourceMapManager:
                                 if p.pool_id == pool.id and p.node_type_id == node.id
                             ]
                             copies = future.get((job.job_id, rank.rank_id), 0)
-                            if rank.status.phase not in {
-                                resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED,
-                                resource_map_pb2.WORKLOAD_PHASE_FAILED,
-                            }:
-                                copies = max(copies, rank.max_chains - len(rank.chains))
+                            if rank.status.phase != resource_map_pb2.WORKLOAD_PHASE_FAILED:
+                                # An omitted draining chain still counts toward max_chains
+                                # while bound. Do not discount explicit RM reservations.
+                                committed_chains = {chain.chain_id for chain in rank.chains}
+                                committed_chains.update(bound_chain_ids[job.job_id, rank.rank_id])
+                                copies = max(copies, rank.max_chains - len(committed_chains))
                                 for chain in sorted(rank.chains, key=lambda c: c.chain_id):
                                     for index, requirement in requirements:
                                         if (

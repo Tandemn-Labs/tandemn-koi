@@ -1048,11 +1048,7 @@ class TickRunner:
             active_shapes[jid] = {}
             for entry in view.active_ranks():
                 if not any(
-                    chain.status.phase
-                    in {
-                        resource_map_pb2.WORKLOAD_PHASE_RUNNING,
-                        resource_map_pb2.WORKLOAD_PHASE_DEGRADED,
-                    }
+                    chain.status.phase == resource_map_pb2.WORKLOAD_PHASE_RUNNING
                     for chain in entry.resource_state.chains
                 ):
                     continue

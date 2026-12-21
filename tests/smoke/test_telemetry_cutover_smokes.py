@@ -114,7 +114,7 @@ def test_cutover_uses_saved_window_and_observed_ranks(
     rm = resource_map(clusters=("west", "east"))
     for job, cluster, rank_id, engine, phase in (
         ("job", "west", "shared", "vllm", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
-        ("job", "east", "sgl", "sglang", resource_map_pb2.WORKLOAD_PHASE_DEGRADED),
+        ("job", "east", "sgl", "sglang", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
         ("job", "east", "missing", "sglang", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
         ("job", "east", "failed", "sglang", resource_map_pb2.WORKLOAD_PHASE_FAILED),
         ("other", "east", "shared", "sglang", resource_map_pb2.WORKLOAD_PHASE_RUNNING),

@@ -331,7 +331,7 @@ def test_rank_identity_reuses_only_unchanged_current_deployment(frozen_inputs, u
         assert UUID(proposed.placement.rank_id).version == 4
 
 
-def test_retired_rank_id_is_not_reused_and_matching_is_one_to_one(frozen_inputs):
+def test_failed_rank_id_is_not_reused_and_matching_is_one_to_one(frozen_inputs):
     job = frozen_inputs.job_intents["job"]
     job.job["status"] = "running"
     committed = rank(rank_id="current")
@@ -342,7 +342,7 @@ def test_retired_rank_id_is_not_reused_and_matching_is_one_to_one(frozen_inputs)
     assert first.placement.rank_id == "current"
     assert second.placement.rank_id != "current"
     committed.resource_state = resource_map_pb2.RankState()
-    committed.resource_state.status.phase = resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED
+    committed.resource_state.status.phase = resource_map_pb2.WORKLOAD_PHASE_FAILED
     agent_tools._assign_deployment_rank_ids(action, frozen_inputs)
     assert all(entry.placement.rank_id != "current" for entry in action.ladder)
     previous_ids = {entry.placement.rank_id for entry in action.ladder}

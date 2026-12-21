@@ -325,8 +325,7 @@ class EigResourceSmokeTests(unittest.TestCase):
                 )
                 job.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
                 rank = job.ranks.add(rank_id="rank-0", min_chains=1, max_chains=5)
-                rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_DEGRADED
-                rank.runtime.parallelism.data = 7
+                rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
                 for _ in range(pod_count):
                     rank.pod_requirements.add(
                         pool_id="default", node_type_id="gpu", accelerator_count=2
@@ -334,10 +333,10 @@ class EigResourceSmokeTests(unittest.TestCase):
                 physical_occupancy = node_type.in_use.add()
                 for chain_index in range(chain_count):
                     chain = rank.chains.add(chain_id=f"chain-{chain_index}")
-                    chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                    chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
                     for pod_index in range(pod_count):
                         pod = chain.pods.add(pod_index=pod_index)
-                        pod.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                        pod.status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
                         if chain_index * pod_count + pod_index < bound_count:
                             physical_occupancy.allocations.add(
                                 job_id=job.job_id,
@@ -417,9 +416,9 @@ class EigResourceSmokeTests(unittest.TestCase):
                         pool_id="default", node_type_id="gpu", accelerator_count=count
                     )
                     chain = rank.chains.add(chain_id="chain-0")
-                    chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                    chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
                     pod = chain.pods.add(pod_index=0)
-                    pod.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+                    pod.status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
                     if index < len(allocated_counts):
                         node_type.in_use.add().allocations.add(
                             job_id=job.job_id,
@@ -457,6 +456,34 @@ class EigResourceSmokeTests(unittest.TestCase):
             resource_map_service_pb2.GetCurrGlobalRMRequest()
         )
 
+    def test_omitted_draining_chain_keeps_its_allocation_without_double_counting(self):
+        response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+        cluster = response.global_resource_map.cluster_resource_maps.add()
+        cluster.cluster.cluster_id = "aws"
+        node = cluster.capacity_pools.add(id="default").node_types.add(
+            id="gpu", accelerators_per_node=8, total_count=1
+        )
+        job = cluster.jobs.add(job_id="job")
+        rank = job.ranks.add(rank_id="rank", max_chains=1)
+        rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
+        rank.pod_requirements.add(pool_id="default", node_type_id="gpu", accelerator_count=8)
+        node.in_use.add().allocations.add(
+            job_id="job", rank_id="rank", chain_id="draining", accelerator_count=8
+        )
+        stub = Mock()
+        stub.GetCurrGlobalRM.return_value = response
+        manager = ResourceMapManager(resource_map_stub=stub)
+        manager.snapshot_resource_map(tick=1)
+        self.assertEqual(manager.schedulable_capacity_per_node("aws", "default", "gpu"), [0])
+
+        cluster.ClearField("jobs")
+        manager.snapshot_resource_map(tick=2)
+        self.assertEqual(manager.schedulable_capacity_per_node("aws", "default", "gpu"), [0])
+
+        node.ClearField("in_use")
+        manager.snapshot_resource_map(tick=3)
+        self.assertEqual(manager.schedulable_capacity_per_node("aws", "default", "gpu"), [8])
+
     def test_live_job_and_rank_views_span_clusters(self):
         response = resource_map_service_pb2.GetCurrGlobalRMResponse()
         for cluster_id in ("aws", "gcp"):
@@ -470,11 +497,11 @@ class EigResourceSmokeTests(unittest.TestCase):
             job = cluster.jobs.add(job_id="shared")
             job.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
             rank = job.ranks.add(rank_id=f"{cluster_id}-rank", min_chains=1, max_chains=3)
-            rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_DEGRADED
+            rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
             rank.pod_requirements.add(pool_id="default", node_type_id="gpu", accelerator_count=2)
             for chain_id, phase in (
                 ("chain-0", resource_map_pb2.WORKLOAD_PHASE_RUNNING),
-                ("chain-1", resource_map_pb2.WORKLOAD_PHASE_PENDING),
+                ("chain-1", resource_map_pb2.WORKLOAD_PHASE_UNBOUND),
             ):
                 chain = rank.chains.add(chain_id=chain_id)
                 chain.status.phase = phase
@@ -492,7 +519,7 @@ class EigResourceSmokeTests(unittest.TestCase):
                 additional_chains=1,
                 pod_requirements=rank.pod_requirements,
             )
-        aws, gcp = response.global_resource_map.cluster_resource_maps
+        aws = response.global_resource_map.cluster_resource_maps[0]
         aws.capacity_pools[0].node_types.add(
             id="l4-1", accelerator_model="L4", accelerators_per_node=1, total_count=4
         )
@@ -500,24 +527,17 @@ class EigResourceSmokeTests(unittest.TestCase):
             id="gpu", accelerators_per_node=8, total_count=1
         )
         spare_rank = aws.jobs[0].ranks.add(rank_id="spare-rank", min_chains=1, max_chains=1)
-        spare_rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+        spare_rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
         spare_rank.pod_requirements.add(pool_id="spare", node_type_id="gpu", accelerator_count=8)
         spare_chain = spare_rank.chains.add(chain_id="chain-0")
-        spare_chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
-        spare_chain.pods.add(pod_index=0).status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+        spare_chain.status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
+        spare_chain.pods.add(pod_index=0).status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
         for job_id, phase in (
-            ("pending", resource_map_pb2.WORKLOAD_PHASE_PENDING),
+            ("pending", resource_map_pb2.WORKLOAD_PHASE_UNBOUND),
             ("starting", resource_map_pb2.WORKLOAD_PHASE_STARTING),
-            ("degraded", resource_map_pb2.WORKLOAD_PHASE_DEGRADED),
-            ("draining", resource_map_pb2.WORKLOAD_PHASE_DRAINING),
-            ("finished", resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED),
             ("failed", resource_map_pb2.WORKLOAD_PHASE_FAILED),
         ):
             aws.jobs.add(job_id=job_id).status.phase = phase
-        finished = aws.jobs.add(job_id="partly-finished")
-        finished.status.phase = resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED
-        running = gcp.jobs.add(job_id="partly-finished")
-        running.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
         stub = Mock()
         stub.GetCurrGlobalRM.return_value = response
         manager = ResourceMapManager(resource_map_stub=stub)
@@ -526,7 +546,7 @@ class EigResourceSmokeTests(unittest.TestCase):
 
         self.assertEqual(
             manager.get_active_job_ids(),
-            ["shared", "pending", "starting", "degraded", "draining", "partly-finished"],
+            ["shared", "pending", "starting"],
         )
         self.assertEqual(manager.schedulable_capacity_per_node("aws", "default", "gpu"), [2, 8])
         self.assertEqual(
@@ -558,13 +578,13 @@ class EigResourceSmokeTests(unittest.TestCase):
             },
         )
         rank = manager.get_rank_state("shared", "gcp-rank")
-        self.assertEqual(rank.status.phase, resource_map_pb2.WORKLOAD_PHASE_DEGRADED)
+        self.assertEqual(rank.status.phase, resource_map_pb2.WORKLOAD_PHASE_RUNNING)
         self.assertEqual(rank.max_chains, 3)
         rank.Clear()
         chains = manager.get_rank_chains("shared", "gcp-rank")
         self.assertEqual([chain.chain_id for chain in chains], ["chain-0", "chain-1"])
-        self.assertEqual(chains[1].status.phase, resource_map_pb2.WORKLOAD_PHASE_PENDING)
-        self.assertEqual(chains[1].pods[0].status.phase, resource_map_pb2.WORKLOAD_PHASE_PENDING)
+        self.assertEqual(chains[1].status.phase, resource_map_pb2.WORKLOAD_PHASE_UNBOUND)
+        self.assertEqual(chains[1].pods[0].status.phase, resource_map_pb2.WORKLOAD_PHASE_UNBOUND)
         chains[1].Clear()
         self.assertEqual(manager.get_rank_chains("shared", "gcp-rank")[1].chain_id, "chain-1")
         with self.assertRaises(KeyError):
@@ -610,6 +630,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
         kinds = {
             "shared": "online",
             "starting": "online",
+            "unbound": "online",
             "waiting": "online",
             "batch": "batch",
             "failed": "online",
@@ -618,13 +639,14 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
         }
         running = resource_map_pb2.WORKLOAD_PHASE_RUNNING
         starting = resource_map_pb2.WORKLOAD_PHASE_STARTING
-        succeeded = resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED
+        unbound = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
         failed = resource_map_pb2.WORKLOAD_PHASE_FAILED
         rank_rows = [
             ("aws", "shared", "aws-rank", 3, running),
             ("gcp", "shared", "gcp-rank", 2, running),
             ("aws", "starting", "starting-rank", 2, starting),
-            ("aws", "batch", "batch-aws", 2, succeeded),
+            ("aws", "unbound", "unbound-rank", 1, unbound),
+            ("aws", "batch", "batch-aws", 2, running),
             ("gcp", "batch", "batch-gcp", 2, running),
             ("aws", "failed", "failed-rank", 1, failed),
         ]
@@ -652,13 +674,9 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             )
             job.status.phase = phase
             desired = maximum if kinds[job_id] == "batch" else 1
-            rank = job.ranks.add(
-                rank_id=rank_id, min_chains=desired, max_chains=maximum, desired_chains=desired
-            )
+            rank = job.ranks.add(rank_id=rank_id, min_chains=desired, max_chains=maximum)
             rank.status.phase = phase
-            rank.runtime.parallelism.tensor = 2
-            rank.runtime.parallelism.pipeline = 1
-            rank.runtime.parallelism.data = 7
+            rank.runtime.engine = "sglang"
             rank.pod_requirements.add(pool_id="default", node_type_id="gpu", accelerator_count=2)
             node_type = clusters[cluster_id].capacity_pools[0].node_types[0]
             for index in range(desired):
@@ -680,10 +698,6 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                     additional_chains=maximum - desired,
                     pod_requirements=rank.pod_requirements,
                 )
-        clusters["aws"].jobs.add(
-            job_id="unreported", workload_kind=resource_map_pb2.WORKLOAD_KIND_BATCH
-        ).status.phase = succeeded
-
         with self.pool.connection() as conn, conn.transaction():
             conn.execute(
                 "INSERT INTO model_architecture (model_id, num_attn_heads) VALUES ('model', 64)"
@@ -749,6 +763,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             {
                 "shared": "running",
                 "starting": "pending",
+                "unbound": "pending",
                 "waiting": "queued",
                 "batch": "running",
                 "failed": "failed",
@@ -776,7 +791,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             ),
         )
         self.assertEqual(manager.get_placement("batch", "batch-gcp").min_chains, 2)
-        self.assertEqual(shared.ranks["aws-rank"].resource_state.runtime.parallelism.data, 7)
+        self.assertEqual(shared.ranks["aws-rank"].resource_state.runtime.engine, "sglang")
         intent = shared.ranks["aws-rank"].placement
         self.assertEqual((intent.min_chains, intent.max_chains), (2, 3))
         self.assertEqual(intent.engine_name, "vllm")
@@ -827,25 +842,38 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             resource_map_service_pb2.GetCurrGlobalRMRequest()
         )
 
-        batch = next(job for job in clusters["gcp"].jobs if job.job_id == "batch")
-        batch.status.phase = succeeded
-        batch.ranks[0].status.phase = succeeded
-        for chain in batch.ranks[0].chains:
-            chain.status.phase = succeeded
-            for pod in chain.pods:
-                pod.status.phase = succeeded
-        clusters["gcp"].logical_counter += 1
-        response.global_resource_map.vector_clock["gcp"] = clusters["gcp"].logical_counter
+        manager.reconcile_job_statuses(repeated)
+        for cluster in clusters.values():
+            index = next(i for i, job in enumerate(cluster.jobs) if job.job_id == "batch")
+            del cluster.jobs[index]
+            cluster.logical_counter += 1
+            response.global_resource_map.vector_clock[cluster.cluster.cluster_id] = (
+                cluster.logical_counter
+            )
+
+        partial_response = resource_map_service_pb2.GetCurrGlobalRMResponse()
+        partial_response.global_resource_map.cluster_resource_maps.add().CopyFrom(clusters["aws"])
+        partial_response.global_resource_map.vector_clock["aws"] = clusters["aws"].logical_counter
+        stub.GetCurrGlobalRM.return_value = partial_response
         manager.snapshot_resource_map(tick=43)
         with self.assertRaisesRegex(RuntimeError, "planning inputs"):
             manager.get_job_detail("shared")
-        completed = manager.snapshot_resource_state(tick=43)
+        partial = manager.snapshot_resource_state(tick=43)
+        self.assertEqual(partial.job_intents["batch"].job["status"], "running")
+        manager.reconcile_job_statuses(partial)
+
+        # Test completion after a restart: S2's persisted status tracks prior observation.
+        stub.GetCurrGlobalRM.return_value = response
+        manager = ResourceMapManager(pool=self.pool, resource_map_stub=stub)
+        manager.snapshot_resource_map(tick=44)
+        completed = manager.snapshot_resource_state(tick=44)
         self.assertEqual(completed.job_intents["batch"].job["status"], "finished")
+        self.assertNotIn("batch", {view.job["job_id"] for view in completed.active_jobs()})
         self.assertEqual(
             completed.model_catalogs["model"]["engine_defaults"]["vllm"]["max_num_seq"][0]["value"],
             256,
         )
-        self.assertEqual(stub.GetCurrGlobalRM.call_count, 2)
+        self.assertEqual(stub.GetCurrGlobalRM.call_count, 3)
         manager.reconcile_job_statuses(completed)
         with self.pool.connection() as conn:
             statuses = {
@@ -854,6 +882,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             }
         self.assertEqual(statuses["shared"], "running")
         self.assertEqual(statuses["starting"], "pending")
+        self.assertEqual(statuses["unbound"], "pending")
         self.assertEqual(statuses["batch"], "finished")
         self.assertEqual(statuses["waiting"], "queued")
         self.assertEqual(statuses["failed"], "failed")

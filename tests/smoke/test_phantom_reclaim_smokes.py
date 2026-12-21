@@ -4,9 +4,18 @@ import pytest
 from resource_fixtures import observe, rank, resource_map, snapshot
 from src.core.models import target_key
 from src.system.infra.resource_map import ResourceMapManager
+from tdcp import resource_map_pb2
 
 
-@pytest.mark.parametrize("chains,bound,phase", [(0, 0, 1), (1, 0, 2), (1, 1, 3), (3, 2, 4)])
+@pytest.mark.parametrize(
+    "chains,bound,phase",
+    [
+        (0, 0, resource_map_pb2.WORKLOAD_PHASE_UNBOUND),
+        (1, 0, resource_map_pb2.WORKLOAD_PHASE_STARTING),
+        (1, 1, resource_map_pb2.WORKLOAD_PHASE_RUNNING),
+        (3, 2, resource_map_pb2.WORKLOAD_PHASE_RUNNING),
+    ],
+)
 @pytest.mark.parametrize("health", [{}, {"avg_util": 0.0}, {"telemetry_complete": False}])
 def test_maximum_commitment_survives_missing_or_idle_telemetry(chains, bound, phase, health):
     rm = resource_map(width=8, count=2)

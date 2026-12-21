@@ -98,12 +98,9 @@ def observe(
         rank_id=proposed.placement.rank_id,
         min_chains=proposed.placement.min_chains,
         max_chains=proposed.placement.max_chains,
-        desired_chains=chains,
     )
     state.status.phase = phase
     state.runtime.engine = "vllm"
-    state.runtime.parallelism.tensor = proposed.placement.tensor_parallelism
-    state.runtime.parallelism.pipeline = proposed.placement.pipeline_parallelism
     for _ in range(proposed.placement.pipeline_parallelism):
         state.pod_requirements.add(
             pool_id=proposed.placement.pool_id,
