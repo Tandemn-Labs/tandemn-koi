@@ -20,7 +20,11 @@ from src.agent.exploration.eig import aggregate_cluster_eig, compute_eig
 from src.core.models import Edge, EdgeMetadata, Mechanism, MechanismMetadata, Node, Placement
 from src.system.db.postgres import postgres_pool
 from src.system.infra.resource_map import ResourceMapManager
-from tdcp import global_resource_map_pb2, resource_map_pb2, resource_map_service_pb2
+from tandemn.resourcemap.v1alpha1 import (
+    global_resource_map_pb2,
+    resource_map_pb2,
+    resource_map_service_pb2,
+)
 
 
 @dataclass

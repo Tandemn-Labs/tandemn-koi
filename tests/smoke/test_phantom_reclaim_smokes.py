@@ -4,7 +4,7 @@ import pytest
 from resource_fixtures import observe, rank, resource_map, snapshot
 from src.core.models import target_key
 from src.system.infra.resource_map import ResourceMapManager
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 
 @pytest.mark.parametrize(

@@ -15,7 +15,11 @@ import psycopg
 import pytest
 from resource_fixtures import observe, rank, resource_map
 from src.orchestrator import fsm_states, runner
-from tdcp import resource_map_pb2, resource_map_service_pb2, resource_map_service_pb2_grpc
+from tandemn.resourcemap.v1alpha1 import (
+    resource_map_pb2,
+    resource_map_service_pb2,
+    resource_map_service_pb2_grpc,
+)
 from test_migration_smokes import migration_database
 
 __all__ = ["migration_database"]

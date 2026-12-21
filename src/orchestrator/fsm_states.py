@@ -99,7 +99,7 @@ from src.deployment_x import (
 )
 from src.system.infra.metrics.base import RankKey, RankObservations
 from src.system.infra.resource_map import placement_environment
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 log = logging.getLogger("koi.fsm")
 

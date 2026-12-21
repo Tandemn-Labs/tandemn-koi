@@ -40,7 +40,7 @@ from src.system.infra.metrics.backends.prometheus import PrometheusReader
 from src.system.infra.metrics.base import load_plugins
 from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator
-from tdcp import resource_map_service_pb2_grpc
+from tandemn.resourcemap.v1alpha1 import resource_map_service_pb2_grpc
 
 log = logging.getLogger("koi.runner")
 

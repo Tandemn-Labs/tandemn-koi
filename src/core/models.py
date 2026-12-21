@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import numpy as np
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 if TYPE_CHECKING:
     # think of TYPE_CHECKING as saying “this import is for mypy, not for running Koi.”

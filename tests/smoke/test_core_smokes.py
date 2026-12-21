@@ -24,7 +24,7 @@ from src.core.models import (
     deployment_ladder_identity,
     deployment_rank_identity,
 )
-from tdcp import resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 
 def test_deployment_identity_includes_resolved_launch_settings():

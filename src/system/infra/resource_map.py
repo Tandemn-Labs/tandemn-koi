@@ -22,7 +22,11 @@ from src.core.models import (
     RankPlanningView,
     target_key,
 )
-from tdcp import global_resource_map_pb2, resource_map_pb2, resource_map_service_pb2
+from tandemn.resourcemap.v1alpha1 import (
+    global_resource_map_pb2,
+    resource_map_pb2,
+    resource_map_service_pb2,
+)
 
 RANK_FAILURE_HISTORY_TICKS = 3
 Target = tuple[str, str, str]
