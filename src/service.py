@@ -9,6 +9,7 @@ import signal
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
+from pathlib import Path
 
 import uvicorn
 
@@ -172,12 +173,33 @@ async def run_service(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Start the service and forward arguments to the runner."""
+    """Apply migrations or start the service and forward runner arguments."""
+    args = sys.argv[1:] if argv is None else argv
+    if "--migrate" in args:
+        if args != ["--migrate"]:
+            raise SystemExit("--migrate must be used on its own")
+        if not os.environ.get("DATABASE_URL"):
+            raise SystemExit("DATABASE_URL is required for --migrate")
+        migrations = Path(__file__).resolve().parents[1] / "db" / "migrations"
+        os.execvp(
+            "dbmate",
+            [
+                "dbmate",
+                "--wait",
+                "--migration-lock",
+                "--no-dump-schema",
+                "--migrations-dir",
+                str(migrations),
+                "migrate",
+                "--strict",
+            ],
+        )
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    return asyncio.run(run_service(sys.argv[1:] if argv is None else argv))
+    return asyncio.run(run_service(args))
 
 
 if __name__ == "__main__":
