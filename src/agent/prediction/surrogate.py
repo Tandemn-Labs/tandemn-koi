@@ -579,7 +579,7 @@ class SurrogatePrediction:
             )
             if raw_traffic_mode is None and request_arrival_rate is not None and has_concurrency:
                 raise ValueError("online job requires explicit _traffic_mode")
-            traffic_mode = str(raw_traffic_mode or "request_rate")
+            traffic_mode = str(raw_traffic_mode or ("concurrency" if has_concurrency else "request_rate"))
             if traffic_mode not in {"request_rate", "concurrency"}:
                 raise ValueError("online job requires explicit _traffic_mode")
 

@@ -325,6 +325,13 @@ class PredictionSmokeTests(unittest.TestCase):
         self.assertEqual(default["turns_per_session"], 2)
         self.assertEqual(noninteger["turns_per_session"], 3)
 
+    def test_concurrency_only_job_infers_replay_mode(self):
+        controls = SurrogatePrediction(objective="online")._build_simulator_controls(
+            objective="online", job_config={}, job_features={},
+            direct_x_values={"max_concurrent_streaming": 5},
+        )
+        self.assertEqual(controls["replay_concurrency"], 5)
+
     def test_online_concurrency_mode_uses_replay_concurrency(self):
         controls = SurrogatePrediction(objective="online")._build_simulator_controls(
             objective="online",
