@@ -843,11 +843,7 @@ def _assign_deployment_rank_ids(action: PlanAction, snapshot) -> None:
             entry.placement
             for entry in job.ranks.values()
             if entry.resource_state is None
-            or entry.resource_state.status.phase
-            not in {
-                resource_map_pb2.WORKLOAD_PHASE_SUCCEEDED,
-                resource_map_pb2.WORKLOAD_PHASE_FAILED,
-            }
+            or entry.resource_state.status.phase != resource_map_pb2.WORKLOAD_PHASE_FAILED
         ]
     PlanAction.assign_rank_ids(action.job_id, action.ladder, current=current)
 

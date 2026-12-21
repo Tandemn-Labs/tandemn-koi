@@ -9,11 +9,6 @@ from src.system.infra.metrics.base import MetricAdapter, MetricQueryError, RankK
 from src.system.infra.resource_map import GlobalPlanningSnapshot
 from tdcp import resource_map_pb2
 
-_SERVING_PHASES = {
-    resource_map_pb2.WORKLOAD_PHASE_RUNNING,
-    resource_map_pb2.WORKLOAD_PHASE_DEGRADED,
-}
-
 # Historical note: RM owns replica counts; the collector does not verify them.
 # TODO - A part of the telemetry bundle should also include
 # expected replica count, given that we have that in the existing
@@ -57,7 +52,8 @@ class FederatedTelemetry:
             for rank_id, view in job.ranks.items():
                 rank = view.resource_state
                 if rank is None or not any(
-                    chain.status.phase in _SERVING_PHASES for chain in rank.chains
+                    chain.status.phase == resource_map_pb2.WORKLOAD_PHASE_RUNNING
+                    for chain in rank.chains
                 ):
                     continue
                 key = (job_id, rank_id)

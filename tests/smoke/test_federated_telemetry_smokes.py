@@ -21,18 +21,19 @@ def test_collector_routes_frozen_serving_ranks_and_keeps_only_window_samples():
     observe(rm, "job_a", rank(cluster="west", rank_id="same"))
     observe(rm, "job_b", rank(cluster="west", rank_id="same"))
     observe(rm, "job_a", rank(cluster="east", rank_id="empty"))
-    degraded = observe(rm, "job_a", rank(cluster="east", rank_id="sgl"))
-    degraded.runtime.engine = "sglang"
-    degraded.chains[0].status.phase = resource_map_pb2.WORKLOAD_PHASE_DEGRADED
+    observe(rm, "job_a", rank(cluster="east", rank_id="sgl")).runtime.engine = "sglang"
     pending = observe(rm, "job_a", rank(cluster="east", rank_id="pending"))
-    pending.chains[0].status.phase = resource_map_pb2.WORKLOAD_PHASE_PENDING
+    pending.chains[0].status.phase = resource_map_pb2.WORKLOAD_PHASE_UNBOUND
+    draining = observe(rm, "job_a", rank(cluster="east", rank_id="draining"))
+    draining.ClearField("chains")
     frozen = snapshot({"job_a": {"target_p99_ttft_ms": 200}, "job_b": {}}, rm=rm)
     frozen.job_intents["job_a"].ranks["placement_only"] = rank(rank_id="placement_only")
     before = deepcopy(frozen)
 
     def query_range(query, *, start, end, step_seconds):
         assert (start, end, step_seconds) == (START, END, 15)
-        assert 'rank_id="pending"' not in query and 'rank_id="placement_only"' not in query
+        for rank_id in ("pending", "placement_only", "draining"):
+            assert f'rank_id="{rank_id}"' not in query
         times = np.array([start.timestamp(), end.timestamp()])
         if "vllm:generation_tokens_total" in query and 'cluster_id="west"' in query:
             return QueryResult(
