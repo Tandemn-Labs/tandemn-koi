@@ -3,7 +3,7 @@ from unittest.mock import patch
 import pytest
 from resource_fixtures import rank, resource_map, snapshot
 from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import agent_tools
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.core.models import ActionType, Plan, PlanAction
 from src.deployment_x import materialize_launch_config
 from src.system.infra.resource_map import ResourceMapManager

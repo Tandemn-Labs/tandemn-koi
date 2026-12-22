@@ -167,6 +167,9 @@ def test_prediction_reader_uses_saved_lineage_even_when_s2_did_not_compare(pool)
             ]
         )
 
+    # The reader is strictly as-of. A coarse local clock can still equal the
+    # fifth transaction timestamp, leaving only four independent deployments.
+    latest = store.get_rows_for_job("job", limit=1)[0].evidence_available_timestamp_utc
     result = calibrate_prediction(
         {METRIC: 100.0},
         {},
@@ -175,7 +178,7 @@ def test_prediction_reader_uses_saved_lineage_even_when_s2_did_not_compare(pool)
         EvidenceService(pool),
         "test-v1",
         scenario="peak",
-        as_of_timestamp_utc=datetime.now(UTC).timestamp(),
+        as_of_timestamp_utc=latest + 1e-6,
     )
     assert result.status == "learned"
     assert result.y_hat[METRIC] > 100.0

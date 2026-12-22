@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 from resource_fixtures import rank, snapshot
 from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import agent_tools
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.core.models import ActionType, Plan, PlanAction
 from src.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
 from src.orchestrator.fsm_states import TickContext, TickRunner

@@ -28,7 +28,7 @@ from src.agent.prediction.tchebycheff import (
     compute_tchebycheff,
     compute_tchebycheff_dro,
 )
-from src.agent.tools.agent_tools import _rank_prediction_payload
+from src.agent.tools.legacy_agent_tools import _rank_prediction_payload
 
 
 class MockCandidateGraph:
@@ -327,7 +327,9 @@ class PredictionSmokeTests(unittest.TestCase):
 
     def test_concurrency_only_job_infers_replay_mode(self):
         controls = SurrogatePrediction(objective="online")._build_simulator_controls(
-            objective="online", job_config={}, job_features={},
+            objective="online",
+            job_config={},
+            job_features={},
             direct_x_values={"max_concurrent_streaming": 5},
         )
         self.assertEqual(controls["replay_concurrency"], 5)

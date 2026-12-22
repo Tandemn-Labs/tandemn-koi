@@ -323,7 +323,7 @@ def capture_snapshot(*, pending=None, active=()):
 @contextmanager
 def live_resources(resources, specs, candidates=()):
     """Bind real frozen capacity while a test supplies only scores and priorities."""
-    from src.agent.tools import agent_tools
+    from src.agent.tools import legacy_agent_tools as agent_tools
     from src.system.infra.resource_map import ResourceMapManager
 
     try:

@@ -209,6 +209,15 @@ class EvidenceService:
             by_time=True,
         )
 
+    def get_planning_rows(self, tick: int, cutoff: float, limit: int) -> list[EvidenceRow]:
+        """Pin one bounded S4 view including failures and status-only observations."""
+        return self._rows(
+            sql.SQL("tick <= %s AND created_at < %s"),
+            (tick, datetime.fromtimestamp(cutoff, UTC)),
+            limit=limit,
+            by_time=True,
+        )
+
     def get_rows_for_edge(
         self, edge_id: str, *, before_tick: int | None = None
     ) -> list[EvidenceRow]:

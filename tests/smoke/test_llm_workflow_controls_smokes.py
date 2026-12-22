@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 
 from resource_fixtures import capture_snapshot
 from resource_fixtures import rank as planned_rank
-from src.agent.agent import AgentTrace, KoiAgentHarness, RLMRuntime, SpecialistRunner
 from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import agent_tools
+from src.agent.legacy_agent import AgentTrace, KoiAgentHarness, RLMRuntime, SpecialistRunner
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.core.models import ActionType, Plan, PlanAction, RankPlanningView
 from src.orchestrator import debug_logging, runner
 from src.orchestrator.debug_logging import DebugLogger
@@ -508,6 +508,8 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
                 [
                     "--api-key",
                     "test-key",
+                    "--planner",
+                    "legacy",
                     "--surrogate-call-budget",
                     "17",
                     "--prometheus-url",
@@ -739,7 +741,7 @@ class LLMWorkflowControlsSmokeTests(unittest.TestCase):
 
     def test_run_manifest_is_non_secret_and_records_budget_and_revision(self):
         with patch.dict(os.environ, {}, clear=True):
-            args = runner.parse_args(["--api-key", "do-not-log"])
+            args = runner.parse_args(["--planner", "legacy", "--api-key", "do-not-log"])
         budget_status = {"limit": 100, "calls_executed": 0, "remaining": 100}
         admission_status = {
             "mode": "off",

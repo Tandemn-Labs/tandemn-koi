@@ -5,9 +5,9 @@ from unittest.mock import Mock, patch
 from resource_fixtures import option_snapshot
 from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
-from src.agent.agent import KoiAgentHarness, PlanMaterializationError, SpecialistRunner
 from src.agent.core.mechanism_registry import MechanismRegistry
-from src.agent.tools import agent_tools
+from src.agent.legacy_agent import KoiAgentHarness, PlanMaterializationError, SpecialistRunner
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.core.models import Mechanism, Plan, PlanAction, RankPlanningView, target_key
 from src.system.infra.resource_map import ResourceMapManager
 

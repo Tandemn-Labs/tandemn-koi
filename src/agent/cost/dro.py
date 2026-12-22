@@ -286,6 +286,10 @@ class DRO:
 
     # RESIDUAL HISTORY
 
+    def residual_snapshot(self) -> dict[str, list[float]]:
+        """Copy the observations used by the point-in-time scorer, oldest first."""
+        return {name: list(buffer) for name, buffer in self._residuals_per_dim.items()}
+
     def restore_residual_history(self, history: dict[str, list[float]]) -> None:
         self._residuals_per_dim = {
             name: deque(values, maxlen=self.residual_capacity) for name, values in history.items()

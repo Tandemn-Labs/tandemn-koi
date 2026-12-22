@@ -13,7 +13,7 @@ from src.agent.prediction.surrogate import (
     SurrogateMemoryNoFit,
     SurrogateUnsupportedConfig,
 )
-from src.agent.tools import agent_tools
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.core.models import (
     Edge,
     EdgeMetadata,

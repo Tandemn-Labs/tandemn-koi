@@ -10,7 +10,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from src.agent.tools import agent_tools
+from src.agent.planning.decision import FleetPlan
+from src.agent.tools import legacy_agent_tools as agent_tools
 
 RAW_STATE_FIELDS = {
     "S0_ENTER_TICK": ("cluster_snapshot", "deployment_reconciliation"),
@@ -74,6 +75,10 @@ class DebugLogger:
             if errors:
                 self.write_event("llm_errors", {"calls": errors}, tick=getattr(ctx, "tick", None))
         if self.trace == "all":
+            decision = getattr(ctx, "validated_plan", None)
+            if isinstance(decision, FleetPlan):
+                # The compact state preview may truncate ranks. Preserve the complete handoff.
+                self.write_event("fleet_target", decision.to_dict(), tick=decision.tick)
             self.write_event(
                 "llm_calls",
                 {"calls": list(getattr(llm, "calls", []) or [])},
@@ -123,16 +128,23 @@ class DebugLogger:
 
     def _tick_summary(self, ctx: Any) -> dict[str, Any]:
         """Return the compact tick outcome payload."""
+        candidate = getattr(ctx, "candidate_plan", None)
+        budget = (
+            candidate.budget
+            if isinstance(candidate, FleetPlan)
+            else agent_tools.get_surrogate_budget_status()
+        )
         summary: dict[str, Any] = {
             "states": [state.value for state in getattr(ctx, "state_history", [])],
             "evidence_rows": len(getattr(ctx, "evidence_rows", []) or []),
             "deploy_acks": getattr(ctx, "deploy_acks", []),
+            "planning_failure": getattr(ctx, "planning_failure", []),
             "deployment_reconciliation": _compact(
                 getattr(ctx, "deployment_reconciliation", []), "no-llm"
             ),
             "error": repr(getattr(ctx, "error", None)) if getattr(ctx, "error", None) else None,
             "state_durations_ms": getattr(ctx, "state_durations_ms", {}) or {},
-            "surrogate_budget": _compact(agent_tools.get_surrogate_budget_status(), "no-llm"),
+            "surrogate_budget": _compact(budget, "no-llm"),
             "active_health": _compact(getattr(ctx, "active_health", {}) or {}, "no-llm"),
         }
         if self.trace == "all":
@@ -151,6 +163,13 @@ class DebugLogger:
             "elapsed_sec": round(sum(float(call.get("elapsed_sec", 0.0)) for call in calls), 3),
             "failed_call_count": sum(1 for call in calls if call.get("error")),
         }
+        usage = [call["usage"] for call in calls if call.get("usage")]
+        if usage:
+            summary["reported_tokens"] = {
+                name: sum(record.get(name, 0) for record in usage)
+                for name in ("prompt_tokens", "completion_tokens", "total_tokens")
+            }
+            summary["calls_with_usage"] = len(usage)
         if include_responses:
             summary["responses"] = [_preview(call.get("response", "")) for call in calls]
         return summary
@@ -184,11 +203,21 @@ def _plan_summary(plan: Any) -> dict[str, Any] | None:
                 "rationale": getattr(action, "rationale", None),
             }
         )
-    return {
+    summary = {
         "action_count": len(actions),
         "actions": actions,
         "tick_rationale": getattr(plan, "tick_rationale", None),
     }
+    if isinstance(plan, FleetPlan):
+        summary.update(
+            score=plan.score.get("aggregate_sigma"),
+            exposure=plan.exposure,
+            cluster_rank_counts={
+                cid: len(manifest["spec"]["ranks"]) for cid, manifest in plan.cluster_plans.items()
+            },
+            operator_blockers=plan.operator_blockers,
+        )
+    return summary
 
 
 def _surrogate_summary(trace: dict[str, Any]) -> dict[str, Any]:
