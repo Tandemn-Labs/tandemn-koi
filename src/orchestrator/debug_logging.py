@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from src.agent.planning.decision import FleetPlan
-from src.agent.tools import legacy_agent_tools as agent_tools
 
 RAW_STATE_FIELDS = {
     "S0_ENTER_TICK": ("cluster_snapshot", "deployment_reconciliation"),
@@ -128,12 +127,8 @@ class DebugLogger:
 
     def _tick_summary(self, ctx: Any) -> dict[str, Any]:
         """Return the compact tick outcome payload."""
-        candidate = getattr(ctx, "candidate_plan", None)
-        budget = (
-            candidate.budget
-            if isinstance(candidate, FleetPlan)
-            else agent_tools.get_surrogate_budget_status()
-        )
+        plan = getattr(ctx, "candidate_plan", None) or getattr(ctx, "validated_plan", None)
+        budget = plan.budget if isinstance(plan, FleetPlan) else {}
         summary: dict[str, Any] = {
             "states": [state.value for state in getattr(ctx, "state_history", [])],
             "evidence_rows": len(getattr(ctx, "evidence_rows", []) or []),

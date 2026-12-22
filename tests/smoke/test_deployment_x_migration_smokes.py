@@ -1,55 +1,42 @@
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import UUID
 
 import pytest
-from resource_fixtures import rank, snapshot
-from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import legacy_agent_tools as agent_tools
-from src.core.models import ActionType, Plan, PlanAction
+from planner_fixtures import TARGET, PointPredictor, session_factory
+from resource_fixtures import rank, resource_map, snapshot
+from src.agent.planning.decision import identify_ranks
+from src.agent.planning.evaluation import TPS, features_for
+from src.agent.tools.agent_tools import ToolRegistry
+from src.core.models import ActionType, PlanAction
 from src.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
 from src.orchestrator.fsm_states import TickContext, TickRunner
-from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2
+
+__all__ = ["session_factory"]
 
 
 @pytest.fixture
 def frozen_inputs():
-    snap = snapshot({"job": {"request_arrival_rate": 100.0, "total_token_budget": 1000}})
-    with patch.multiple(
-        agent_tools._CTX,
-        cluster_snapshot=snap,
-        resource_map=ResourceMapManager(),
-        candidate_graph=object(),
-        dro=SimpleNamespace(compute_dro_band=lambda y: {}),
-        surrogate=object(),
-    ):
-        yield snap
+    return snapshot(
+        {"job": {"request_arrival_rate": 100.0, "total_token_budget": 1000}},
+        rm=resource_map(count=3),
+    )
 
 
-def prediction(config, features, **kwargs):
-    return {
-        "y_hat": {
-            "throughput_token_per_sec": config["tp"] * config["dp"] * 100.0,
-            "p99_ttft_ms": 10.0,
-            "p99_tpot_ms": 1.0,
-        },
-        "v_hat": {},
-        "prediction_semantics": {"basis": "aic_direct_point"},
-    }
+def prediction(*, job_config, **kwargs):
+    return {TPS: job_config["tp"] * job_config["dp"] * 100.0}, {}, {}
 
 
 def test_payload_exports_resolved_placement_without_fetching_defaults(frozen_inputs):
     proposed = rank(rank_traffic_share=0.4, max_num_seq=17)
     before = deepcopy(proposed.placement)
     with patch.object(frozen_inputs, "model_catalog", side_effect=AssertionError("defaults")):
-        payload = agent_tools._rank_prediction_payload(proposed, job_id="job")
-    assert payload["job_config"]["max_num_seq"] == 17
-    assert payload["job_config"]["request_arrival_rate"] == 40.0
-    assert payload["job_features"] == {}
+        config = features_for(frozen_inputs, "job", proposed.placement)
+    assert config["max_num_seq"] == 17
+    assert config["request_arrival_rate"] == 40.0
     assert proposed.placement == before
 
 
@@ -73,44 +60,46 @@ def test_materialization_uses_authoritative_sources_and_preserves_resolved_scala
     )
 
 
-def test_public_prediction_uses_the_captured_job_and_selected_target(frozen_inputs):
+def test_public_prediction_uses_the_captured_job_and_selected_target(
+    frozen_inputs, session_factory
+):
     before = deepcopy(frozen_inputs)
-    with patch.object(agent_tools, "_predict_outcome_core", side_effect=prediction) as predict:
-        agent_tools.predict_outcome(rank(tp=2).to_dict(), job_id="job", env=["wrong"] * 5)
-    config, features = predict.call_args.args
+    predictor = PointPredictor()
+    session = session_factory(frozen_inputs, predictor)
+    ref, _ = session.propose("job", [{"target": TARGET, "tp": 2}], "agent")
+    ToolRegistry(session).predict_many([ref])
+    config = predictor.calls[0]["job_config"]
     assert config["model_id"] == "model"
     assert config["gpu_type"] == "H100"
     assert config["request_arrival_rate"] == 100.0
     assert config["max_num_seq"] == 128
-    assert features == {}
+    assert predictor.calls[0]["job_features"] == {"_traffic_mode": "request_rate"}
     assert frozen_inputs == before
 
 
-def test_missing_catalogs_reach_the_surrogate_with_partial_x(frozen_inputs):
+def test_missing_catalogs_preserve_partial_x_for_an_existing_placement(frozen_inputs):
     frozen_inputs.model_catalogs = {}
     frozen_inputs.hardware_catalog = {}
-    with (
-        patch.object(frozen_inputs, "model_catalog", side_effect=AssertionError("missing catalog")),
-        patch.object(agent_tools, "_predict_outcome_core", side_effect=prediction) as predict,
+    with patch.object(
+        frozen_inputs, "model_catalog", side_effect=AssertionError("missing catalog")
     ):
-        agent_tools.predict_outcome(rank().to_dict(), job_id="job")
-    config = predict.call_args.args[0]
+        config = features_for(frozen_inputs, "job", rank().placement)
     assert config["request_arrival_rate"] == 100.0
     assert config["gpu_type"] == "H100"
     assert "gpu_mem_gb" not in config
     assert "weight_dtype" not in config
 
 
-def test_unreported_per_gpu_default_is_not_invented(frozen_inputs):
+def test_unreported_per_gpu_default_is_not_invented(frozen_inputs, session_factory):
     frozen_inputs.model_catalogs["model"]["engine_defaults"]["vllm"]["max_num_seq"] = [
         {"gpu_type": "A100", "value": 64}
     ]
-    with patch.object(agent_tools, "_predict_outcome_core", side_effect=prediction) as predict:
-        agent_tools.predict_outcome(rank().to_dict(), job_id="job")
-    assert "max_num_seq" not in predict.call_args.args[0]
+    session = session_factory(frozen_inputs)
+    ref, _ = session.propose("job", [{"target": TARGET}], "agent")
+    assert "max_num_seq" not in session.drafts[ref].features[0]
 
 
-def test_optimizer_returns_the_resolved_placement_it_evaluated(frozen_inputs):
+def test_optimizer_returns_the_resolved_placement_it_evaluated(frozen_inputs, session_factory):
     node = (
         frozen_inputs._resource_map.cluster_resource_maps[0]
         .capacity_pools[0]
@@ -127,129 +116,96 @@ def test_optimizer_returns_the_resolved_placement_it_evaluated(frozen_inputs):
         {"gpu_type": "A100", "value": 64},
     ]
 
-    def predict(config, features, **kwargs):
-        return {
-            "y_hat": {
-                "throughput_token_per_sec": 200
-                if config["gpu_type"] == node.accelerator_model
-                else 100
-            }
-        }
+    def predict(*, job_config, **kwargs):
+        return {TPS: 20000 if job_config["gpu_type"] == node.accelerator_model else 100}, {}, {}
 
-    with (
-        patch.multiple(
-            agent_tools._CTX,
-            tchebycheff_module=object(),
-            slow_loop=object(),
-            slow_state=SlowState(tick=1),
-        ),
-        patch.object(agent_tools, "_predict_outcome_core", side_effect=predict) as predict_core,
-        patch.object(
-            agent_tools,
-            "compute_tchebycheff",
-            side_effect=lambda y, *args: y["throughput_token_per_sec"],
-        ),
-    ):
-        result = agent_tools.optimize_config(
-            rank(max_num_seq=17).to_dict(),
-            {"node_type_id": ["gpu", "other"]},
-            max_passes=1,
-            job_id="job",
-        )
-    placement = result["config"]["placement"]
-    assert placement["node_type_id"] == "other"
-    assert placement["max_num_seq"] == 64
-    assert placement["rank_traffic_share"] == 1.0
-    assert [call.args[0]["max_num_seq"] for call in predict_core.call_args_list] == [17, 64]
+    predictor = PointPredictor()
+    predictor.compose_prediction_with_trace = Mock(side_effect=predict)
+    session = session_factory(frozen_inputs, predictor)
+    refs = [
+        session.propose("job", [{"target": ["c", "default", target]}], "agent")[0]
+        for target in ("gpu", "other")
+    ]
+    session.evaluate(refs)
+    session.optimize()
+    placement = session.decision().target["job"][0]
+    assert placement.node_type_id == "other"
+    assert placement.max_num_seq == 64
+    assert placement.rank_traffic_share == 1.0
+    calls = predictor.compose_prediction_with_trace.call_args_list
+    assert [call.kwargs["job_config"]["max_num_seq"] for call in calls] == [128, 64]
 
 
-def test_composite_capacity_probes_precede_allocation_and_final_prediction(frozen_inputs):
-    proposed = [rank(tp=1, maximum=2).to_dict(), rank(tp=2, maximum=3).to_dict()]
-    with patch.object(agent_tools, "_predict_outcome_core", side_effect=prediction) as predict:
-        result = agent_tools.size_ladder(
-            proposed, frozen_inputs.job_intents["job"].job, target_tps=100, job_id="job"
-        )
-    assert result["candidate_kind"] == "service"
-    assert [r["placement"]["rank_traffic_share"] for r in result["ranks"]] == [0.25, 0.75]
-    assert [call.args[0]["request_arrival_rate"] for call in predict.call_args_list] == [
+def test_composite_capacity_probes_precede_allocation_and_final_prediction(
+    frozen_inputs, session_factory
+):
+    predictor = PointPredictor()
+    predictor.compose_prediction_with_trace = Mock(side_effect=prediction)
+    session = session_factory(frozen_inputs, predictor)
+    proposed = [{"target": TARGET, "max_chains": 2}, {"target": TARGET, "tp": 2, "max_chains": 3}]
+    ref, _ = session.propose("job", proposed, "agent")
+    session.evaluate([ref])
+    ranks = session.solver.options[ref].action.ladder
+    assert [r.placement.rank_traffic_share for r in ranks] == [0.25, 0.75]
+    calls = predictor.compose_prediction_with_trace.call_args_list
+    assert [call.kwargs["job_config"]["request_arrival_rate"] for call in calls] == [
         100.0,
         100.0,
         25.0,
         75.0,
     ]
-    assert [call.args[0]["total_token_budget"] for call in predict.call_args_list] == [
+    assert [call.kwargs["job_config"]["total_token_budget"] for call in calls] == [
         1000.0,
         1000.0,
         250.0,
         750.0,
     ]
-    assert all(r["placement"]["max_num_seq"] == 128 for r in result["ranks"])
-    assert all(r["placement"]["rank_traffic_share"] == 1.0 for r in proposed)
+    assert all(r.placement.max_num_seq == 128 for r in ranks)
+    assert all("share" not in spec for spec in proposed)
 
 
-def test_unusable_composite_capacity_reports_unresolved_allocation(frozen_inputs):
-    with patch.object(agent_tools, "_predict_outcome_core", return_value={"y_hat": {}}):
-        result = agent_tools.size_ladder(
-            [rank().to_dict(), rank(tp=2).to_dict()],
-            frozen_inputs.job_intents["job"].job,
-            job_id="job",
-        )
-    assert result["failure_status"] == "allocation_unresolved"
-    assert result["ranks"] == []
+@pytest.mark.parametrize("capacity", [0.0, float("nan"), 1e308])
+def test_unusable_composite_capacity_never_enters_the_menu(
+    frozen_inputs, session_factory, capacity
+):
+    session = session_factory(frozen_inputs, PointPredictor(capacity))
+    ref, _ = session.propose("job", [{"target": TARGET}, {"target": TARGET, "tp": 2}], "agent")
+    result = ToolRegistry(session).dispatch("score_ladders", {"drafts": [ref]})
+    assert result["status"] == "error" or "error" in result["data"][ref]
+    assert session.drafts[ref].automatic_shares
+    assert ref not in session.solver.options
 
 
-def test_nonfinite_total_capacity_reports_unresolved_allocation(frozen_inputs):
-    with patch.object(
-        agent_tools,
-        "_predict_outcome_core",
-        return_value={"y_hat": {"throughput_token_per_sec": 1e308}},
-    ):
-        result = agent_tools.size_ladder(
-            [rank().to_dict(), rank(tp=2).to_dict()],
-            frozen_inputs.job_intents["job"].job,
-            job_id="job",
-        )
-    assert result["failure_status"] == "allocation_unresolved"
-    assert result["ranks"] == []
+def test_final_prediction_rejection_retains_allocated_shares_and_diagnostics(
+    frozen_inputs, session_factory
+):
+    def predict(*, job_config, **kwargs):
+        if job_config["request_arrival_rate"] < 100:
+            raise RuntimeError("final prediction failed")
+        return prediction(job_config=job_config)
+
+    predictor = PointPredictor()
+    predictor.compose_prediction_with_trace = predict
+    session = session_factory(frozen_inputs, predictor)
+    ref, _ = session.propose("job", [{"target": TARGET}, {"target": TARGET, "tp": 2}], "agent")
+    result = session.evaluate([ref])
+    assert "final prediction failed" in result[ref]["error"]
+    assert [p.rank_traffic_share for p in session.drafts[ref].placements] == [1 / 3, 2 / 3]
+    assert ref not in session.solver.options
 
 
-def test_final_prediction_rejection_retains_allocated_shares_and_diagnostics(frozen_inputs):
-    def predict(config, features, **kwargs):
-        if config["request_arrival_rate"] < 100:
-            raise agent_tools.SurrogateExecutionError("final prediction failed")
-        return prediction(config, features)
-
-    with patch.object(agent_tools, "_predict_outcome_core", side_effect=predict):
-        result = agent_tools.size_ladder(
-            [rank().to_dict(), rank(tp=2).to_dict()],
-            frozen_inputs.job_intents["job"].job,
-            job_id="job",
-        )
-    assert result["candidate_kind"] == "exploratory"
-    assert result["failure_status"] == "prediction_failed"
-    assert [r["placement"]["rank_traffic_share"] for r in result["ranks"]] == [1 / 3, 2 / 3]
-    assert all(detail["reason"] == "final prediction failed" for detail in result["per_rank"])
-    assert all(detail["prediction_failures"] for detail in result["per_rank"])
-
-
-def test_scoring_and_stamping_preserve_allocated_shares(frozen_inputs):
-    action = PlanAction(
+def test_scoring_and_stamping_preserve_allocated_shares(frozen_inputs, session_factory):
+    predictor = PointPredictor(10000)
+    session = session_factory(frozen_inputs, predictor)
+    ref, _ = session.propose(
         "job",
-        ActionType.PLACE,
-        [
-            rank(rank_traffic_share=0.4, rank_id="first"),
-            rank(tp=2, rank_traffic_share=0.6, rank_id="second"),
-        ],
+        [{"target": TARGET, "share": 0.4}, {"target": TARGET, "tp": 2, "share": 0.6}],
+        "agent",
     )
-    with patch.object(agent_tools, "_predict_outcome_core", side_effect=prediction) as predict:
-        agent_tools._compose_job_y_hat(action)
-        plan = agent_tools.stamp_plan_predictions(Plan(1, [action]), frozen_inputs)
-    assert [call.args[0]["request_arrival_rate"] for call in predict.call_args_list] == [
-        40.0,
-        60.0,
-        40.0,
-        60.0,
-    ]
+    session.evaluate([ref])
+    session.optimize()
+    plan = session.decision()
+    assert [c["job_config"]["request_arrival_rate"] for c in predictor.calls] == [40.0, 60.0]
     for proposed, share in zip(plan.actions[0].ladder, (0.4, 0.6), strict=True):
         assert proposed.placement.rank_traffic_share == share
         assert proposed.planning.prediction_lineage["x_features"] == build_deployment_x(
@@ -287,7 +243,6 @@ def test_s0_reuses_predictions_only_for_matching_exported_inputs(frozen_inputs, 
     committed = deepcopy(proposed.placement)
     runner = TickRunner.__new__(TickRunner)
     runner._pool = None
-    runner.on_tick_start = None
     runner.resource_map = Mock()
     runner.resource_map.snapshot_resource_state.return_value = frozen_inputs
     runner._prediction_ledger = {("job", "committed"): cached}
@@ -309,12 +264,12 @@ def test_s0_reuses_predictions_only_for_matching_exported_inputs(frozen_inputs, 
         ({"engine_version": "new"}, False),
         ({"tensor_parallelism": 2}, False),
         ({"pipeline_parallelism": 2}, False),
-        ({"max_chains": 2}, False),
+        ({"max_chains": 2}, True),
         ({"extra_args": ["--test"]}, False),
         ({"misc_kubernetes_labels": ["team=test"]}, False),
     ],
 )
-def test_rank_identity_reuses_only_unchanged_current_deployment(frozen_inputs, updates, reuse):
+def test_rank_identity_reuses_only_unchanged_execution(frozen_inputs, updates, reuse):
     committed = rank(rank_id="current")
     committed.placement = materialize_placement(
         snapshot=frozen_inputs, job_id="job", placement=committed.placement
@@ -322,13 +277,15 @@ def test_rank_identity_reuses_only_unchanged_current_deployment(frozen_inputs, u
     job = frozen_inputs.job_intents["job"]
     job.job["status"] = "running"
     job.ranks["current"] = committed
-    proposed = replace(committed, placement=replace(committed.placement, **updates))
-    action = PlanAction("job", ActionType.SWAP, [proposed])
-    agent_tools._assign_deployment_rank_ids(action, frozen_inputs)
-    assert (proposed.placement.rank_id == "current") is reuse
-    assert proposed.placement.rank_traffic_share == updates.get("rank_traffic_share", 1.0)
+    proposed = replace(committed.placement, rank_id=None, **updates)
+    (resolved,) = identify_ranks(frozen_inputs, "job", [proposed])
+    assert (resolved.rank_id == "current") is reuse
+    assert resolved.rank_traffic_share == updates.get("rank_traffic_share", 1.0)
     if not reuse:
-        assert UUID(proposed.placement.rank_id).version == 4
+        assert UUID(resolved.rank_id).version == 5
+        assert identify_ranks(frozen_inputs, "job", [proposed]) == [resolved]
+        with pytest.raises(ValueError, match="retained rank"):
+            identify_ranks(frozen_inputs, "job", [replace(proposed, rank_id="current")])
 
 
 def test_failed_rank_id_is_not_reused_and_matching_is_one_to_one(frozen_inputs):
@@ -336,28 +293,28 @@ def test_failed_rank_id_is_not_reused_and_matching_is_one_to_one(frozen_inputs):
     job.job["status"] = "running"
     committed = rank(rank_id="current")
     job.ranks["current"] = committed
-    action = PlanAction("job", ActionType.SWAP, [rank(), rank()])
-    agent_tools._assign_deployment_rank_ids(action, frozen_inputs)
-    first, second = action.ladder
-    assert first.placement.rank_id == "current"
-    assert second.placement.rank_id != "current"
+    proposed = [rank().placement, rank().placement]
+    first, second = identify_ranks(frozen_inputs, "job", proposed)
+    assert first.rank_id == "current"
+    assert second.rank_id != "current"
     committed.resource_state = resource_map_pb2.RankState()
     committed.resource_state.status.phase = resource_map_pb2.WORKLOAD_PHASE_FAILED
-    agent_tools._assign_deployment_rank_ids(action, frozen_inputs)
-    assert all(entry.placement.rank_id != "current" for entry in action.ladder)
-    previous_ids = {entry.placement.rank_id for entry in action.ladder}
-    job.ranks.clear()
-    agent_tools._assign_deployment_rank_ids(action, frozen_inputs)
-    assert not previous_ids & {entry.placement.rank_id for entry in action.ladder}
+    ids = {p.rank_id for p in identify_ranks(frozen_inputs, "job", proposed)}
+    assert "current" not in ids
+    assert len(ids) == 2
 
 
-def test_materializing_current_placement_does_not_recalculate_missing_settings(frozen_inputs):
+def test_resizing_current_placement_does_not_recalculate_missing_settings(
+    frozen_inputs, session_factory
+):
     committed = rank(rank_id="current", max_num_seq=None)
-    frozen_inputs.job_intents["job"].ranks["current"] = committed
-    action = PlanAction("job", ActionType.SWAP, [deepcopy(committed)])
-    with patch.object(frozen_inputs, "model_catalog", side_effect=AssertionError("defaults")):
-        agent_tools._materialize_action_placements(action, frozen_inputs)
-    assert action.ladder[0].placement == committed.placement
+    job = frozen_inputs.job_intents["job"]
+    job.job["status"] = "running"
+    job.ranks["current"] = committed
+    session = session_factory(frozen_inputs)
+    with patch.object(session.snapshot, "model_catalog", side_effect=AssertionError("defaults")):
+        ref, _ = session.propose("job", [{"retain": "current", "max_chains": 2}], "agent")
+    assert session.drafts[ref].placements == (replace(committed.placement, max_chains=2),)
 
 
 @pytest.mark.parametrize("share", [None, True, False, 0, -1, 1.1, float("nan"), float("inf"), 0.6])
@@ -368,12 +325,10 @@ def test_all_deployments_require_a_complete_allocation(share):
     assert violations
 
 
-def test_materialization_assigns_missing_composite_shares(frozen_inputs):
-    action = PlanAction(
-        "job",
-        ActionType.PLACE,
-        [rank(rank_traffic_share=None), rank(tp=2, rank_traffic_share=None)],
-    )
-    with patch.object(agent_tools, "_predict_outcome_core", side_effect=prediction):
-        agent_tools._materialize_action_placements(action, frozen_inputs)
-    assert [r.placement.rank_traffic_share for r in action.ladder] == [1 / 3, 2 / 3]
+def test_materialization_assigns_missing_composite_shares(frozen_inputs, session_factory):
+    predictor = PointPredictor()
+    predictor.compose_prediction_with_trace = prediction
+    session = session_factory(frozen_inputs, predictor)
+    ref, _ = session.propose("job", [{"target": TARGET}, {"target": TARGET, "tp": 2}], "agent")
+    session.evaluate([ref])
+    assert [p.rank_traffic_share for p in session.drafts[ref].placements] == [1 / 3, 2 / 3]

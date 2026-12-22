@@ -14,13 +14,12 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from planner_fixtures import TARGET, PointPredictor, bound_registry, services, session_factory
 from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.agent import KoiAgentHarness
-from src.agent.core.candidate_graph import CandidateGraph
 from src.agent.core.causal_graph_store_adapter import PostgresMechanismRegistry
 from src.agent.core.evidence_service import EvidenceService
 from src.agent.core.mechanism_registry import MechanismRegistry
-from src.agent.cost.dro import DRO
 from src.agent.learning.slow_loop import SlowState
 from src.agent.llm_clients import MockLLMClient, OpenAICompatClient, RecordingLLMClient
 from src.agent.planning.decision import (
@@ -32,8 +31,6 @@ from src.agent.planning.decision import (
 )
 from src.agent.planning.evaluation import TPS, EvidenceView
 from src.agent.planning.replay import replay_trace
-from src.agent.planning.search import SearchSession
-from src.agent.planning.session import AgentTrace
 from src.agent.planning.transitions import TransitionLimits, TransitionModel
 from src.agent.prediction.backends.base import SurrogateEstimate
 from src.agent.prediction.backends.perfdb import PerfDBBackend
@@ -41,12 +38,9 @@ from src.agent.prediction.composer import SurrogateComposer
 from src.agent.tools.agent_tools import ROOT_TOOLS, SPECIALIST_TOOLS, ToolRegistry
 from src.core.models import (
     ActionType,
-    Edge,
-    EdgeMetadata,
     EvidenceMetric,
     EvidenceRow,
     Mechanism,
-    Node,
     Plan,
     PlanAction,
     RankPlanningView,
@@ -61,22 +55,9 @@ from tandemn.resourcemap.v1alpha1 import global_resource_map_pb2
 from test_migration_smokes import migration_database
 from test_perfdb_backend_smokes import _write_perfdb
 
-__all__ = ["migration_database"]
+__all__ = ["migration_database", "session_factory"]
 
 LAUNCH = {"engine_name": "vllm", "engine_version": "0.33.0", "inference_framework": "nvidia-dynamo"}
-TARGET = ["c", "default", "gpu"]
-
-
-class PointPredictor:
-    def __init__(self, capacity=500):
-        self.calls = []
-        self.capacity = capacity
-
-    def compose_prediction_with_trace(self, **kwargs):
-        self.calls.append(kwargs)
-        x = kwargs["job_config"]
-        y = {TPS: self.capacity * x["dp"], "p99_ttft_ms": 20, "p99_tpot_ms": 4}
-        return y, {}, {"pre_calibration": {"y_hat": {**y, TPS: y[TPS] - 10}}}
 
 
 class IsolatedBackend:
@@ -95,55 +76,6 @@ class IsolatedBackend:
             source="primary",
             coverage={TPS: 1.0},
         )
-
-
-def services(predictor=None):
-    nodes = {name: Node(name, kind) for name, kind in (("tp", "X"), ("sm", "V"), (TPS, "Y"))}
-    edges = {"a": Edge("a", "tp", "sm", "X", "V"), "b": Edge("b", "sm", TPS, "V", "Y")}
-    graph = CandidateGraph(nodes, edges, {key: EdgeMetadata(key) for key in edges})
-    return {
-        "candidate_graph": graph,
-        "dro": DRO(),
-        "surrogate": predictor or PointPredictor(),
-        "slow_loop": SimpleNamespace(typical_ranges={}, w_by_mode={}, default_weights={TPS: 1.0}),
-    }
-
-
-def bound_registry():
-    registry = MechanismRegistry()
-    registry.add_mechanism(Mechanism(["a", "b"], {"x": ["tp"], "v": ["sm"]}, "TP contrast"))
-    return registry
-
-
-@pytest.fixture
-def session_factory():
-    sessions = []
-
-    def open_session(
-        snap, predictor=None, *, budget=20, workers=1, store=None, limits=None, registry=None
-    ):
-        deps = services(predictor)
-        registry = bound_registry() if registry is None else registry
-        validator = Validator(candidate_graph=deps["candidate_graph"], mechanism_registry=registry)
-        settings = SlowState(tick=snap.tick, w_t={TPS: 1.0}, beta_t=0.0)
-        session = SearchSession(
-            snap,
-            settings,
-            store,
-            registry,
-            deps,
-            validator,
-            limits or TransitionLimits(),
-            {"wall_clock_sec": 60, "surrogate_call_budget": budget, "prediction_workers": workers},
-            AgentTrace(),
-            {},
-        )
-        sessions.append(session)
-        return session
-
-    yield open_session
-    for session in sessions:
-        session.pool.close()
 
 
 def test_global_solve_beats_priority_greedy_and_matches_exhaustive_menu(session_factory):

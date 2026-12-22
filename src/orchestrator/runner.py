@@ -17,15 +17,10 @@ import grpc
 from src.agent.agent import KoiAgentHarness
 from src.agent.bootstrap.initialization import init_causal_graph, init_surrogate_stack
 from src.agent.core.evidence_service import EvidenceService
-from src.agent.cost import switch_cost as switchcost_module
 from src.agent.cost.dro import DRO
-from src.agent.exploration import eig as eig_module
 from src.agent.learning.regret import RegretCalculator
 from src.agent.learning.slow_loop import SlowLoop
-from src.agent.legacy_agent import KoiAgentHarness as LegacyAgentHarness
 from src.agent.llm_clients import OpenAICompatClient, RecordingLLMClient
-from src.agent.prediction import tchebycheff as tchebycheff_module
-from src.agent.tools import legacy_agent_tools as agent_tools
 from src.agent.validation.cusum import Cusum
 from src.agent.validation.icp import ICP
 from src.agent.validation.quadrants import QuadrantValidator
@@ -114,9 +109,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--timeout-sec", type=float, default=200.0)
     parser.add_argument(
         "--planner",
-        choices=("legacy", "search", "search-no-llm"),
+        choices=("search", "search-no-llm"),
         default="search",
-        help="Fleet search, deterministic fleet search, or the research replay control.",
+        help="Run fleet search with or without LLM guidance.",
     )
     parser.add_argument("--prediction-workers", type=_positive_int, default=1)
     for group in ("job", "service", "domain"):
@@ -241,8 +236,7 @@ def configure_logging(level: str, log_file=None) -> logging.FileHandler | None:
 
 def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
     """Build the TickRunner using the runner process's database pool."""
-    planner = getattr(args, "planner", "search")
-    use_llm = planner != "search-no-llm"
+    use_llm = getattr(args, "planner", "search") == "search"
     base_url, api_key, temperature, max_tokens, token_limit_param = (
         resolve_llm_settings(args) if use_llm else (None, None, None, None, None)
     )
@@ -265,9 +259,6 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
     args.temperature = temperature
     args.max_tokens = max_tokens
 
-    if planner == "legacy":
-        agent_tools.configure_surrogate_call_budget(args.surrogate_call_budget)
-        agent_tools.configure_partial_online_admission(args.partial_online_admission)
     os.environ["RUST_LOG"] = str(args.rust_log)
 
     candidate_graph, mechanism_registry, confidence_service = init_causal_graph(pool)
@@ -316,8 +307,7 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         if use_llm
         else None
     )
-    harness = LegacyAgentHarness if planner == "legacy" else KoiAgentHarness
-    agent = harness(
+    agent = KoiAgentHarness(
         llm_client=llm,
         specialist_llm_client=llm,
         resource_map=resource_map,
@@ -325,25 +315,15 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         tool_dependencies={
             "slow_loop": slow_loop,
             "dro": dro,
-            "evidence_store": evidence_store,
             "mechanism_registry": mechanism_registry,
-            "confidence_service": confidence_service,
             "candidate_graph": candidate_graph,
-            "eig_module": eig_module,
-            "tchebycheff_module": tchebycheff_module,
-            "switchcost_module": switchcost_module,
             "surrogate": surrogate,
-            "cusum": cusum,
-            "icp": icp,
-            "quadrant_validator": quadrant_validator,
-            "regret_calculator": regret,
         },
         config={
             "k_p": args.k_p,
             "k_max": args.k_max,
             "wall_clock_sec": args.wall_clock_sec,
             "stdout_limit": args.stdout_limit,
-            "max_history_messages": 0,
             "consecutive_error_limit": args.error_limit,
             "surrogate_call_budget": args.surrogate_call_budget,
             "prediction_workers": args.prediction_workers,
@@ -371,7 +351,6 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         pool=pool,
         candidate_graph=candidate_graph,
         tick_interval_sec=args.tick_interval_sec,
-        on_tick_start=agent_tools.reset_tick_caches if planner == "legacy" else None,
     )
     runner.restore_learning()
     return runner, evidence_store, agent, llm
@@ -438,12 +417,8 @@ def _source_dirty() -> bool | None:
 
 def emit_run_manifest(debug_logger: DebugLogger, args: argparse.Namespace) -> None:
     """Persist effective non-secret runner configuration once per run."""
-    if args.planner == "legacy":
-        admission_status = agent_tools.get_partial_online_admission_status()
-        budget = agent_tools.get_surrogate_budget_status()
-    else:
-        admission_status = {"mode": args.partial_online_admission, "queue_slo_verified": False}
-        budget = {"limit": args.surrogate_call_budget, "remaining": args.surrogate_call_budget}
+    admission_status = {"mode": args.partial_online_admission, "queue_slo_verified": False}
+    budget = {"limit": args.surrogate_call_budget, "remaining": args.surrogate_call_budget}
     payload: dict[str, Any] = {
         "config": {
             "planner": args.planner,
@@ -562,8 +537,6 @@ def main(
             emit_run_manifest(debug_logger, args)
             if hasattr(runner, "trace"):
                 runner.trace = debug_logger
-            if args.planner == "legacy":
-                agent_tools.bind_tools(trace_logger=debug_logger)
             fsm_states.bind_runner(runner)
             try:
                 return run_ticks(

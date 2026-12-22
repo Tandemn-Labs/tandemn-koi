@@ -220,7 +220,6 @@ class TickRunner:
         tick_interval_sec: Tick period; S7 sleeps the remainder.
         recalibrate_every: Meta-cadence (ticks) for CUSUM (delta, h)
             recalibration. 0 disables.
-        on_tick_start: Optional zero-arg S0 hook for the legacy control's global caches.
     """
 
     def __init__(
@@ -242,7 +241,6 @@ class TickRunner:
         trace_logger=None,
         tick_interval_sec: int = 300,
         recalibrate_every: int = 100,
-        on_tick_start=None,
         pool=None,
     ):
         self.evidence_store = evidence_store
@@ -265,7 +263,6 @@ class TickRunner:
         self.tick_interval_sec = int(tick_interval_sec)
         self.should_stop: Callable[[], bool] | None = None
         self.recalibrate_every = int(recalibrate_every)
-        self.on_tick_start = on_tick_start
 
         self._bundle_cache: dict[str, _MechanismBundle] = {}
         self._last_submission_tick: int | None = None
@@ -355,19 +352,11 @@ class TickRunner:
     # ------------------------------------------------------------------
 
     def S0(self, ctx: TickContext) -> FSMState:
-        """Assign the telemetry window, freeze the snapshot, and reset caches.
-
-        The snapshot is the single consistent input every later state
-        references. The on_tick_start hook clears agent-tool tick caches
-        (shared envelope, validated BudgetBook) so nothing budget-shaped
-        survives from the previous tick's capacity.
-        """
+        """Assign the telemetry window and freeze the snapshot for all later states."""
         if self._pool is not None:
             # This puts the timestamp in the store saying that
             # "HEY the tick started at XXXXXXX timestamp!""
             ctx.telemetry_start, ctx.telemetry_end = self._load_telemetry_window(ctx.tick)
-        if self.on_tick_start is not None:
-            self.on_tick_start()
         self.resource_map.snapshot_resource_map(ctx.tick)
         ctx.cluster_snapshot = self.resource_map.snapshot_resource_state(ctx.tick)
         for job_id, job in ctx.cluster_snapshot.job_intents.items():

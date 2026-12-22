@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from resource_fixtures import rank, snapshot
+from src.agent.planning.evaluation import features_for
 from src.agent.prediction import surrogate as surrogate_module
 from src.agent.prediction.compatibility import GPUProfile
 from src.agent.prediction.profile_search import (
@@ -28,7 +29,6 @@ from src.agent.prediction.tchebycheff import (
     compute_tchebycheff,
     compute_tchebycheff_dro,
 )
-from src.agent.tools.legacy_agent_tools import _rank_prediction_payload
 
 
 class MockCandidateGraph:
@@ -658,9 +658,11 @@ class PredictionSmokeTests(unittest.TestCase):
                     }
                 }
             )
-            payload = _rank_prediction_payload(proposed, job_id="job", snapshot=frozen)
-            self.assertEqual(payload["job_features"], {})
-            predictor.compose_prediction(**payload, candidate_graph=MockCandidateGraph())
+            predictor.compose_prediction(
+                job_config=features_for(frozen, "job", proposed.placement),
+                job_features={},
+                candidate_graph=MockCandidateGraph(),
+            )
 
         self.assertEqual(replay_args[0]["arrival_interval_ms"], 500.0)
         self.assertNotIn("replay_concurrency", replay_args[0])

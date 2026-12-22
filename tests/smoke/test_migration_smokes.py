@@ -62,7 +62,6 @@ def test_concurrent_and_repeated_migrations(migration_database):
         runner = TickRunner.__new__(TickRunner)
         runner._pool = pool
         runner.tick_interval_sec = 17
-        runner.on_tick_start = None
         runner.resource_map = Mock()
         runner.resource_map.snapshot_resource_state.return_value.job_intents = {}
         runner._deployment_ledger = {}
