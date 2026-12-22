@@ -6,7 +6,7 @@ charge for growth swaps on a fully committed fleet."""
 import unittest
 from unittest.mock import patch
 
-import src.agent.tools.agent_tools as agent_tools
+import src.agent.tools.legacy_agent_tools as agent_tools
 from resource_fixtures import live_resources, rank, snapshot
 from resource_fixtures import rank as planned_rank
 from src import deployment_x

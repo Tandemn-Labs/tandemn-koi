@@ -40,6 +40,35 @@ class PostgresMechanismRegistry(MechanismRegistry):
             self.persist_mechanism(mechanism_id)
         return mechanism_id
 
+    def admit_hypothesis(self, mechanism: Mechanism) -> str | None:
+        """Persist a neutral prior before publishing it; never upsert an existing posterior."""
+        duplicate, existing = self.is_duplicate_mechanism(mechanism)
+        if duplicate:
+            return existing
+        mid = mechanism.mechanism_id
+        assert mid is not None
+        meta = MechanismMetadata(mechanism_id=mid)
+        with self._pool.connection() as conn, conn.transaction():
+            row = conn.execute(
+                """INSERT INTO causal_mechanisms
+                   (mechanism_id, name, edge_ids, scope, narrative, status,
+                    alpha, beta, visit_count, q_histogram, envs_last_seen, inspection_count)
+                   VALUES (%s,%s,%s,%s,%s,'active',1,1,0,%s,%s,0)
+                   ON CONFLICT (mechanism_id) DO NOTHING RETURNING mechanism_id""",
+                (
+                    mid,
+                    mechanism.name,
+                    mechanism.edge_ids,
+                    Jsonb(mechanism.scope),
+                    mechanism.narrative,
+                    Jsonb(meta.q_histogram),
+                    Jsonb([]),
+                ),
+            ).fetchone()
+        if row is None:
+            return None
+        return super().add_mechanism(mechanism)
+
     def archive_mechanism(self, mechanism_id: str, reason: str) -> bool:
         archived = super().archive_mechanism(mechanism_id, reason)
         self.persist_mechanism(mechanism_id)

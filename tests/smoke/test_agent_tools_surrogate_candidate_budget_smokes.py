@@ -16,7 +16,7 @@ from resource_fixtures import planning_snapshot as ClusterResourceSnapshot
 from resource_fixtures import rank as planned_rank
 from resource_fixtures import snapshot as global_snapshot
 from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import agent_tools
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.core.models import target_key
 from src.system.infra.resource_map import ResourceMapManager
 

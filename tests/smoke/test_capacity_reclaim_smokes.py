@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import pytest
-import src.agent.tools.agent_tools as agent_tools
+import src.agent.tools.legacy_agent_tools as agent_tools
 from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.learning.slow_loop import SlowState
 from src.system.infra.resource_map import ResourceMapManager

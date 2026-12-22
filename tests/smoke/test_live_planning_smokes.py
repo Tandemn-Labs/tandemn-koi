@@ -3,9 +3,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 from resource_fixtures import observe, rank, resource_map, snapshot
-from src.agent.agent import KoiAgentHarness
 from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import agent_tools
+from src.agent.legacy_agent import KoiAgentHarness
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.core.models import Plan, PlanAction, RankPlanningView, target_key
 from src.deployment_x import assemble_deployment_x, build_deployment_x
 from src.system.infra.resource_map import ResourceMapManager

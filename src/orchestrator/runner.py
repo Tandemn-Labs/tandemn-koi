@@ -22,9 +22,10 @@ from src.agent.cost.dro import DRO
 from src.agent.exploration import eig as eig_module
 from src.agent.learning.regret import RegretCalculator
 from src.agent.learning.slow_loop import SlowLoop
+from src.agent.legacy_agent import KoiAgentHarness as LegacyAgentHarness
 from src.agent.llm_clients import OpenAICompatClient, RecordingLLMClient
 from src.agent.prediction import tchebycheff as tchebycheff_module
-from src.agent.tools import agent_tools
+from src.agent.tools import legacy_agent_tools as agent_tools
 from src.agent.validation.cusum import Cusum
 from src.agent.validation.icp import ICP
 from src.agent.validation.quadrants import QuadrantValidator
@@ -111,6 +112,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--temperature", type=float)
     parser.add_argument("--max-tokens", type=int)
     parser.add_argument("--timeout-sec", type=float, default=200.0)
+    parser.add_argument(
+        "--planner",
+        choices=("legacy", "search", "search-no-llm"),
+        default="search",
+        help="Fleet search, deterministic fleet search, or the research replay control.",
+    )
+    parser.add_argument("--prediction-workers", type=_positive_int, default=1)
+    for group in ("job", "service", "domain"):
+        parser.add_argument(f"--max-{group}-exposure", type=float, default=0.10)
     parser.add_argument("--k-p", type=int, default=1)
     parser.add_argument("--k-max", type=int, default=4)
     parser.add_argument("--wall-clock-sec", type=float, default=240.0)
@@ -214,23 +224,29 @@ def resolve_llm_settings(
     )
 
 
-def configure_logging(level: str, log_file=None) -> None:
+def configure_logging(level: str, log_file=None) -> logging.FileHandler | None:
     """Configure process logging for the runner."""
     handlers: list[logging.Handler] = [logging.StreamHandler()]
-    if log_file is not None:
-        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+    file_handler = logging.FileHandler(log_file, encoding="utf-8") if log_file is not None else None
+    if file_handler is not None:
+        handlers.append(file_handler)
     logging.basicConfig(
         level=getattr(logging, str(level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         handlers=handlers,
         force=True,
     )
+    return file_handler
 
 
 def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
     """Build the TickRunner using the runner process's database pool."""
-    base_url, api_key, temperature, max_tokens, token_limit_param = resolve_llm_settings(args)
-    if not api_key:
+    planner = getattr(args, "planner", "search")
+    use_llm = planner != "search-no-llm"
+    base_url, api_key, temperature, max_tokens, token_limit_param = (
+        resolve_llm_settings(args) if use_llm else (None, None, None, None, None)
+    )
+    if use_llm and not api_key:
         raise SystemExit("OPENAI_API_KEY, an Azure Foundry key, or --api-key is required")
     # TODO (hetarth): remember, in the future we will also support more databases
     # other than Prometheus, so these flag names might change and an additional
@@ -249,8 +265,9 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
     args.temperature = temperature
     args.max_tokens = max_tokens
 
-    agent_tools.configure_surrogate_call_budget(args.surrogate_call_budget)
-    agent_tools.configure_partial_online_admission(args.partial_online_admission)
+    if planner == "legacy":
+        agent_tools.configure_surrogate_call_budget(args.surrogate_call_budget)
+        agent_tools.configure_partial_online_admission(args.partial_online_admission)
     os.environ["RUST_LOG"] = str(args.rust_log)
 
     candidate_graph, mechanism_registry, confidence_service = init_causal_graph(pool)
@@ -281,21 +298,26 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         peer_mode=args.surrogate_peer_mode,
         lower_quantile=args.surrogate_lower_quantile,
     )
-    llm = RecordingLLMClient(
-        OpenAICompatClient(
-            base_url=args.openai_base_url,
-            model=args.openai_model,
-            api_key=args.api_key,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            timeout_sec=args.timeout_sec,
-            token_limit_param=token_limit_param,
-        ),
-        live=args.live_agent,
-        print_messages=args.print_llm,
-        log_string_limit=args.log_string_limit,
+    llm = (
+        RecordingLLMClient(
+            OpenAICompatClient(
+                base_url=args.openai_base_url,
+                model=args.openai_model,
+                api_key=args.api_key,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                timeout_sec=args.timeout_sec,
+                token_limit_param=token_limit_param,
+            ),
+            live=args.live_agent,
+            print_messages=args.print_llm,
+            log_string_limit=args.log_string_limit,
+        )
+        if use_llm
+        else None
     )
-    agent = KoiAgentHarness(
+    harness = LegacyAgentHarness if planner == "legacy" else KoiAgentHarness
+    agent = harness(
         llm_client=llm,
         specialist_llm_client=llm,
         resource_map=resource_map,
@@ -323,6 +345,14 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
             "stdout_limit": args.stdout_limit,
             "max_history_messages": 0,
             "consecutive_error_limit": args.error_limit,
+            "surrogate_call_budget": args.surrogate_call_budget,
+            "prediction_workers": args.prediction_workers,
+            "tick_interval_sec": args.tick_interval_sec,
+            "record_inputs": args.trace == "all",
+            "exposure_limits": {
+                group: getattr(args, f"max_{group}_exposure")
+                for group in ("job", "service", "domain")
+            },
         },
     )
     runner = TickRunner(
@@ -341,7 +371,7 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         pool=pool,
         candidate_graph=candidate_graph,
         tick_interval_sec=args.tick_interval_sec,
-        on_tick_start=agent_tools.reset_tick_caches,
+        on_tick_start=agent_tools.reset_tick_caches if planner == "legacy" else None,
     )
     runner.restore_learning()
     return runner, evidence_store, agent, llm
@@ -408,14 +438,20 @@ def _source_dirty() -> bool | None:
 
 def emit_run_manifest(debug_logger: DebugLogger, args: argparse.Namespace) -> None:
     """Persist effective non-secret runner configuration once per run."""
-    admission_status_fn = getattr(agent_tools, "get_partial_online_admission_status", None)
-    admission_status = (
-        admission_status_fn()
-        if callable(admission_status_fn)
-        else {"mode": args.partial_online_admission, "status": "unavailable"}
-    )
+    if args.planner == "legacy":
+        admission_status = agent_tools.get_partial_online_admission_status()
+        budget = agent_tools.get_surrogate_budget_status()
+    else:
+        admission_status = {"mode": args.partial_online_admission, "queue_slo_verified": False}
+        budget = {"limit": args.surrogate_call_budget, "remaining": args.surrogate_call_budget}
     payload: dict[str, Any] = {
         "config": {
+            "planner": args.planner,
+            "prediction_workers": args.prediction_workers,
+            "exposure_limits": {
+                group: getattr(args, f"max_{group}_exposure")
+                for group in ("job", "service", "domain")
+            },
             "model": args.openai_model,
             "temperature": args.temperature,
             "max_tokens": args.max_tokens,
@@ -431,7 +467,7 @@ def emit_run_manifest(debug_logger: DebugLogger, args: argparse.Namespace) -> No
             "surrogate_call_budget": args.surrogate_call_budget,
             "partial_online_admission": args.partial_online_admission,
         },
-        "surrogate_budget": agent_tools.get_surrogate_budget_status(),
+        "surrogate_budget": budget,
         "partial_online_admission": admission_status,
     }
     revision = _source_revision()
@@ -497,7 +533,7 @@ def main(
     if not args.resource_map_address:
         raise SystemExit("KOI_RESOURCE_MAP_ADDRESS or --resource-map-address is required")
     debug_logger = DebugLogger(args.log_dir, trace=args.trace, run_id=args.run_id)
-    configure_logging(args.log_level, debug_logger.runner_log_path)
+    file_handler = configure_logging(args.log_level, debug_logger.runner_log_path)
     log.info("debug logs: %s", debug_logger.run_dir)
     shutdown_requested = False
 
@@ -526,23 +562,31 @@ def main(
             emit_run_manifest(debug_logger, args)
             if hasattr(runner, "trace"):
                 runner.trace = debug_logger
-            agent_tools.bind_tools(trace_logger=debug_logger)
+            if args.planner == "legacy":
+                agent_tools.bind_tools(trace_logger=debug_logger)
             fsm_states.bind_runner(runner)
-            return run_ticks(
-                pool=pool,
-                agent=agent,
-                llm=llm,
-                requested_tick=args.start_tick,
-                ticks=args.ticks,
-                run_tick_fn=run_tick_fn,
-                debug_logger=debug_logger,
-                should_stop=should_stop,
-            )
+            try:
+                return run_ticks(
+                    pool=pool,
+                    agent=agent,
+                    llm=llm,
+                    requested_tick=args.start_tick,
+                    ticks=args.ticks,
+                    run_tick_fn=run_tick_fn,
+                    debug_logger=debug_logger,
+                    should_stop=should_stop,
+                )
+            finally:
+                if callable(getattr(type(agent), "close", None)):
+                    agent.close()
     except KeyboardInterrupt:
         log.info("shutdown requested")
         return 130
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm_handler)
+        if file_handler is not None:
+            logging.getLogger().removeHandler(file_handler)
+            file_handler.close()
 
 
 if __name__ == "__main__":

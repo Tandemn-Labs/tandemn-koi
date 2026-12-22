@@ -8,8 +8,7 @@ included. This prevents local reflex prompts from racing the global planner.
 
 One tick is a closed learning loop:
 
-    S0 ENTER_TICK     Freeze a consistent snapshot; reset per-tick caches
-                      (user envelopes, validated BudgetBook).
+    S0 ENTER_TICK     Freeze a consistent snapshot and reconcile previous requests.
     S1 OBSERVE        Collect rank observations for the saved time window.
     S2 VALIDATE       Per rank: residuals -> applicable mechanisms ->
                       per-mechanism (V-CUSUM, Y-CUSUM) -> per-mechanism Q ->
@@ -22,11 +21,9 @@ One tick is a closed learning loop:
                          lambda_swit, beta_t, B_t, epsilon_dro.
                       4) Meta cadence: CUSUM (delta, h) recalibration every
                          `recalibrate_every` ticks.
-    S4 AGENTIC_PLAN   One KoiAgentHarness.run_agent_loop call -> plan.
-                      The harness owns K_P sampling, budget-first specialist
-                      protocol, and best-of-K selection.
-    S5 VALIDATE_PLAN  PlanValidator (C0..C7). One repair iteration back to
-                      S4 with violations; second failure -> keep-all.
+    S4 AGENTIC_PLAN   Search and jointly optimize the complete desired fleet.
+    S5 VALIDATE_PLAN  C0..C6 and an independent check of the sealed target and
+                      transition. One repair on the same inputs; then keep-all.
     S6 DEPLOY         Trace the validated plan and record any submission feedback.
                       TODO (hetarth): delivery is not wired yet.
     S7 EXIT_TICK      Sleep the REMAINDER of the tick interval (interval
@@ -76,6 +73,7 @@ from typing import Any, cast
 
 import numpy as np
 from src.agent.learning.slow_loop import SlowState
+from src.agent.planning.decision import FleetPlan
 from src.agent.prediction.tchebycheff import compute_tchebycheff
 from src.agent.validation.cusum import CusumResult
 from src.agent.validation.icp import ICPResult
@@ -153,6 +151,8 @@ class TickContext:
     confidence_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     slow_update_diagnostics: dict[str, Any] = field(default_factory=dict)
     new_slow_state: Any = None
+    planning_settings: SlowState | None = field(default=None, init=False)
+    planning_failure: list[str] = field(default_factory=list, init=False)
     candidate_plan: Any = None
     validated_plan: Any = None
     deploy_acks: list[dict[str, Any]] = field(default_factory=list)
@@ -220,9 +220,7 @@ class TickRunner:
         tick_interval_sec: Tick period; S7 sleeps the remainder.
         recalibrate_every: Meta-cadence (ticks) for CUSUM (delta, h)
             recalibration. 0 disables.
-        on_tick_start: Optional zero-arg hook run in S0. Boot wires
-            agent_tools.reset_tick_caches here so the shared envelope and the
-            validated BudgetBook cannot leak across ticks.
+        on_tick_start: Optional zero-arg S0 hook for the legacy control's global caches.
     """
 
     def __init__(
@@ -741,16 +739,21 @@ class TickRunner:
             )
 
     def _settings_for_tick(self, ctx: TickContext) -> SlowState:
+        if ctx.planning_settings is not None:
+            return ctx.planning_settings
         settings = self.evidence_store.get_fleet_settings(ctx.tick)
         if settings is None:
             raise RuntimeError(f"Missing fleet settings for tick {ctx.tick}")
         settings.w_t = dict(self.slow_loop.default_weights)
         # These diagnostics are not settings and are only available in the current tick.
         if ctx.new_slow_state is not None and ctx.new_slow_state.tick == ctx.tick:
+            if ctx.new_slow_state.w_t:
+                settings.w_t = dict(ctx.new_slow_state.w_t)
             settings.regret_slope = ctx.new_slow_state.regret_slope
             settings.q1_rate = ctx.new_slow_state.q1_rate
             settings.observed_swap_rate = ctx.new_slow_state.observed_swap_rate
             settings.observed_coverage = ctx.new_slow_state.observed_coverage
+        ctx.planning_settings = settings
         return settings
 
     def _update_learning(self, ctx: TickContext) -> bool:
@@ -930,13 +933,19 @@ class TickRunner:
         return did_confidence_update
 
     def S4(self, ctx: TickContext) -> FSMState:
-        """Run the root RLM planner once; it returns the candidate plan.
-
-        The harness owns K_P sampling, the budget-first specialist
-        protocol, best-of-K selection, and its own bounded-trajectory
-        safety. On a repair iteration (from S5) the harness already holds
-        the violations via receive_validator_feedback.
-        """
+        """Run the selected harness or resume its repair with the same S3 policy."""
+        if not ctx.s5_repair_count and callable(getattr(type(self.agent), "begin_tick", None)):
+            interval = getattr(self, "tick_interval_sec", 0)
+            remaining = None
+            if interval > 0 and ctx.tick_started_at:
+                remaining = time.monotonic() + max(
+                    0, interval - (time.time() - ctx.tick_started_at)
+                )
+            self.agent.begin_tick(
+                deadline=remaining,
+                telemetry_start=ctx.telemetry_start,
+                telemetry_end=ctx.telemetry_end,
+            )
         ctx.candidate_plan = self.agent.run_agent_loop(
             cluster_snapshot=ctx.cluster_snapshot,
             slow_state=self._settings_for_tick(ctx),
@@ -957,6 +966,9 @@ class TickRunner:
         slow_state = self._settings_for_tick(ctx)
         if ctx.candidate_plan is None:
             log.error("S4 returned no plan at tick %d; keep-all fallback", ctx.tick)
+            ctx.planning_failure = ["no valid complete target"]
+            if callable(getattr(type(self.agent), "close_session", None)):
+                self.agent.close_session(None)
             ctx.validated_plan = self._fallback_keep_all(ctx)
             return FSMState.S6_DEPLOY
 
@@ -965,8 +977,17 @@ class TickRunner:
             cluster_snapshot=ctx.cluster_snapshot,
             slow_state=slow_state,
         )
-        if result.feasible:
+        violations = [] if result.feasible else list(result.violations)
+        if isinstance(ctx.candidate_plan, FleetPlan):
+            violations.extend(
+                self.agent.validate_decision(ctx.candidate_plan, ctx.cluster_snapshot, slow_state)
+            )
+        elif callable(getattr(type(self.agent), "validate_decision", None)):
+            violations.append("search requires a sealed fleet decision")
+        if result.feasible and not violations:
             ctx.validated_plan = ctx.candidate_plan
+            if isinstance(ctx.validated_plan, FleetPlan):
+                self.agent.close_session(ctx.validated_plan)
             return FSMState.S6_DEPLOY
 
         if ctx.s5_repair_count < ctx.max_s5_repairs:
@@ -975,23 +996,31 @@ class TickRunner:
                 "S5 infeasible at tick %d; repair %d: %s",
                 ctx.tick,
                 ctx.s5_repair_count,
-                result.violations,
+                violations,
             )
-            self.agent.receive_validator_feedback(result.violations)
+            self.agent.receive_validator_feedback(violations)
             return FSMState.S4_AGENTIC_PLAN
 
         log.warning(
             "S5 still infeasible after %d repair(s) at tick %d: %s; keep-all",
             ctx.max_s5_repairs,
             ctx.tick,
-            result.violations,
+            violations,
         )
+        ctx.planning_failure = violations or ["validator rejected the repaired decision"]
+        if callable(getattr(type(self.agent), "close_session", None)):
+            self.agent.close_session(None)
         ctx.validated_plan = self._fallback_keep_all(ctx)
         return FSMState.S6_DEPLOY
 
     def S6(self, ctx: TickContext) -> FSMState:
         """Keep rollout and learning feedback only for plans actually submitted."""
-        acks = self._submit_plan(ctx.validated_plan)
+        if ctx.planning_failure or (
+            isinstance(ctx.validated_plan, FleetPlan) and not ctx.validated_plan.deliverable
+        ):
+            acks = None
+        else:
+            acks = self._submit_plan(ctx.validated_plan)
         if acks is not None:
             if not acks or any(
                 ack.get("status") not in {"accepted", "created", "rejected", "failed", "error"}
@@ -1025,7 +1054,7 @@ class TickRunner:
         The delivery path must make accepted placements available to the next RM
         snapshot. Validation alone must never write a committed placement.
         """
-        # TODO: Convert Plan to PlanCRD and send it to the GitOps Layer
+        # FleetPlan.cluster_plans contains the per-cluster objects for downstream delivery.
         return None
 
     def _observed_swap_rate(self, ctx: TickContext) -> float | None:
@@ -1596,6 +1625,9 @@ class TickRunner:
     # in planning.
     def _handle_abort(self, ctx: TickContext) -> None:
         """Trace a keep-all fallback without submitting it, then wait at tick pace."""
+        agent = getattr(self, "agent", None)
+        if agent is not None and callable(getattr(type(agent), "close_session", None)):
+            agent.close_session(None)
         try:
             ctx.validated_plan = self._fallback_keep_all(ctx)
         except Exception:
@@ -1807,12 +1839,12 @@ class TickRunner:
         traces = []
         for name in sorted(names):
             obs = np.asarray(observed[name], dtype=float)
-            prediction = predicted[name]
-            if np.isscalar(prediction):
-                pred = np.full_like(obs, float(prediction))
+            prediction = np.asarray(predicted[name], dtype=float)
+            if prediction.ndim == 0:
                 logged_prediction: float | list[float] = float(prediction)
+                pred = np.full_like(obs, logged_prediction)
             else:
-                pred = np.asarray(prediction, dtype=float)
+                pred = prediction
                 if pred.shape != obs.shape:
                     raise ValueError(
                         f"shape mismatch: observed {obs.shape} vs predicted {pred.shape}"
