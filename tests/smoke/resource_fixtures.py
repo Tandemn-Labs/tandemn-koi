@@ -1,10 +1,7 @@
 """Small, explicit TDCP fixtures shared by planner smoke tests."""
 
 import math
-from contextlib import contextmanager
-from copy import deepcopy
 from datetime import UTC, datetime
-from unittest.mock import patch
 
 from src.core.models import (
     Placement,
@@ -238,116 +235,6 @@ def snapshot(jobs=None, *, rm=None, tick=1):
     return GlobalPlanningSnapshot(tick, datetime.now(UTC), rm, views, models, hardware, [])
 
 
-def option_snapshot(resources, specs, pending=(), active=()):
-    """Node inventory for candidate-policy fixtures, with each node type kept separate."""
-    resources = deepcopy(resources)
-    for env, options in specs.items():
-        info = resources.setdefault(env, {"gpu_type": env.split("|")[-1]})
-        total = info.get("total") or sum(pool.get("total", 0) for pool in info.get("pools", []))
-        info["pools"] = []
-        for name, option in options.items():
-            width = option.get("gpus_per_instance", 1)
-            free = option.get("free_instances", 0)
-            count = option.get(
-                "total_instances",
-                max(free, math.ceil(total / width)) if total and len(options) == 1 else free,
-            )
-            info["pools"].append(
-                {
-                    "instance_type": name,
-                    "gpus_per_instance": width,
-                    "total_instances": count,
-                    "free": free * width,
-                }
-            )
-        info["total"] = sum(p["gpus_per_instance"] * p["total_instances"] for p in info["pools"])
-    pending, active = list(deepcopy(pending)), list(deepcopy(active))
-    models = {}
-    base = snapshot().model_catalogs["model"]
-    for job in pending + active:
-        mid = job.get("model_id", "model")
-        models[mid] = {**deepcopy(base), "model_id": mid}
-    result = planning_snapshot(
-        1, resources, active, pending, model_catalogs=models, hardware_catalog={}
-    )
-    hardware = {}
-    for cluster in result.resource_map.cluster_resource_maps:
-        provider = hardware.setdefault(cluster.cluster.provider, {"regions": []})
-        provider["regions"].append(
-            {
-                "cloud": cluster.cluster.provider,
-                "region": cluster.cluster.region,
-                "instance_types": [
-                    {
-                        "instance_type": n.instance_type,
-                        "accelerators": [
-                            {
-                                "kind": "gpu",
-                                "name": n.accelerator_model,
-                                "count": n.accelerators_per_node,
-                                "memory_mib_each": 81920,
-                                "gpu_bandwidth_gbps": 3350,
-                                "gpu_tflops_fp16": 989.5,
-                            }
-                        ],
-                    }
-                    for p in cluster.capacity_pools
-                    for n in p.node_types
-                ],
-            }
-        )
-    result.hardware_catalog = hardware
-    return result
-
-
-def capture_snapshot(*, pending=None, active=()):
-    env = "reserved|aws|r1|z1|H100"
-    if pending is None:
-        pending = [
-            {"job_id": "job", "kind": "online"},
-            {"job_id": "job-final", "kind": "batch", "deadline_hrs": 1, "total_token_budget": 3600},
-        ]
-    return option_snapshot(
-        {env: {"free": 32, "gpu_type": "H100"}},
-        {
-            env: {
-                name: {"gpus_per_instance": 8, "free_instances": 4}
-                for name in ("p5", "p5-a", "p5-b", "p4")
-            }
-        },
-        pending,
-        active,
-    )
-
-
-@contextmanager
-def live_resources(resources, specs, candidates=()):
-    """Bind real frozen capacity while a test supplies only scores and priorities."""
-    from src.agent.tools import legacy_agent_tools as agent_tools
-    from src.system.infra.resource_map import ResourceMapManager
-
-    try:
-        pending = [snapshot_job(job) for job in agent_tools.get_pending_jobs()]
-        active = [snapshot_job(job) for job in agent_tools.get_active_jobs()]
-    except RuntimeError:
-        pending, active = [], []
-    known = {job["job_id"] for job in pending + active}
-    for candidate in candidates:
-        jid = candidate["job_id"]
-        if jid not in known:
-            (active if candidate.get("type") == "swap" else pending).append({"job_id": jid})
-            known.add(jid)
-    captured = option_snapshot(resources, specs, pending, active)
-    with (
-        patch.object(agent_tools._CTX, "resource_map", ResourceMapManager()),
-        patch.object(agent_tools._CTX, "cluster_snapshot", captured),
-        patch.object(agent_tools, "_snapshot", return_value=captured),
-        patch.object(agent_tools, "get_resource_map", side_effect=captured.resources_summary),
-        patch.object(agent_tools, "instance_catalog", side_effect=captured.resources_summary),
-    ):
-        yield captured
-
-
 def planning_snapshot(
     tick, resources, active_jobs, pending_jobs, *, model_catalogs, hardware_catalog
 ):
@@ -501,22 +388,3 @@ def planning_snapshot(
     if "regions" in hardware:
         hardware = {hardware.get("cloud", "aws"): hardware}
     return GlobalPlanningSnapshot(tick, datetime.now(UTC), rm, views, models, hardware, [])
-
-
-def snapshot_job(raw):
-    """Turn canonical tool output into a compact rank-observation fixture."""
-    if "job" not in raw:
-        return raw
-    job = dict(raw["job"])
-    ranks = []
-    for entry in raw.get("ranks", []):
-        state = entry.get("resource_state") or {}
-        ranks.append(
-            {
-                "placement": entry["placement"],
-                "planning": entry.get("planning") or {},
-                "observed_chains": len(state.get("chains") or []),
-                "chain_ids": [chain["chain_id"] for chain in state.get("chains") or []],
-            }
-        )
-    return {**job, "ranks": ranks}
