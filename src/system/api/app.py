@@ -2,14 +2,24 @@
 
 import logging
 import os
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Path, Request, status
 from psycopg import OperationalError, sql
 from psycopg.errors import ForeignKeyViolation
 from psycopg_pool import PoolTimeout
-from src.system.api.schemas import JobSubmissionRequest, JobSubmissionResponse
+from src.system.api.schemas import (
+    JobDetail,
+    JobIntent,
+    JobListItem,
+    JobPlacementDetail,
+    JobPlanEvidence,
+    JobPlanRankEvidence,
+    JobSubmissionRequest,
+    JobSubmissionResponse,
+    StoredJobSpec,
+)
 from src.system.db.postgres import postgres_pool
 
 log = logging.getLogger(__name__)
@@ -33,11 +43,22 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@contextmanager
+def _job_connection(request: Request, operation: str = "lookup"):
+    pool = getattr(request.app.state, "pool", None)
+    if request.app.state.shutting_down or pool is None:
+        raise HTTPException(503, f"Job {operation} temporarily unavailable")
+    try:
+        with pool.connection() as conn:
+            yield conn
+    except (OperationalError, PoolTimeout) as exc:
+        log.exception("Database unavailable during job %s", operation)
+        raise HTTPException(503, f"Job {operation} temporarily unavailable") from exc
+
+
 @app.post("/job", status_code=status.HTTP_202_ACCEPTED)
 def submit_job(submission: JobSubmissionRequest, request: Request) -> JobSubmissionResponse:
-    """Queue a workload. Online jobs require both latency targets and allow at most
-    one traffic field. Batch jobs require deadline_hrs and total_token_budget.
-    """
+    """Submit a new job for placement"""
     pool = getattr(request.app.state, "pool", None)
     if request.app.state.shutting_down or pool is None:
         raise HTTPException(503, "Job submission temporarily unavailable")
@@ -76,7 +97,156 @@ def submit_job(submission: JobSubmissionRequest, request: Request) -> JobSubmiss
     return receipt
 
 
-@app.get("/resource_map", status_code=status.HTTP_501_NOT_IMPLEMENTED)
-async def get_resource_map() -> None:
-    """Reserve resource-map access until its Store integration is implemented."""
-    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="Not implemented")
+@app.post(
+    "/job/{job_id}/cancel",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={404: {"description": "Job not found"}, 503: {"description": "Database unavailable"}},
+)
+def cancel_job(job_id: str, request: Request) -> None:
+    """Mark a workload as finished and retain its stored placements and history."""
+    with _job_connection(request, "cancellation") as conn:
+        job = conn.execute(
+            "UPDATE jobs SET status = 'finished' WHERE job_id = %s RETURNING job_id", (job_id,)
+        ).fetchone()
+        if job is None:
+            raise HTTPException(404, "Job not found")
+
+
+@app.get("/jobs")
+def list_jobs(request: Request) -> dict[str, list[JobListItem]]:
+    """List IDs for jobs with a stored status of running."""
+    with _job_connection(request) as conn:
+        rows = conn.execute(
+            "SELECT job_id FROM jobs WHERE status = 'running' ORDER BY job_id"
+        ).fetchall()
+    return {"jobs": [JobListItem(job_id=row["job_id"]) for row in rows]}
+
+
+@app.get("/job/{job_id}")
+def get_job(job_id: str, request: Request) -> JobDetail:
+    """Return stored intent, placements, and each rank's latest stored X and predicted V.
+
+    The evidence belongs to its tick and may predate the current placement.
+    Placements represent committed configuration, not observed runtime health or telemetry.
+    """
+    with _job_connection(request) as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = %s", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Job not found")
+        placement_rows = conn.execute(
+            """
+            SELECT
+                placement.*,
+                latest_evidence.x_snapshot,
+                latest_evidence.tick AS x_snapshot_tick,
+                latest_evidence.v_predicted
+            FROM placement
+            LEFT JOIN LATERAL (
+                SELECT x_snapshot, tick, v_predicted
+                FROM master_table
+                WHERE master_table.job_id = placement.job_id
+                  AND master_table.rank_id = placement.rank_id
+                ORDER BY tick DESC
+                LIMIT 1
+            ) latest_evidence ON TRUE
+            WHERE placement.job_id = %s
+            ORDER BY placement.rank_id
+            """,
+            (job_id,),
+        ).fetchall()
+
+    labels = row["misc_kubernetes_labels"] or []
+    placements = [
+        JobPlacementDetail.model_validate(
+            {key: placement.get(key) for key in JobPlacementDetail.model_fields}
+        )
+        for placement in placement_rows
+    ]
+    return JobDetail(
+        job_id=row["job_id"],
+        kind=row["kind"],
+        status=row["status"],
+        spec=StoredJobSpec(
+            model_id=row["model_id"],
+            kubernetes_labels=dict(label.split("=", 1) for label in labels if "=" in label),
+            extra_args=row["extra_args"],
+            job_intent={key: row[key] for key in JobIntent.model_fields},
+        ),
+        placements=placements,
+    )
+
+
+@app.get(
+    "/job/{job_id}/plans/{tick}",
+    responses={404: {"description": "No plan record exists for this job and tick."}},
+)
+def get_job_plan(job_id: str, request: Request, tick: int = Path(ge=0)) -> JobPlanEvidence:
+    """Return a job's tick metadata, rationales, and per-rank planning evidence.
+
+    The join preserves captured input configuration and observations; it does not
+    reconstruct an after-plan placement or substitute the job's current placement.
+    """
+    with _job_connection(request) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                plans.tick,
+                plans.telemetry_start,
+                plans.telemetry_end,
+                plans.tick_rationale,
+                plans.created_at AS plan_created_at,
+                plans.status,
+                plan_rank.rank_id,
+                plan_rank.mechanism_id,
+                plan_rank.rank_rationale,
+                master_table.job_status,
+                master_table.rank_status,
+                master_table.evidence_env_label,
+                master_table.mechanisms,
+                master_table.mechanism_id AS evidence_mechanism_id,
+                master_table.x_snapshot AS configuration,
+                master_table.v_predicted,
+                master_table.y_predicted,
+                master_table.v_observed,
+                master_table.y_observed,
+                master_table.prediction_lineage,
+                master_table.cusum_per_mechanism,
+                master_table.q_label_per_mechanism,
+                master_table.icp_result_per_edge,
+                master_table.reasoning,
+                master_table.rank_beta,
+                master_table.rank_dro,
+                master_table.j_realized,
+                master_table.created_at AS evidence_created_at
+            FROM plans
+            JOIN plan_rank
+                ON plan_rank.tick = plans.tick
+               AND plan_rank.job_id = %s
+            LEFT JOIN master_table
+                ON master_table.tick = plan_rank.tick
+               AND master_table.job_id = plan_rank.job_id
+               AND master_table.rank_id = plan_rank.rank_id
+            WHERE plans.tick = %s
+            ORDER BY plan_rank.rank_id
+            """,
+            (job_id, tick),
+        ).fetchall()
+    if not rows:
+        raise HTTPException(404, "No plan record exists for this job and tick")
+
+    plan = rows[0]
+    return JobPlanEvidence(
+        job_id=job_id,
+        tick=plan["tick"],
+        telemetry_start=plan["telemetry_start"],
+        telemetry_end=plan["telemetry_end"],
+        tick_rationale=plan["tick_rationale"],
+        created_at=plan["plan_created_at"],
+        status=plan["status"],
+        ranks=[
+            JobPlanRankEvidence.model_validate(
+                {key: row[key] for key in JobPlanRankEvidence.model_fields}
+            )
+            for row in rows
+        ],
+    )

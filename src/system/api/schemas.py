@@ -1,5 +1,6 @@
 import re
-from typing import Annotated, Literal, Self
+from datetime import datetime
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -228,3 +229,116 @@ class JobSubmissionRequest(RequestModel):
 class JobSubmissionResponse(RequestModel):
     job_id: str
     status: Literal["queued"] = "queued"
+
+
+class JobListItem(RequestModel):
+    job_id: str
+
+
+class JobStatusResponse(RequestModel):
+    job_id: str
+    kind: Literal["online", "batch"]
+    status: Literal["queued", "pending", "running", "finished", "failed"]
+
+
+class JobPlacement(RequestModel):
+    rank_id: str
+    cluster_id: str | None
+    pool_id: str | None
+    node_type_id: str | None
+    role: str | None
+    cloud: str | None
+    region: str | None
+    zone: str | None
+    market: str | None
+    accelerator_type: str | None
+    tensor_parallelism: int | None
+    pipeline_parallelism: int | None
+    engine_name: str | None
+    engine_version: str | None
+    inference_framework: str | None
+    rank_traffic_share: float | None
+    min_chains: int | None
+    max_chains: int | None
+
+
+class JobPlacementDetail(JobPlacement):
+    x_snapshot: dict[str, Any] | None
+    x_snapshot_tick: int | None
+    v_predicted: dict[str, Any] | None
+    moe_expert_parallelism: int | None
+    moe_tensor_parallelism: int | None
+    max_model_len: int | None
+    gpu_mem_util: float | None
+    max_num_seq: int | None
+    max_num_batched_tokens: int | None
+    block_size: int | None
+    kv_cache_dtype: str | None
+    attn_backend: str | None
+    activation_quantization_method: str | None
+    activation_dtype: str | None
+    prefix_cache_enabled: bool | None
+    chunked_prefill_enabled: bool | None
+    lmcache_enabled: bool | None
+    spec_decoding_enabled: bool | None
+    draft_model_id: str | None
+    spec_decoding_method: str | None
+    num_speculative_tokens: int | None
+    spec_acceptance_threshold: float | None
+    cuda_graph_enabled: bool | None
+    torch_compile_enabled: bool | None
+    preemption_policy: str | None
+    pd_enabled: bool | None
+    kv_transfer_method: str | None
+    chunk_size: int | None
+    max_chunked_steps_per_request: int | None
+    extra_args: list[str] | None
+    misc_kubernetes_labels: list[str] | None
+
+
+class StoredJobSpec(RequestModel):
+    model_id: str
+    kubernetes_labels: dict[str, str]
+    extra_args: list[str] | None
+    job_intent: dict[str, str | bool | int | float | None]
+
+
+class JobDetail(JobStatusResponse):
+    spec: StoredJobSpec
+    placements: list[JobPlacementDetail]
+
+
+class JobPlanRankEvidence(RequestModel):
+    rank_id: str
+    mechanism_id: str | None
+    rank_rationale: str | None
+    job_status: Literal["queued", "pending", "running", "finished", "failed"] | None
+    rank_status: str | None
+    evidence_env_label: list[str] | None
+    mechanisms: list[str] | None
+    evidence_mechanism_id: str | None
+    configuration: dict[str, Any] | None
+    v_predicted: dict[str, Any] | None
+    y_predicted: dict[str, Any] | None
+    v_observed: dict[str, Any] | None
+    y_observed: dict[str, Any] | None
+    prediction_lineage: dict[str, Any] | None
+    cusum_per_mechanism: dict[str, Any] | None
+    q_label_per_mechanism: dict[str, Any] | None
+    icp_result_per_edge: dict[str, Any] | None
+    reasoning: str | None
+    rank_beta: float | None
+    rank_dro: float | None
+    j_realized: float | None
+    evidence_created_at: datetime | None
+
+
+class JobPlanEvidence(RequestModel):
+    job_id: str
+    tick: int
+    telemetry_start: datetime
+    telemetry_end: datetime
+    tick_rationale: str | None
+    created_at: datetime | None
+    status: str | None
+    ranks: list[JobPlanRankEvidence]
