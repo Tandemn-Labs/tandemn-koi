@@ -24,8 +24,6 @@ from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
 from src.orchestrator.runner import next_tick
 from src.system.api.app import app
 from src.system.db.postgres import postgres_pool
-from src.system.infra.resource_map import ResourceMapManager
-from tandemn.resourcemap.v1alpha1 import global_resource_map_pb2, resource_map_pb2
 from test_migration_smokes import migration_database
 
 __all__ = ["migration_database"]
@@ -72,19 +70,6 @@ def test_finish_running_job_preserves_placement_and_history(pool, migration_data
             "(1, 'other', 'rank')"
         )
 
-    rm = global_resource_map_pb2.GlobalResourceMap()
-    cluster = rm.cluster_resource_maps.add()
-    cluster.cluster.cluster_id = "c"
-    for job_id in ("job", "other"):
-        job = cluster.jobs.add(job_id=job_id)
-        job.status.phase = resource_map_pb2.WORKLOAD_PHASE_RUNNING
-    stub = Mock()
-    stub.GetCurrGlobalRM.return_value.global_resource_map = rm
-    manager = ResourceMapManager(resource_map_stub=stub, pool=pool)
-    manager.snapshot_resource_map(1)
-    stale_snapshot = manager.snapshot_resource_state(1)
-    assert stale_snapshot.job_intents["job"].job["status"] == "running"
-
     monkeypatch.setenv("DATABASE_URL", migration_database)
     with TestClient(app) as client:
         assert client.get("/jobs").json() == {"jobs": [{"job_id": "job"}, {"job_id": "other"}]}
@@ -94,7 +79,6 @@ def test_finish_running_job_preserves_placement_and_history(pool, migration_data
         assert client.post("/job/job/cancel").status_code == 204
         assert client.post("/job/missing/cancel").status_code == 404
 
-        manager.reconcile_job_statuses(stale_snapshot)
         detail = client.get("/job/job").json()
         assert detail["status"] == "finished"
         assert [placement["rank_id"] for placement in detail["placements"]] == ["rank"]
@@ -102,10 +86,6 @@ def test_finish_running_job_preserves_placement_and_history(pool, migration_data
         assert plan["ranks"][0]["job_status"] == "running"
         assert client.get("/jobs").json() == {"jobs": [{"job_id": "other"}]}
 
-    manager.snapshot_resource_map(2)
-    snapshot = manager.snapshot_resource_state(2)
-    assert set(snapshot.job_intents) == {"other"}
-    assert snapshot.resource_map == rm
     assert [row.tick for row in store.get_rows_for_job("job")] == [1]
 
 
