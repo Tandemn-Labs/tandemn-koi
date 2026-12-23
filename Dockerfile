@@ -23,7 +23,7 @@ COPY db/ ./db/
 
 RUN groupadd --system --gid 10001 koi \
     && useradd --system --uid 10001 --gid koi --create-home --home-dir /home/koi koi \
-    && install -d --owner=koi --group=koi logs/koi
+    && install -d --owner=koi --group=koi logs/koi plans
 
 ENV PATH="/app/koi/.venv/bin:$PATH"
 

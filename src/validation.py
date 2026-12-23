@@ -311,7 +311,7 @@ class Validator:
             return []
         from src.system.infra.resource_map import ResourceMapManager
 
-        result = (self.resource_map or ResourceMapManager()).simulate_plan_resources(
+        result = (self.resource_map or ResourceMapManager()).check_resource_feasibility(
             typed, snapshot
         )
         violations = [f"C5 capacity: {violation['message']}" for violation in result.violations]

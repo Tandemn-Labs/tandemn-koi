@@ -10,11 +10,10 @@ from types import SimpleNamespace
 
 from src.agent.cost.switch_cost import ChainEntry, compute_switch_cost
 from src.agent.exploration import eig
-from src.agent.planning.decision import current_ranks, execution_key
 from src.agent.prediction.tchebycheff import compute_tchebycheff
-from src.config.hyperparameters import GAMMA_SLO
+from src.config.hyperparameters import GAMMA_SLO, SIZING_HEADROOM_FACTOR
 from src.core.models import ActionType, target_key
-from src.system.infra.resource_map import placement_environment
+from src.system.infra.resource_map import current_ranks, execution_key, placement_environment
 
 TPS = "throughput_token_per_sec"
 LATENCY = ("p99_ttft_ms", "p99_tpot_ms")
@@ -23,27 +22,15 @@ IDLE_GAIN = 1e-9
 
 
 def priority(job: dict) -> float:
-    def number(key, default=0.0):
-        value = job.get(key)
-        if value is None:
-            return default
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError):
-            return default
-        return parsed if not isinstance(value, bool) and math.isfinite(parsed) else default
-
-    levels = {"LOW": 0, "STANDARD": 1, "HIGH": 2, "CRITICAL": 3}
-    level = levels.get(str(job.get("priority_class")).strip().upper(), number("priority_class"))
-    return max(
-        1.0,
-        10 * (number("user_priority", 1) + level)
-        + 3 * (job["kind"] == "online")
-        + 5 * number("deadline_pressure")
-        + 8 * max(0, -number("slo_margin"))
-        + 0.5 * number("queue_age_ticks")
-        + 2 * number("recent_failures"),
-    )
+    """Score the submitted priority class and the orchestrator's failure streak."""
+    # TODO: use user_priority, deadline_pressure, queue_age_ticks and job-level
+    # slo_margin only when supplied by the scheduler. Today's margin is per rank.
+    levels = {"LOW": 0, "STANDARD": 1, "HIGH": 2}
+    level = levels.get(str(job.get("priority_class")).strip().upper(), 0)
+    failures = job.get("recent_failures")
+    if type(failures) is not int or failures < 0:
+        failures = 0
+    return 10.0 * (1 + level) + 3 * (job["kind"] == "online") + 2 * failures
 
 
 @dataclass(frozen=True)
@@ -51,34 +38,25 @@ class Demand:
     offered: float
     sizing: float
     basis: str
-    seconds_left: float | None = None
+    deadline_seconds: float | None = None
 
 
 def demand(job: dict) -> Demand:
     """Separate useful work from the reserve requested for sizing."""
     seconds = None
     if job["kind"] == "batch":
-        seconds = job.get("remaining_seconds")
-        if seconds is None:
-            seconds = float(job.get("deadline_hrs") or 0) * 3600
-        tokens = job.get("remaining_tokens")
-        basis = (
-            "remaining_work"
-            if tokens is not None and job.get("remaining_seconds") is not None
-            else "static_batch"
-        )
+        # TODO: use remaining_tokens and remaining_seconds together once the batch
+        # executor reports progress and time left at the same observation cutoff.
+        seconds = float(job.get("deadline_hrs") or 0) * 3600
         if seconds <= 0:
-            raise ValueError("batch deadline expired or unavailable")
-        offered = (
-            float(tokens if tokens is not None else job.get("total_token_budget") or 0) / seconds
-        )
+            raise ValueError("batch deadline duration must be positive")
+        offered = float(job.get("total_token_budget") or 0) / seconds
+        basis = "static_batch"
     else:
         length = float(job.get("osl_token_avg") or 0)
         rate = float(job.get("request_arrival_rate") or 0)
         basis = "request_rate"
-        if (not rate or job.get("_traffic_mode") == "concurrency") and job.get(
-            "max_concurrent_streaming"
-        ):
+        if not rate and job.get("max_concurrent_streaming"):
             # Little's law at the declared latency objective, not an observed arrival rate.
             ttft, tpot = (job.get("target_" + k) for k in LATENCY)
             if not ttft or not tpot:
@@ -90,7 +68,7 @@ def demand(job: dict) -> Demand:
             )
             basis = "concurrency_at_slo"
         offered = rate * length
-    sizing = offered * float(job.get("headroom_factor", 1.5))
+    sizing = offered * SIZING_HEADROOM_FACTOR
     if not (0 < offered <= sizing < math.inf):
         raise ValueError("missing positive demand or invalid sizing headroom")
     return Demand(offered, sizing, basis, seconds)
@@ -133,7 +111,7 @@ def account_service(job, placements, ys, weights, *, load_factor=1.0, horizon=30
     """Per-leg routing caps prevent capacity on one rank masking another rank's shortfall."""
     required = demand(job)
     offered = required.offered * load_factor
-    horizon = min(horizon, required.seconds_left or horizon)
+    horizon = min(horizon, required.deadline_seconds or horizon)
     usable = sized = 0.0
     legs = []
     for p, y in zip(placements, ys, strict=True):
@@ -162,7 +140,7 @@ def account_service(job, placements, ys, weights, *, load_factor=1.0, horizon=30
         "required_tokens": horizon * offered,
         "useful_tokens": horizon * usable,
         "legs": legs,
-        "deadline_covered": usable >= offered if required.seconds_left else None,
+        "deadline_covered": usable >= offered if required.deadline_seconds else None,
     }
 
 

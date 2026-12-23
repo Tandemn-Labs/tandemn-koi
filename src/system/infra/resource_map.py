@@ -101,6 +101,43 @@ class JobPlanningView:
         ]
 
 
+def _current_by_id(view: JobPlanningView) -> dict[str, RankPlanningView]:
+    """An unobserved placement still reserves capacity; a failed rank cannot be retained."""
+    if view.job["status"] not in {"pending", "running"}:
+        return {}
+    return {
+        rid: rank
+        for rid, rank in sorted(view.ranks.items())
+        if rank.resource_state is None
+        or rank.resource_state.status.phase != resource_map_pb2.WORKLOAD_PHASE_FAILED
+    }
+
+
+def current_ranks(view: JobPlanningView) -> list[RankPlanningView]:
+    """Return live and outstanding placements in stable rank-ID order."""
+    return list(_current_by_id(view).values())
+
+
+def _committed_maximum(rank: RankPlanningView) -> int:
+    """A bound change can reach Store and the observed rank in different ticks."""
+    observed = rank.resource_state
+    return max(rank.placement.max_chains, observed.max_chains if observed is not None else 0)
+
+
+def execution_key(placement: Placement) -> str:
+    """Only unchanged execution can reuse a rank's committed pods during a rollout."""
+    values = placement.to_dict()
+    for key in (
+        "rank_id",
+        "rank_traffic_share",
+        "min_chains",
+        "max_chains",
+        "misc_kubernetes_labels",
+    ):
+        values.pop(key, None)
+    return json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 @dataclass
 class ResourceSimulation:
     feasible: bool
@@ -175,10 +212,13 @@ class GlobalPlanningSnapshot:
     def pending_jobs(self) -> list[JobPlanningView]:
         return [view for view in self.job_intents.values() if view.job["status"] == "queued"]
 
-    def resources_summary(self) -> dict[str, dict]:
-        remaining, violations = ResourceMapManager._remaining(self._resource_map, set())
-        if violations:
-            raise ValueError(violations)
+    def resources_summary(self, *, remaining=None) -> dict[str, dict]:
+        """Describe the planning inventory, reusing a frozen packing when available."""
+        if remaining is None:
+            inventory = ResourceMapManager.planning_capacity(self)
+            if not inventory.feasible:
+                raise ValueError(inventory.violations)
+            remaining = inventory.remaining
         result = {}
         for cluster in self._resource_map.cluster_resource_maps:
             for pool in cluster.capacity_pools:
@@ -432,8 +472,18 @@ class ResourceMapManager:
         )
 
     @staticmethod
+    def _place_pod(free: list[int], width: int) -> bool:
+        """MostAllocated: use the fullest fitting node, breaking ties by node index."""
+        fitting = [(available, i) for i, available in enumerate(free) if available >= width]
+        if not fitting:
+            return False
+        _, index = min(fitting)
+        free[index] -= width
+        return True
+
+    @classmethod
     def _pack_pod_demands(
-        free_capacity: list[int], pod_demands: list[int], target: Target
+        cls, free_capacity: list[int], pod_demands: list[int], target: Target
     ) -> list[int]:
         """
         Pack pod demands onto free nodes using MostAllocated.
@@ -445,82 +495,130 @@ class ResourceMapManager:
         """
         free = free_capacity.copy()
         for demand in sorted(pod_demands, reverse=True):
-            fitting = [
-                (available, index) for index, available in enumerate(free) if available >= demand
-            ]
-            if not fitting:
+            if not cls._place_pod(free, demand):
                 raise ValueError(f"target {target}: committed {demand}-accelerator pod cannot fit")
-            _, index = min(fitting)
-            free[index] -= demand
         return free
 
-    # TODO (hetarth): code smells, break it down further to make it more readable
-    # separate out the business logic as well from the data processing
-    # for the most allocated pod packing as that is something we can replace down the
-    # line with least allocated etc etc.
+    @classmethod
+    def pack_pods(cls, pods, free) -> dict[str, list[int]]:
+        """Preview incremental demand on a working inventory; return only touched targets."""
+        return {
+            key: cls._pack_pod_demands(free[key], widths, tuple(json.loads(key)))
+            for key, widths in pods.items()
+        }
 
-    @staticmethod
-    def _remaining(resource_map, released: set[str]):
+    @classmethod
+    def planning_capacity(
+        cls, snapshot: GlobalPlanningSnapshot, *, released=()
+    ) -> ResourceSimulation:
+        """Reserve observed allocations and pending Store intent once per job/rank.
+
+        Only the steady-state counterfactual can release jobs before packing.
+        """
+        released = set(released)
+        commitments: dict[Target, dict[tuple[str, str], Placement]] = defaultdict(dict)
+        for view in snapshot.active_jobs():
+            jid = view.job["job_id"]
+            if jid in released:
+                continue
+            for rid, rank in _current_by_id(view).items():
+                p = rank.placement
+                maximum = _committed_maximum(rank)
+                if maximum > p.max_chains:
+                    p = replace(p, max_chains=maximum)
+                commitments[p.target][jid, rid] = p
+        remaining, violations = cls._remaining(snapshot._resource_map, released, commitments)
+        return ResourceSimulation(not violations, violations, remaining)
+
+    @classmethod
+    def _committed_pods(cls, cluster, pool_id, node, released, pending):
+        """Return only pods not already deducted from this target's physical free slots."""
+        bound = defaultdict(set)
+        for occupied in node.in_use:
+            for allocation in occupied.allocations:
+                key = (allocation.job_id, allocation.rank_id)
+                bound[key, allocation.pod_index].add(allocation.chain_id)
+
+        reservations = defaultdict(list)
+        for entry in node.reserved_for_autoscaling:
+            if entry.job_id not in released:
+                reservations[entry.job_id, entry.rank_id].append(entry)
+
+        demands = []
+
+        def reserve(key, stages, maximum, chains):
+            extra = sum(r.additional_chains for r in reservations.pop(key, ()))
+            for index, width in stages.items():
+                # A chain can be partially bound, or draining after leaving RankState.
+                # Fill the maximum per stage, including any larger explicit reservation.
+                allocated = bound[key, index]
+                unbound = len(chains - allocated)
+                copies = max(maximum - len(allocated), unbound + extra)
+                demands.extend([width] * copies)
+
+        for job in cluster.jobs:
+            if job.job_id in released:
+                continue
+            for rank in job.ranks:
+                stages = {
+                    i: pod.accelerator_count
+                    for i, pod in enumerate(rank.pod_requirements)
+                    if pod.pool_id == pool_id and pod.node_type_id == node.id
+                }
+                if not stages:
+                    continue
+                key = (job.job_id, rank.rank_id)
+                if rank.status.phase == resource_map_pb2.WORKLOAD_PHASE_FAILED:
+                    reserve(key, stages, 0, set())
+                    continue
+                maximum = rank.max_chains
+                intent = pending.pop(key, None)
+                if intent is not None:
+                    cls.validate_rank_capacity(intent, node)
+                    if len(stages) != intent.pipeline_parallelism or any(
+                        width != intent.tensor_parallelism for width in stages.values()
+                    ):
+                        raise ValueError(f"{job.job_id}/{rank.rank_id}: conflicting pod layout")
+                    maximum = max(maximum, intent.max_chains)
+                reserve(key, stages, maximum, {chain.chain_id for chain in rank.chains})
+
+        # Store can precede RankState, even when a subset of its pods has bound.
+        for key, placement in pending.items():
+            cls.validate_rank_capacity(placement, node)
+            stages = dict.fromkeys(
+                range(placement.pipeline_parallelism), placement.tensor_parallelism
+            )
+            reserve(key, stages, placement.max_chains, set())
+
+        # An explicit RM reservation survives a missing rank observation.
+        for entries in reservations.values():
+            for entry in entries:
+                widths = [
+                    pod.accelerator_count
+                    for pod in entry.pod_requirements
+                    if pod.pool_id == pool_id and pod.node_type_id == node.id
+                ]
+                demands.extend(widths * entry.additional_chains)
+        return demands
+
+    @classmethod
+    def _remaining(cls, resource_map, released: set[str], commitments=None):
+        """Pack observed reservations, merging matching desired maxima exactly once."""
+        commitments = dict(commitments or {})
         remaining = {}
         violations = []
         for cluster in resource_map.cluster_resource_maps:
-            bound_chain_ids = defaultdict(set)
-            for pool in cluster.capacity_pools:
-                for node in pool.node_types:
-                    for occupied in node.in_use:
-                        for allocation in occupied.allocations:
-                            bound_chain_ids[allocation.job_id, allocation.rank_id].add(
-                                allocation.chain_id
-                            )
             for pool in cluster.capacity_pools:
                 for node in pool.node_types:
                     target = (cluster.cluster.cluster_id, pool.id, node.id)
-                    free = ResourceMapManager._physical(node, released)
-                    bound = {
-                        (a.job_id, a.rank_id, a.chain_id, a.pod_index)
-                        for occupied in node.in_use
-                        for a in occupied.allocations
-                        if a.job_id not in released
-                    }
-                    future: dict[tuple[str, str], int] = {}
-                    for reservation in node.reserved_for_autoscaling:
-                        key = (reservation.job_id, reservation.rank_id)
-                        if key[0] not in released:
-                            future[key] = future.get(key, 0) + reservation.additional_chains
-                    demands = []
-                    for job in sorted(cluster.jobs, key=lambda j: j.job_id):
-                        if job.job_id in released:
-                            continue
-                        for rank in sorted(job.ranks, key=lambda r: r.rank_id):
-                            requirements = [
-                                (i, p)
-                                for i, p in enumerate(rank.pod_requirements)
-                                if p.pool_id == pool.id and p.node_type_id == node.id
-                            ]
-                            copies = future.get((job.job_id, rank.rank_id), 0)
-                            if rank.status.phase != resource_map_pb2.WORKLOAD_PHASE_FAILED:
-                                # An omitted draining chain still counts toward max_chains
-                                # while bound. Do not discount explicit RM reservations.
-                                committed_chains = {chain.chain_id for chain in rank.chains}
-                                committed_chains.update(bound_chain_ids[job.job_id, rank.rank_id])
-                                copies = max(copies, rank.max_chains - len(committed_chains))
-                                for chain in sorted(rank.chains, key=lambda c: c.chain_id):
-                                    for index, requirement in requirements:
-                                        if (
-                                            job.job_id,
-                                            rank.rank_id,
-                                            chain.chain_id,
-                                            index,
-                                        ) not in bound:
-                                            demands.append(requirement.accelerator_count)
-                            demands.extend(
-                                p.accelerator_count for _ in range(copies) for _, p in requirements
-                            )
+                    free = cls._physical(node, released)
                     try:
-                        remaining[target_key(target)] = ResourceMapManager._pack_pod_demands(
-                            free, demands, target
+                        demands = cls._committed_pods(
+                            cluster, pool.id, node, released, dict(commitments.pop(target, {}))
                         )
+                        remaining[target_key(target)] = cls._pack_pod_demands(free, demands, target)
                     except ValueError as exc:
+                        remaining[target_key(target)] = [0] * len(free)
                         violations.append(
                             {
                                 "code": "existing_commitment_no_fit",
@@ -528,6 +626,17 @@ class ResourceMapManager:
                                 "message": str(exc),
                             }
                         )
+        for target, ranks in commitments.items():
+            for jid, rid in ranks:
+                violations.append(
+                    {
+                        "code": "missing_commitment_target",
+                        "job_id": jid,
+                        "rank_id": rid,
+                        "target": list(target),
+                        "message": f"{jid}/{rid}: committed target absent from the snapshot",
+                    }
+                )
         return remaining, violations
 
     def schedulable_capacity_per_node(
@@ -557,12 +666,9 @@ class ResourceMapManager:
             }
         return result
 
-    def rank_resource_requirements(self, placement: Placement, snapshot=None):
-        node = (
-            _node_type(snapshot._resource_map, placement.target)
-            if snapshot is not None
-            else self.get_node_type(*placement.target)
-        )
+    @staticmethod
+    def validate_rank_capacity(placement: Placement, node) -> None:
+        """Reject impossible widths and maximum commitments before enumerating pods."""
         if placement.tensor_parallelism > node.accelerators_per_node:
             raise ValueError(
                 f"target {placement.target}: TP={placement.tensor_parallelism} exceeds {node.accelerators_per_node} accelerators per node"
@@ -573,6 +679,14 @@ class ResourceMapManager:
             raise ResourceCapacityError(
                 f"target {placement.target}: maximum chain commitment cannot fit on existing nodes"
             )
+
+    def rank_resource_requirements(self, placement: Placement, snapshot=None):
+        node = (
+            _node_type(snapshot._resource_map, placement.target)
+            if snapshot is not None
+            else self.get_node_type(*placement.target)
+        )
+        self.validate_rank_capacity(placement, node)
         return [
             resource_map_pb2.PodRequirement(
                 pool_id=placement.pool_id,
@@ -582,6 +696,28 @@ class ResourceMapManager:
             for _ in range(placement.max_chains * placement.pipeline_parallelism)
         ]
 
+    @staticmethod
+    def _new_pod_indices(placement: Placement, old: RankPlanningView | None) -> range:
+        """Each chain has PP stages. Reusing an execution only adds stages above its ceiling."""
+        committed = 0
+        if old is not None:
+            if execution_key(old.placement) != execution_key(placement):
+                raise ValueError(f"{placement.rank_id}: rank ID reused across execution changes")
+            committed = _committed_maximum(old)
+        stages = placement.pipeline_parallelism
+        return range(committed * stages, placement.max_chains * stages)
+
+    @classmethod
+    def pod_demands(cls, placements, *, retained=()) -> dict[str, list[int]]:
+        """Return TP-wide pods for full placements or growth above retained commitments."""
+        current = {rank.placement.rank_id: rank for rank in retained if rank.placement.rank_id}
+        pods: dict[str, list[int]] = defaultdict(list)
+        for p in placements:
+            indices = cls._new_pod_indices(p, current.get(p.rank_id))
+            if indices:
+                pods[target_key(p)].extend([p.tensor_parallelism] * len(indices))
+        return dict(pods)
+
     def simulate_job_finish(
         self, job_id: str, snapshot: GlobalPlanningSnapshot
     ) -> ResourceSimulation:
@@ -589,12 +725,23 @@ class ResourceMapManager:
             Plan(snapshot.tick, [PlanAction(job_id, ActionType.TERMINATE)]), snapshot
         )
 
-    def simulate_plan_resources(self, plan, snapshot: GlobalPlanningSnapshot) -> ResourceSimulation:
+    def simulate_plan_resources(
+        self, plan, snapshot: GlobalPlanningSnapshot, *, overlap: bool = False
+    ) -> ResourceSimulation:
+        """Pack a destination, or test the rollout before any release is confirmed.
+
+        During overlap, old ranks stay committed. An unchanged rank pays only for
+        growth; a replacement needs its entire footprint alongside the old one.
+        """
         submitted = plan
         try:
             plan = Plan.from_raw(plan, tick=snapshot.tick, job_kinds=snapshot.job_kinds())
             if len(plan.job_ids()) != len(plan.actions):
                 raise ValueError("duplicate job action")
+            for action in plan.actions:
+                ids = [r.placement.rank_id for r in action.ladder or [] if r.placement.rank_id]
+                if len(ids) != len(set(ids)):
+                    raise ValueError(f"{action.job_id}: duplicate rank ID")
             if not isinstance(submitted, Plan):
                 actions = (
                     submitted.get("actions", list(submitted.values()))
@@ -614,11 +761,14 @@ class ResourceMapManager:
         except (ValueError, TypeError, KeyError) as exc:
             return ResourceSimulation(False, [{"code": "invalid_plan", "message": str(exc)}])
         released = {
-            a.job_id for a in plan.actions if a.type in {ActionType.SWAP, ActionType.TERMINATE}
+            a.job_id
+            for a in plan.actions
+            if not overlap and a.type in {ActionType.SWAP, ActionType.TERMINATE}
         }
-        remaining, violations = self._remaining(snapshot._resource_map, released)
-        if violations:
-            return ResourceSimulation(False, violations)
+        inventory = self.planning_capacity(snapshot, released=released)
+        if not inventory.feasible:
+            return ResourceSimulation(False, inventory.violations)
+        remaining = inventory.remaining
         demands: dict[str, list[tuple]] = {}
         for action in sorted(plan.actions, key=lambda a: a.job_id):
             if action.type not in {ActionType.PLACE, ActionType.SWAP}:
@@ -634,46 +784,43 @@ class ResourceMapManager:
                         }
                     ],
                 )
+            current = {}
+            if overlap and action.type == ActionType.SWAP and action.job_id in snapshot.job_intents:
+                current = _current_by_id(snapshot.get_job_detail(action.job_id))
             for index, rank in enumerate(action.ladder):
+                placement = rank.placement
                 try:
                     snapshot.get_job_detail(action.job_id)
-                    pods = self.rank_resource_requirements(rank.placement, snapshot)
-                except ResourceCapacityError as exc:
-                    return ResourceSimulation(
-                        False,
-                        [
-                            {
-                                "code": "pod_no_fit",
-                                "job_id": action.job_id,
-                                "rank_id": rank.placement.rank_id,
-                                "target": list(rank.placement.target),
-                                "message": str(exc),
-                            }
-                        ],
-                    )
+                    pods = self.rank_resource_requirements(placement, snapshot)
+                    indices = self._new_pod_indices(placement, current.get(placement.rank_id))
                 except (KeyError, ValueError, TypeError) as exc:
+                    code = (
+                        "pod_no_fit"
+                        if isinstance(exc, ResourceCapacityError)
+                        else "invalid_placement"
+                    )
                     return ResourceSimulation(
                         False,
                         [
                             {
-                                "code": "invalid_placement",
+                                "code": code,
                                 "job_id": action.job_id,
-                                "rank_id": rank.placement.rank_id,
-                                "target": list(rank.placement.target),
+                                "rank_id": placement.rank_id,
+                                "target": list(placement.target),
                                 "message": str(exc),
                             }
                         ],
                     )
-                key = target_key(rank.placement)
-                for pod_index, pod in enumerate(pods):
+                key = target_key(placement)
+                for pod_index in indices:
+                    chain, stage = divmod(pod_index, placement.pipeline_parallelism)
                     demands.setdefault(key, []).append(
                         (
-                            pod.accelerator_count,
+                            pods[pod_index].accelerator_count,
                             action.job_id,
-                            rank.placement.rank_id or f"rank[{index:08d}]",
-                            pod_index
-                            // rank.placement.pipeline_parallelism,  # TODO (hetarth): document this business logic
-                            pod_index % rank.placement.pipeline_parallelism,
+                            placement.rank_id or f"rank[{index:08d}]",
+                            chain,
+                            stage,
                         )
                     )
         for key, requests in demands.items():
@@ -681,10 +828,7 @@ class ResourceMapManager:
             for count, jid, rid, chain, pod in sorted(
                 requests, key=lambda item: (-item[0], *item[1:])
             ):
-                fitting = [
-                    (available, index) for index, available in enumerate(free) if available >= count
-                ]
-                if not fitting:
+                if not self._place_pod(free, count):
                     return ResourceSimulation(
                         False,
                         [
@@ -701,14 +845,12 @@ class ResourceMapManager:
                             }
                         ],
                     )
-                _, index = min(fitting)
-                free[index] -= count
         return ResourceSimulation(True, [], remaining)
 
     def check_resource_feasibility(
-        self, plan, snapshot: GlobalPlanningSnapshot
+        self, plan, snapshot: GlobalPlanningSnapshot, *, overlap: bool = False
     ) -> ResourceSimulation:
-        return self.simulate_plan_resources(plan, snapshot)
+        return self.simulate_plan_resources(plan, snapshot, overlap=overlap)
 
     @staticmethod
     def build_keep_all_plan(snapshot: GlobalPlanningSnapshot):

@@ -4,10 +4,9 @@ import math
 from contextlib import suppress
 
 from src.agent.exploration.eig import find_eligible_paths
-from src.agent.planning.decision import current_ranks
 from src.agent.planning.scoring import LATENCY, TPS, account_service, demand, fleet_value
 from src.core.models import ActionType
-from src.system.infra.resource_map import ResourceMapManager
+from src.system.infra.resource_map import current_ranks
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2 as rm
 
 WEIGHTS = {"service": 0.7, "output": 0.2, "spend": 0.1}
@@ -49,7 +48,7 @@ def select_finalists(solver, count=4):
 def _running_spend(session, assignment):
     """Use the RM packing witness: all ranks sharing a paid node incur one charge."""
     plan = session.solver.proposal(assignment.choices)
-    witness = ResourceMapManager().simulate_plan_resources(plan, session.snapshot)
+    witness = session.solver.resource_map.simulate_plan_resources(plan, session.snapshot)
     if not witness.feasible:
         return None
     total = 0.0

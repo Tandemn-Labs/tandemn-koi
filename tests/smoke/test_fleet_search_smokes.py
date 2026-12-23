@@ -586,7 +586,9 @@ def test_worked_tick_through_handles_accounts_for_both_clusters_and_rechecks_lea
         assert result.target["C"][0].rank_id == "c"
         assert result.action_for("C").type == ActionType.KEEP
         assert result.diagnostics["failed_assumptions"]
-        assert not result.deliverable
+        assert result.deliverable and not result.operator_blockers
+        assert any("current adapter" in issue for issue in result.operator_warnings)
+        assert any("pool selection" in issue for issue in result.operator_warnings)
 
 
 def test_integrity_seal_checks_the_complete_decision_including_accounting():

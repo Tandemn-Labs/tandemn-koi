@@ -86,6 +86,8 @@ TEMPERATURE_PER_PHASE = (0.1, 0.5, 0.7, 0.2, 0.4)  # temperature per FSM phase
 
 # Ladder sizing
 FOOTPRINT_FLEET_FRACTION = 0.35
+# TODO: allow per-job headroom_factor once submission and Store carry a sizing policy.
+SIZING_HEADROOM_FACTOR = 1.5
 # Online replicas must run below saturation so p99 TTFT holds: queue wait
 # grows ~ rho/(1-rho) of service time, so leave headroom. Batch ignores this
 # (no per-request latency SLO) and runs at ~1.0.

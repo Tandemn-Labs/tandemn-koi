@@ -13,5 +13,6 @@ __pycache__
 .mypy_cache
 .import_linter_cache
 logs
+plans
 docs
 tests

@@ -19,7 +19,7 @@ RAW_STATE_FIELDS = {
     "S3_SLOW_UPDATE": ("new_slow_state", "confidence_diagnostics", "slow_update_diagnostics"),
     "S4_AGENTIC_PLAN": ("candidate_plan",),
     "S5_VALIDATE_PLAN": ("validated_plan", "s5_repair_count"),
-    "S6_DEPLOY": ("validated_plan", "deploy_acks"),
+    "S6_DEPLOY": ("validated_plan", "plan_exports", "deploy_acks"),
 }
 CURATED_STATE_FIELDS = {
     "S0_ENTER_TICK": ("deployment_reconciliation",),
@@ -27,7 +27,7 @@ CURATED_STATE_FIELDS = {
     "S2_VALIDATE": ("mechanism_diagnostics", "active_health"),
     "S3_SLOW_UPDATE": ("confidence_diagnostics", "slow_update_diagnostics"),
     "S5_VALIDATE_PLAN": ("s5_repair_count",),
-    "S6_DEPLOY": ("deploy_acks",),
+    "S6_DEPLOY": ("plan_exports", "deploy_acks"),
 }
 _COMPACT_LIMITS = {
     "no-llm": {"depth": 4, "items": 8, "string": 500},
@@ -133,6 +133,7 @@ class DebugLogger:
             "states": [state.value for state in getattr(ctx, "state_history", [])],
             "evidence_rows": len(getattr(ctx, "evidence_rows", []) or []),
             "deploy_acks": getattr(ctx, "deploy_acks", []),
+            "plan_exports": getattr(ctx, "plan_exports", {}),
             "planning_failure": getattr(ctx, "planning_failure", []),
             "deployment_reconciliation": _compact(
                 getattr(ctx, "deployment_reconciliation", []), "no-llm"
@@ -211,6 +212,7 @@ def _plan_summary(plan: Any) -> dict[str, Any] | None:
                 cid: len(manifest["spec"]["ranks"]) for cid, manifest in plan.cluster_plans.items()
             },
             operator_blockers=plan.operator_blockers,
+            operator_warnings=plan.operator_warnings,
         )
     return summary
 

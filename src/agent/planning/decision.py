@@ -8,9 +8,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from uuid import NAMESPACE_URL, uuid5
 
-from src.core.models import LADDER_ACTIONS, ActionType, Placement, Plan, RankPlanningView
-from src.system.infra.resource_map import GlobalPlanningSnapshot
-from tandemn.resourcemap.v1alpha1 import resource_map_pb2 as rm
+from src.core.models import LADDER_ACTIONS, ActionType, Placement, Plan
+from src.system.infra.resource_map import GlobalPlanningSnapshot, current_ranks, execution_key
 
 
 @dataclass
@@ -22,6 +21,7 @@ class FleetPlan(Plan):
     deferred: dict[str, str] = field(default_factory=dict)
     cluster_plans: dict[str, dict] = field(default_factory=dict)
     operator_blockers: list[str] = field(default_factory=list)
+    operator_warnings: list[str] = field(default_factory=list)
     score: dict = field(default_factory=dict)
     exposure: dict[str, float] = field(default_factory=dict)
     budget: dict = field(default_factory=dict)
@@ -30,11 +30,22 @@ class FleetPlan(Plan):
 
     @property
     def deliverable(self) -> bool:
-        """Only complete supported cluster objects may cross the submission boundary."""
+        """The complete target can be exported. This does not certify a live adapter."""
         return bool(self.cluster_plans) and not self.operator_blockers
+
+    @property
+    def projection(self) -> tuple[dict, list[str]]:
+        """Canonical projection and its diagnostics, shared by S5 and trace replay."""
+        return self.cluster_plans, self.operator_blockers or self.operator_warnings
 
     def to_dict(self) -> dict:
         """Serialize the Koi decision with full desired placements, including unchanged ranks."""
+        actions = []
+        for action in self.actions:
+            record = action.to_dict()
+            if action.predicted_y is not None:
+                record["predicted_y"] = deepcopy(action.predicted_y)
+            actions.append(record)
         return {
             "tick": self.tick,
             "koi_version": self.koi_version,
@@ -42,9 +53,10 @@ class FleetPlan(Plan):
             "jobs": deepcopy(self.jobs),
             "target": {j: [p.to_dict() for p in ranks] for j, ranks in self.target.items()},
             "deferred": dict(self.deferred),
-            "actions": [a.to_dict() for a in self.actions],
+            "actions": actions,
             "cluster_plans": deepcopy(self.cluster_plans),
             "operator_blockers": list(self.operator_blockers),
+            "operator_warnings": list(self.operator_warnings),
             "deliverable": self.deliverable,
             "score": deepcopy(self.score),
             "exposure": dict(self.exposure),
@@ -53,17 +65,99 @@ class FleetPlan(Plan):
             "diagnostics": deepcopy(self.diagnostics),
         }
 
+    @classmethod
+    def from_raw(cls, raw, tick: int | None = None, *, job_kinds=None) -> "FleetPlan":
+        """Restore a full decision. Never interpret a missing target as an empty cluster."""
+        if isinstance(raw, cls):
+            raw = raw.to_dict()
+        if (
+            not isinstance(raw, dict)
+            or not {"jobs", "target", "cluster_plans", "actions"} <= raw.keys()
+        ):
+            raise ValueError(
+                "expected a complete FleetPlan with jobs, target, actions and cluster_plans"
+            )
+        data = deepcopy(raw)
+        recorded_tick = data.get("tick")
+        if (
+            type(recorded_tick) is not int
+            or not 0 <= recorded_tick < 2**63
+            or (tick is not None and recorded_tick != tick)
+        ):
+            raise ValueError("fleet plan tick missing or inconsistent")
+        jobs, target = data["jobs"], data["target"]
+        if (
+            not isinstance(jobs, dict)
+            or not isinstance(target, dict)
+            or jobs.keys() != target.keys()
+        ):
+            raise ValueError("fleet target must cover exactly the recorded jobs")
+        kinds = {}
+        placements = {}
+        for jid, job in jobs.items():
+            if (
+                not isinstance(jid, str)
+                or not jid.strip()
+                or not isinstance(job, dict)
+                or job.get("kind") not in ("online", "batch")
+                or not isinstance(job.get("model_id"), str)
+                or not job["model_id"].strip()
+                or not isinstance(target[jid], list)
+                or (job_kinds is not None and job_kinds.get(jid) != job["kind"])
+            ):
+                raise ValueError(f"{jid}: invalid fleet job or target")
+            kinds[jid] = job["kind"]
+            placements[jid] = tuple(
+                Placement.from_dict(p, job_kind=job["kind"]) for p in target[jid]
+            )
+        plan = Plan.from_raw(data, recorded_tick, job_kinds=kinds)
+        restored = cls(
+            tick=recorded_tick,
+            actions=plan.actions,
+            tick_rationale=plan.tick_rationale,
+            koi_version=plan.koi_version,
+            jobs=jobs,
+            target=placements,
+            cluster_plans=data["cluster_plans"],
+            deferred=data.get("deferred", {}),
+            operator_blockers=data.get("operator_blockers", []),
+            operator_warnings=data.get("operator_warnings", []),
+            score=data.get("score", {}),
+            exposure=data.get("exposure", {}),
+            budget=data.get("budget", {}),
+            revision=data.get("revision", {}),
+            diagnostics=data.get("diagnostics", {}),
+        )
+        restored.validate_target()
+        return restored
 
-def current_ranks(view) -> list[RankPlanningView]:
-    """Missing RM observations do not cancel an outstanding placement."""
-    if view.job["status"] not in {"pending", "running"}:
-        return []
-    return [
-        rank
-        for _, rank in sorted(view.ranks.items())
-        if rank.resource_state is None
-        or rank.resource_state.status.phase != rm.WORKLOAD_PHASE_FAILED
-    ]
+    def validate_target(self) -> None:
+        """Check action, desired-state and CRD views against each other without live reads."""
+        if self.job_ids() != self.jobs.keys() or len(self.actions) != len(self.jobs):
+            raise ValueError("expected one decision per job")
+        if self.target.keys() != self.jobs.keys():
+            raise ValueError("incomplete fleet target")
+        if self.deferred.keys() != {a.job_id for a in self.actions if a.type == ActionType.DEFER}:
+            raise ValueError("inconsistent fleet deferrals")
+        for action in self.actions:
+            jid = action.job_id
+            ranks = self.target[jid]
+            if action.type in LADDER_ACTIONS:
+                if tuple(r.placement for r in action.ladder or []) != ranks:
+                    raise ValueError(f"{jid}: action differs from fleet target")
+            elif action.type not in (ActionType.KEEP, ActionType.DEFER) or action.ladder:
+                raise ValueError(f"{jid}: invalid fleet action")
+            if bool(ranks) != (action.type != ActionType.DEFER):
+                raise ValueError(f"{jid}: incomplete rank list")
+            _validate_ranks(jid, self.jobs[jid]["kind"], ranks)
+
+        if not isinstance(self.cluster_plans, dict):
+            raise ValueError("expected cluster_plans keyed by cluster ID")
+        if not self.cluster_plans and self.operator_blockers:
+            return
+        expected = _manifests(self.tick, self.jobs, self.target, self.cluster_plans.keys())
+        if self.cluster_plans != expected:
+            raise ValueError("cluster plans differ from fleet target")
 
 
 def committed_ranks(view):
@@ -78,14 +172,6 @@ def committed_ranks(view):
     ):
         return live
     return [r for _, r in sorted(view.ranks.items())]
-
-
-def execution_key(placement: Placement) -> str:
-    """The operator freezes execution, but allows bounds to change under a stable ID."""
-    values = placement.to_dict()
-    for key in ("rank_id", "rank_traffic_share", "min_chains", "max_chains"):
-        values.pop(key, None)
-    return json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def identify_ranks(snapshot, job_id: str, placements: list[Placement]) -> list[Placement]:
@@ -106,14 +192,19 @@ def identify_ranks(snapshot, job_id: str, placements: list[Placement]) -> list[P
             raise ValueError(f"{job_id}: invalid or repeated retained rank")
         ids[index] = p.rank_id
         available.remove(old.placement)
-    for exact in (True, False):
+    for exact in ("all", "bounds", "share", "any"):
         for index, placement in enumerate(ordered):
             if index in ids:
                 continue
             for old in available:
                 if execution_key(old) != execution_key(placement):
                     continue
-                if exact and (old.min_chains, old.max_chains) != (
+                if (
+                    exact in {"all", "share"}
+                    and old.rank_traffic_share != placement.rank_traffic_share
+                ):
+                    continue
+                if exact in {"all", "bounds"} and (old.min_chains, old.max_chains) != (
                     placement.min_chains,
                     placement.max_chains,
                 ):
@@ -123,19 +214,44 @@ def identify_ranks(snapshot, job_id: str, placements: list[Placement]) -> list[P
                 ids[index] = old.rank_id
                 available.remove(old)
                 break
+    # Before RM observes a new rank, repeated exports must still name the same resource.
+    # Only the live matching above can reuse a previously recorded ID.
+    reserved = set(view.ranks)
+    reserved.update(
+        row["rank_id"] for row in snapshot.recent_rank_failures if row["job_id"] == job_id
+    )
     result = []
     ordinal: Counter[str] = Counter()
     for index, placement in enumerate(ordered):
         rank_id = ids.get(index)
-        if not rank_id:
+        if rank_id is None:
             key = execution_key(placement)
-            identity = [snapshot.tick, job_id, key, ordinal[key]]
-            ordinal[key] += 1
-            rank_id = str(uuid5(NAMESPACE_URL, json.dumps(identity)))
-            if rank_id in view.ranks:
-                raise ValueError(f"{job_id}: new rank conflicts with an existing deployment")
+            while True:
+                identity = [job_id, view.job["model_id"], view.job["kind"], key, ordinal[key]]
+                ordinal[key] += 1
+                rank_id = str(uuid5(NAMESPACE_URL, json.dumps(identity)))
+                if rank_id not in reserved:
+                    reserved.add(rank_id)
+                    break
         result.append(replace(placement, rank_id=rank_id))
     return result
+
+
+def _validate_ranks(jid, kind, ranks):
+    ids = set()
+    share_sum = 0.0
+    for placement in ranks:
+        rid = placement.rank_id
+        if not isinstance(rid, str) or not rid.strip() or rid in ids:
+            raise ValueError(f"{jid}: missing or duplicate rank ID")
+        ids.add(rid)
+        share = placement.rank_traffic_share
+        if type(share) not in (int, float) or not 0 < share <= 1:
+            raise ValueError(f"{jid}: rank traffic share must be in (0, 1]")
+        share_sum += share
+        placement.validate_job_kind(kind)
+    if ranks and not math.isclose(share_sum, 1.0, rel_tol=1e-6):
+        raise ValueError(f"{jid}: assigned shares must sum to one")
 
 
 def complete_target(
@@ -164,24 +280,14 @@ def complete_target(
         ranks = committed_ranks(view) if action.type == ActionType.KEEP else action.ladder or []
         if active and not ranks:
             raise ValueError(f"{jid}: active intent missing; cannot infer an empty target")
-        ids = set()
-        share_sum = 0.0
-        for rank in ranks:
-            p = rank.placement
-            if not isinstance(p.rank_id, str) or not p.rank_id.strip() or p.rank_id in ids:
-                raise ValueError(f"{jid}: missing or duplicate rank ID")
-            ids.add(p.rank_id)
-            share = p.rank_traffic_share
-            if share is None or isinstance(share, bool) or not 0 < share <= 1:
-                raise ValueError(f"{jid}: rank traffic share must be in (0, 1]")
-            share_sum += share
-            p.validate_job_kind(view.job["kind"])
+        placements = tuple(deepcopy(r.placement) for r in ranks)
+        _validate_ranks(jid, view.job["kind"], placements)
+        for p in placements:
+            assert p.rank_id is not None
             old = view.ranks.get(p.rank_id)
             if old and execution_key(old.placement) != execution_key(p):
                 raise ValueError(f"{jid}/{p.rank_id}: execution change requires a new rank ID")
-        if ranks and not math.isclose(share_sum, 1.0, rel_tol=1e-6):
-            raise ValueError(f"{jid}: assigned shares must sum to one")
-        result[jid] = tuple(deepcopy(r.placement) for r in ranks)
+        result[jid] = placements
     return result
 
 
@@ -230,6 +336,9 @@ _OWNED = (
 def engine_args(placement: Placement) -> dict[str, str]:
     """Translate lossless argv tokens only; the CRD has no ordering or duplicate-key semantics."""
     params = placement.launch_config()
+    # Job labels stay on the internal placement. They are neither CLI flags nor
+    # labels for the whole cluster's shared ClusterPlan object.
+    params.pop("misc_kubernetes_labels", None)
     args: dict[str, str] = {}
     if placement.engine_name == "vllm":
         for field_name, flag in _VLLM_ARGUMENTS.items():
@@ -241,7 +350,7 @@ def engine_args(placement: Placement) -> dict[str, str]:
     tokens = params.pop("extra_args", [])
     for key in ("engine_name", "engine_version", "inference_framework"):
         params.pop(key, None)
-    for key in ("pd_enabled", "lmcache_enabled", "spec_decoding_enabled", "misc_kubernetes_labels"):
+    for key in ("pd_enabled", "lmcache_enabled", "spec_decoding_enabled"):
         if not params.get(key):
             params.pop(key, None)
     for key in ("moe_expert_parallelism", "moe_tensor_parallelism"):
@@ -272,20 +381,30 @@ def engine_args(placement: Placement) -> dict[str, str]:
     return args
 
 
-def _rank_spec(job: dict, p: Placement) -> dict:
+def rank_spec(jid: str, job: dict, p: Placement) -> dict:
+    """Render one operator RankSpec, excluding Koi metadata and global routing."""
+    if (
+        not jid.strip()
+        or not p.rank_id
+        or not p.rank_id.strip()
+        or job["kind"] not in {"online", "batch"}
+    ):
+        raise ValueError("invalid job, rank identity or workload kind")
     if not all(
         isinstance(v, str) and v.strip() for v in (p.engine_name, p.engine_version, job["model_id"])
     ):
         raise ValueError("model, engine and engine-version must be resolved")
     if max(p.tensor_parallelism, p.pipeline_parallelism, p.max_chains) >= 2**31:
         raise ValueError("chain bounds or parallelism exceed int32")
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?", p.node_type_id):
+        raise ValueError("node-type-id is not a valid Kubernetes label value")
     executors: dict = {"engine": p.engine_name, "engine-version": p.engine_version}
     if p.inference_framework:
         executors["framework"] = p.inference_framework
     if args := engine_args(p):
         executors["engine-args"] = args
     return {
-        "job-id": job["job_id"],
+        "job-id": jid,
         "rank-id": p.rank_id,
         "type": job["kind"],
         "model": job["model_id"],
@@ -303,24 +422,53 @@ def _rank_spec(job: dict, p: Placement) -> dict:
     }
 
 
+def _manifests(tick, jobs, target, sources):
+    if type(tick) is not int or not 0 <= tick < 2**63:
+        raise ValueError("plan-id must fit a nonnegative int64")
+    ranks: dict[str, list] = {cid: [] for cid in sources}
+    for jid, ladder in sorted(target.items()):
+        for p in sorted(ladder, key=lambda item: item.rank_id or ""):
+            try:
+                spec = rank_spec(jid, jobs[jid], p)
+            except ValueError as exc:
+                raise ValueError(f"{jid}/{p.rank_id}: {exc}") from exc
+            ranks.setdefault(p.cluster_id, []).append(spec)
+    return {
+        cid: {
+            "apiVersion": "planner.tandemn.com/v1alpha1",
+            "kind": "ClusterPlan",
+            "metadata": {"name": "koi"},
+            "spec": {"cluster-id": cid, "plan-id": tick, "ranks": items},
+        }
+        for cid, items in sorted(ranks.items())
+    }
+
+
 def project_cluster_plans(
     target: dict[str, tuple[Placement, ...]], snapshot
 ) -> tuple[dict, list[str]]:
-    """Render complete previews, never a partial rank list when translation fails."""
-    if not 0 <= snapshot.tick < 2**63:
-        return {}, ["plan-id must fit a nonnegative int64"]
+    """Return complete manifests and runtime warnings, or no manifests and a blocking error."""
     if set(target) != set(snapshot.get_canonical_job_states()):
         return {}, ["incomplete fleet target"]
     clusters = {c.cluster.cluster_id: c for c in snapshot.resource_map.cluster_resource_maps}
-    ranks: dict[str, list] = {}
-    blockers = []
+    sources = set()
+    warnings = []
     for view in snapshot.active_jobs():
         for rank in current_ranks(view):
             # Include an explicit empty source on a deliberate last-rank migration.
             source = rank.placement.cluster_id
             if source not in clusters:
                 return {}, [f"{source}: previously active cluster missing from snapshot"]
-            ranks.setdefault(source, [])
+            sources.add(source)
+    # Only affirmative completion on a reported cluster authorizes clearing
+    # its last placement. A missing cluster is not an empty cluster.
+    for view in snapshot.job_intents.values():
+        if view.job["status"] == "finished":
+            sources.update(
+                rank.placement.cluster_id
+                for rank in view.ranks.values()
+                if rank.placement.cluster_id in clusters
+            )
     for jid, ladder in sorted(target.items()):
         view = snapshot.get_job_detail(jid)
         job = view.job
@@ -331,51 +479,45 @@ def project_cluster_plans(
         live = {r.placement.rank_id for r in current_ranks(view)}
         if any(p.rank_id in view.ranks and p.rank_id not in live for p in ladder):
             return {}, [f"{jid}: partial failure; reconcile recorded routing before delivery"]
-        if len({p.rank_id for p in ladder}) != len(ladder):
-            return {}, [f"{jid}: duplicate rank identity"]
+        try:
+            _validate_ranks(jid, job["kind"], ladder)
+        except ValueError as exc:
+            return {}, [str(exc)]
         if len(ladder) > 1:
-            blockers.append(f"{jid}: traffic shares require separate routing support")
+            warnings.append(f"{jid}: apply traffic shares through the global router")
+        if any(p.misc_kubernetes_labels for p in ladder):
+            warnings.append(f"{jid}: job labels retained in Koi; RankSpec has no pod label field")
         for p in sorted(ladder, key=lambda item: item.rank_id or ""):
             prefix = f"{jid}/{p.rank_id}"
             try:
                 node = snapshot.get_node_type(*p.target)
-                spec = _rank_spec(job, p)
             except (KeyError, ValueError, TypeError) as exc:
                 return {}, [f"{prefix}: {exc}"]
-            if not p.rank_id or not p.rank_id.strip() or job["kind"] not in {"online", "batch"}:
-                return {}, [f"{prefix}: invalid rank identity or workload kind"]
-            ranks.setdefault(p.cluster_id, []).append(spec)
             if (job["kind"], p.inference_framework, p.engine_name) != (
                 "online",
                 "nvidia-dynamo",
                 "vllm",
             ):
-                blockers.append(f"{prefix}: current adapter requires online/nvidia-dynamo/vllm")
+                warnings.append(f"{prefix}: current adapter requires online/nvidia-dynamo/vllm")
             elif p.engine_version != "0.33.0":
-                blockers.append(
+                warnings.append(
                     f"{prefix}: verify a matching custom profile for vLLM {p.engine_version}"
                 )
-            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?", p.node_type_id):
-                blockers.append(f"{prefix}: node-type-id is not a valid Kubernetes label value")
-            elif node.instance_type and p.node_type_id != node.instance_type:
-                blockers.append(f"{prefix}: node-type-id differs from the instance-type selector")
+            if node.instance_type and p.node_type_id != node.instance_type:
+                warnings.append(f"{prefix}: node-type-id differs from the instance-type selector")
             if len(clusters[p.cluster_id].capacity_pools) > 1:
-                blockers.append(f"{prefix}: operator does not enforce pool selection")
-    return {
-        cid: {
-            "apiVersion": "planner.tandemn.com/v1alpha1",
-            "kind": "ClusterPlan",
-            "metadata": {"name": "koi"},
-            "spec": {"cluster-id": cid, "plan-id": snapshot.tick, "ranks": items},
-        }
-        for cid, items in sorted(ranks.items())
-    }, blockers
+                warnings.append(f"{prefix}: operator does not enforce pool selection")
+    try:
+        jobs = {jid: snapshot.job_intents[jid].job for jid in target}
+        return _manifests(snapshot.tick, jobs, target, sources), warnings
+    except (TypeError, ValueError) as exc:
+        return {}, [str(exc)]
 
 
 def materialize(plan: Plan, snapshot, **diagnostics) -> FleetPlan:
     """Keep routing, evidence and planner annotations outside the operator's desired state."""
     target = complete_target(plan, snapshot)
-    manifests, blockers = project_cluster_plans(target, snapshot)
+    manifests, issues = project_cluster_plans(target, snapshot)
     return FleetPlan(
         tick=plan.tick,
         actions=deepcopy(plan.actions),
@@ -392,6 +534,7 @@ def materialize(plan: Plan, snapshot, **diagnostics) -> FleetPlan:
             if a.type == ActionType.DEFER
         },
         cluster_plans=manifests,
-        operator_blockers=blockers,
+        operator_blockers=[] if manifests else issues,
+        operator_warnings=issues if manifests else [],
         **deepcopy(diagnostics),
     )

@@ -478,12 +478,9 @@ class KoiAgentHarness:
             ):
                 return ["S5 score or choices differ from the verified assignment"]
             target = complete_target(plan, snapshot)
-            if target != plan.target or project_cluster_plans(target, snapshot) != (
-                plan.cluster_plans,
-                plan.operator_blockers,
-            ):
+            if target != plan.target or project_cluster_plans(target, snapshot) != plan.projection:
                 return ["S5 desired ranks or operator projection changed"]
-            model = TransitionModel(snapshot, s.transitions.limits)
+            model = TransitionModel(snapshot, s.transitions.limits, self.validator.resource_map)
             exposure, violations = model.verify(model.change(a) for a in plan.actions)
             if plan.exposure != exposure:
                 violations.append("S5 exposure differs from S4")
