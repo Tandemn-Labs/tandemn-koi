@@ -231,22 +231,14 @@ class JobSubmissionResponse(RequestModel):
     status: Literal["queued"] = "queued"
 
 
+class JobListItem(RequestModel):
+    job_id: str
+
+
 class JobStatusResponse(RequestModel):
     job_id: str
     kind: Literal["online", "batch"]
     status: Literal["queued", "pending", "running", "finished", "failed"]
-
-
-class JobSla(RequestModel):
-    target_p99_ttft_ms: float | None
-    target_p99_tpot_ms: float | None
-    deadline_hrs: float | None
-
-
-class JobWorkloadSummary(RequestModel):
-    total_token_budget: int | None
-    request_arrival_rate: float | None
-    max_concurrent_streaming: float | None
 
 
 class JobPlacement(RequestModel):
@@ -302,20 +294,6 @@ class JobPlacementDetail(JobPlacement):
     max_chunked_steps_per_request: int | None
     extra_args: list[str] | None
     misc_kubernetes_labels: list[str] | None
-
-
-class JobSummary(JobStatusResponse):
-    model_id: str
-    priority_class: str | None
-    sla: JobSla
-    workload: JobWorkloadSummary
-    requested_replicas: int = Field(
-        description="Sum of max_chains across configured ranks, not observed runtime replicas."
-    )
-    min_replicas: int = Field(
-        description="Sum of min_chains across configured ranks, not observed runtime replicas."
-    )
-    placements: list[JobPlacement]
 
 
 class StoredJobSpec(RequestModel):

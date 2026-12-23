@@ -148,75 +148,12 @@ class ApiSmokeTests(unittest.TestCase):
     def test_list_jobs(self):
         app.state.pool = MagicMock()
         execute = app.state.pool.connection.return_value.__enter__.return_value.execute
-        rows = [
-            {
-                "job_id": str(i),
-                "model_id": "test",
-                "kind": "online" if i < 3 else "batch",
-                "status": status,
-                "priority_class": None,
-                "target_p99_ttft_ms": 500 if i < 3 else None,
-                "target_p99_tpot_ms": 50 if i < 3 else None,
-                "deadline_hrs": None if i < 3 else 12,
-                "total_token_budget": 5000 if i >= 3 else None,
-                "request_arrival_rate": 10.0 if i < 3 else None,
-                "max_concurrent_streaming": None,
-                "requested_replicas": i,
-                "min_replicas": 1 if i else 0,
-                "placements": [
-                    {
-                        "rank_id": f"rank-{i}",
-                        "cluster_id": f"cluster-{i}",
-                        "pool_id": "h100",
-                        "node_type_id": "h100-8",
-                        "role": "aggregate",
-                        "cloud": "aws",
-                        "region": "us-west-2",
-                        "zone": "us-west-2a",
-                        "market": "on_demand",
-                        "accelerator_type": "H100",
-                        "tensor_parallelism": 2,
-                        "pipeline_parallelism": 1,
-                        "engine_name": "vllm",
-                        "engine_version": "1.0.3",
-                        "inference_framework": "dynamo",
-                        "rank_traffic_share": 1.0,
-                        "min_chains": 1,
-                        "max_chains": i,
-                    }
-                ]
-                if i
-                else [],
-            }
-            for i, status in enumerate(["queued", "pending", "running", "finished", "failed"])
-        ]
+        rows = [{"job_id": "job-a"}, {"job_id": "job-b"}]
         execute.return_value.fetchall.side_effect = [[], rows]
-        expected_rows = []
-        for row in rows:
-            expected = dict(row)
-            expected["sla"] = {
-                key: expected.pop(key)
-                for key in ("target_p99_ttft_ms", "target_p99_tpot_ms", "deadline_hrs")
-            }
-            expected["workload"] = {
-                key: expected.pop(key)
-                for key in (
-                    "total_token_budget",
-                    "request_arrival_rate",
-                    "max_concurrent_streaming",
-                )
-            }
-            expected_rows.append(expected)
-        for expected in ([], expected_rows):
+        for expected in ([], rows):
             response = self.client.get("/jobs")
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json(), {"jobs": expected})
-        statement = execute.call_args.args[0]
-        self.assertIn("LEFT JOIN placement ON placement.job_id = jobs.job_id", statement)
-        self.assertIn("COALESCE(SUM(placement.max_chains), 0) AS requested_replicas", statement)
-        self.assertIn("COALESCE(SUM(placement.min_chains), 0) AS min_replicas", statement)
-        self.assertIn("ORDER BY placement.rank_id", statement)
-        self.assertNotIn("DISTINCT jsonb_build_object", statement)
 
     def test_get_submitted_job(self):
         app.state.pool = MagicMock()
@@ -345,6 +282,13 @@ class ApiSmokeTests(unittest.TestCase):
         execute.return_value.fetchone.return_value = None
         self.assertEqual(self.client.get("/job/missing").status_code, 404)
 
+    def test_job_cancellation_unavailable(self):
+        self.assertEqual(self.client.post("/job/job-a/cancel").status_code, 503)
+
+        app.state.pool = MagicMock()
+        app.state.pool.connection.side_effect = OperationalError()
+        self.assertEqual(self.client.post("/job/job-a/cancel").status_code, 503)
+
     def test_job_errors(self):
         app.state.pool = MagicMock()
         execute = app.state.pool.connection.return_value.__enter__.return_value.execute
@@ -453,10 +397,8 @@ class ApiSmokeTests(unittest.TestCase):
         spec = self.client.get("/openapi.json").json()
         for name in (
             "JobDetail",
-            "JobPlacement",
             "JobPlacementDetail",
-            "JobSummary",
-            "JobWorkloadSummary",
+            "JobListItem",
             "JobPlanEvidence",
             "JobPlanRankEvidence",
         ):

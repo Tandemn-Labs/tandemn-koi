@@ -243,7 +243,7 @@ class ResourceMapManager:
                 row["job_id"]: JobPlanningView(row, {})
                 for row in conn.execute(
                     "SELECT * FROM jobs WHERE status IN ('queued', 'pending', 'running') "
-                    "OR job_id = ANY(%s) ORDER BY job_id",
+                    "OR (status <> 'finished' AND job_id = ANY(%s)) ORDER BY job_id",
                     (sorted(observed_job_ids),),
                 )
             }
@@ -291,7 +291,10 @@ class ResourceMapManager:
         phases_by_job: dict[str, set[int]] = {}
         for cluster in resource_map.cluster_resource_maps:
             for observed in cluster.jobs:
-                view = jobs[observed.job_id]
+                # Finished workloads may still be reported and count against raw capacity.
+                view = jobs.get(observed.job_id)
+                if view is None:
+                    continue
                 phases = phases_by_job.setdefault(observed.job_id, set())
                 phases.add(observed.status.phase)
                 for rank in observed.ranks:
@@ -339,8 +342,9 @@ class ResourceMapManager:
             for job in cluster.jobs
         }
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cursor:
+            # A completion request can arrive after this snapshot was captured.
             cursor.executemany(
-                "UPDATE jobs SET status = %s WHERE job_id = %s",
+                "UPDATE jobs SET status = %s WHERE job_id = %s AND status <> 'finished'",
                 [
                     (view.job["status"], jid)
                     for jid, view in sorted(snapshot.job_intents.items())

@@ -12,12 +12,12 @@ from psycopg_pool import PoolTimeout
 from src.system.api.schemas import (
     JobDetail,
     JobIntent,
+    JobListItem,
     JobPlacementDetail,
     JobPlanEvidence,
     JobPlanRankEvidence,
     JobSubmissionRequest,
     JobSubmissionResponse,
-    JobSummary,
     StoredJobSpec,
 )
 from src.system.db.postgres import postgres_pool
@@ -44,17 +44,16 @@ async def health() -> dict[str, str]:
 
 
 @contextmanager
-def _job_reader(request: Request):
+def _job_connection(request: Request, operation: str = "lookup"):
     pool = getattr(request.app.state, "pool", None)
     if request.app.state.shutting_down or pool is None:
-        raise HTTPException(503, "Job lookup temporarily unavailable")
+        raise HTTPException(503, f"Job {operation} temporarily unavailable")
     try:
         with pool.connection() as conn:
             yield conn
     except (OperationalError, PoolTimeout) as exc:
-        log.exception("Database unavailable during job lookup")
-        raise HTTPException(503, "Job lookup temporarily unavailable") from exc
-
+        log.exception("Database unavailable during job %s", operation)
+        raise HTTPException(503, f"Job {operation} temporarily unavailable") from exc
 
 
 @app.post("/job", status_code=status.HTTP_202_ACCEPTED)
@@ -98,86 +97,29 @@ def submit_job(submission: JobSubmissionRequest, request: Request) -> JobSubmiss
     return receipt
 
 
+@app.post(
+    "/job/{job_id}/cancel",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={404: {"description": "Job not found"}, 503: {"description": "Database unavailable"}},
+)
+def cancel_job(job_id: str, request: Request) -> None:
+    """Mark a workload as finished and retain its stored placements and history."""
+    with _job_connection(request, "cancellation") as conn:
+        job = conn.execute(
+            "UPDATE jobs SET status = 'finished' WHERE job_id = %s RETURNING job_id", (job_id,)
+        ).fetchone()
+        if job is None:
+            raise HTTPException(404, "Job not found")
+
 
 @app.get("/jobs")
-def list_jobs(request: Request) -> dict[str, list[JobSummary]]:
-    """List all workloads, including finished and failed jobs.
-
-    Replica counts and placements describe committed configuration, not runtime observations.
-    """
-    with _job_reader(request) as conn:
+def list_jobs(request: Request) -> dict[str, list[JobListItem]]:
+    """List IDs for jobs with a stored status of running."""
+    with _job_connection(request) as conn:
         rows = conn.execute(
-            """
-            SELECT
-                jobs.job_id,
-                jobs.model_id,
-                jobs.kind,
-                jobs.status,
-                jobs.priority_class,
-                jobs.target_p99_ttft_ms,
-                jobs.target_p99_tpot_ms,
-                jobs.deadline_hrs,
-                jobs.total_token_budget,
-                jobs.request_arrival_rate,
-                jobs.max_concurrent_streaming,
-                COALESCE(SUM(placement.max_chains), 0) AS requested_replicas,
-                COALESCE(SUM(placement.min_chains), 0) AS min_replicas,
-                COALESCE(
-                    jsonb_agg(
-                        jsonb_build_object(
-                            'rank_id', placement.rank_id,
-                            'cluster_id', placement.cluster_id,
-                            'pool_id', placement.pool_id,
-                            'node_type_id', placement.node_type_id,
-                            'role', placement.role,
-                            'cloud', placement.cloud,
-                            'region', placement.region,
-                            'zone', placement.zone,
-                            'market', placement.market,
-                            'accelerator_type', placement.accelerator_type,
-                            'tensor_parallelism', placement.tensor_parallelism,
-                            'pipeline_parallelism', placement.pipeline_parallelism,
-                            'engine_name', placement.engine_name,
-                            'engine_version', placement.engine_version,
-                            'inference_framework', placement.inference_framework,
-                            'rank_traffic_share', placement.rank_traffic_share,
-                            'min_chains', placement.min_chains,
-                            'max_chains', placement.max_chains
-                        ) ORDER BY placement.rank_id
-                    ) FILTER (WHERE placement.job_id IS NOT NULL),
-                    '[]'::jsonb
-                ) AS placements
-            FROM jobs
-            LEFT JOIN placement ON placement.job_id = jobs.job_id
-            GROUP BY jobs.job_id
-            ORDER BY jobs.job_id
-            """
+            "SELECT job_id FROM jobs WHERE status = 'running' ORDER BY job_id"
         ).fetchall()
-    return {
-        "jobs": [
-            JobSummary(
-                job_id=row["job_id"],
-                kind=row["kind"],
-                status=row["status"],
-                model_id=row["model_id"],
-                priority_class=row["priority_class"],
-                sla={
-                    "target_p99_ttft_ms": row["target_p99_ttft_ms"],
-                    "target_p99_tpot_ms": row["target_p99_tpot_ms"],
-                    "deadline_hrs": row["deadline_hrs"],
-                },
-                workload={
-                    "total_token_budget": row["total_token_budget"],
-                    "request_arrival_rate": row["request_arrival_rate"],
-                    "max_concurrent_streaming": row["max_concurrent_streaming"],
-                },
-                requested_replicas=row["requested_replicas"],
-                min_replicas=row["min_replicas"],
-                placements=row["placements"],
-            )
-            for row in rows
-        ]
-    }
+    return {"jobs": [JobListItem(job_id=row["job_id"]) for row in rows]}
 
 
 @app.get("/job/{job_id}")
@@ -187,7 +129,7 @@ def get_job(job_id: str, request: Request) -> JobDetail:
     The evidence belongs to its tick and may predate the current placement.
     Placements represent committed configuration, not observed runtime health or telemetry.
     """
-    with _job_reader(request) as conn:
+    with _job_connection(request) as conn:
         row = conn.execute("SELECT * FROM jobs WHERE job_id = %s", (job_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "Job not found")
@@ -244,7 +186,7 @@ def get_job_plan(job_id: str, request: Request, tick: int = Path(ge=0)) -> JobPl
     The join preserves captured input configuration and observations; it does not
     reconstruct an after-plan placement or substitute the job's current placement.
     """
-    with _job_reader(request) as conn:
+    with _job_connection(request) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -259,13 +201,21 @@ def get_job_plan(job_id: str, request: Request, tick: int = Path(ge=0)) -> JobPl
                 plan_rank.rank_rationale,
                 master_table.job_status,
                 master_table.rank_status,
+                master_table.evidence_env_label,
+                master_table.mechanisms,
+                master_table.mechanism_id AS evidence_mechanism_id,
                 master_table.x_snapshot AS configuration,
                 master_table.v_predicted,
                 master_table.y_predicted,
                 master_table.v_observed,
                 master_table.y_observed,
                 master_table.prediction_lineage,
+                master_table.cusum_per_mechanism,
+                master_table.q_label_per_mechanism,
+                master_table.icp_result_per_edge,
                 master_table.reasoning,
+                master_table.rank_beta,
+                master_table.rank_dro,
                 master_table.j_realized,
                 master_table.created_at AS evidence_created_at
             FROM plans
