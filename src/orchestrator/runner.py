@@ -126,6 +126,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--log-string-limit", type=int, default=1200)
     parser.add_argument("--log-level", default=os.getenv("KOI_LOG_LEVEL", "INFO"))
     parser.add_argument("--log-dir", default=os.getenv("KOI_LOG_DIR", "logs/koi"))
+    parser.add_argument(
+        "--plan-dir",
+        default=os.getenv("KOI_PLAN_DIR", "plans"),
+        help="Root for S6 exports: <plan-dir>/<cluster-id>/plan.yaml",
+    )
     parser.add_argument("--run-id", default=os.getenv("KOI_RUN_ID"))
     parser.add_argument("--trace", choices=("no-llm", "errors", "all"), default="no-llm")
     parser.add_argument(
@@ -351,6 +356,7 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         pool=pool,
         candidate_graph=candidate_graph,
         tick_interval_sec=args.tick_interval_sec,
+        plan_dir=args.plan_dir,
     )
     runner.restore_learning()
     return runner, evidence_store, agent, llm
@@ -422,6 +428,7 @@ def emit_run_manifest(debug_logger: DebugLogger, args: argparse.Namespace) -> No
     payload: dict[str, Any] = {
         "config": {
             "planner": args.planner,
+            "plan_dir": args.plan_dir,
             "prediction_workers": args.prediction_workers,
             "exposure_limits": {
                 group: getattr(args, f"max_{group}_exposure")

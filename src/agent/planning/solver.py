@@ -8,12 +8,12 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import coo_matrix
-from src.agent.planning.decision import complete_target, current_ranks
+from src.agent.planning.decision import complete_target
 from src.agent.planning.scoring import score_plan
 from src.agent.planning.session import fingerprint
 from src.agent.planning.transitions import Change
-from src.core.models import ActionType, Plan, PlanAction, target_key
-from src.system.infra.resource_map import ResourceMapManager
+from src.core.models import ActionType, Plan, PlanAction
+from src.system.infra.resource_map import current_ranks
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,7 @@ class FleetSolver:
         self.inputs = inputs
         self.snapshot = inputs.cluster_snapshot
         self.transitions = transitions
+        self.resource_map = transitions.resource_map
         self.validator = validator
         self.jobs = sorted(self.snapshot.get_canonical_job_states())
         self.options: dict[str, Option] = {}
@@ -122,16 +123,10 @@ class FleetSolver:
             return self.plans[self.by_choices[key]]
         options = [self.options[r] for r in key]
         plan = self.proposal(choices)
-        if destination:
-            exposure, violations = {}, list(self.transitions.conflicts)
-            if self.transitions.outstanding:
-                witness = ResourceMapManager().simulate_plan_resources(plan, self.snapshot)
-                if witness.feasible:
-                    try:
-                        self.transitions.pack(self.transitions.outstanding, witness.remaining)
-                    except ValueError as exc:
-                        violations.append(f"destination loses pending intent: {exc}")
-        else:
+        # C5 below checks the destination including pending Store placements.
+        exposure: dict[str, float] = {}
+        violations: list[str] = []
+        if not destination:
             exposure, violations = self.transitions.verify(o.change for o in options)
         try:
             complete_target(plan, self.snapshot)
@@ -188,7 +183,7 @@ class FleetSolver:
                 pods[key].extend(widths)
         free = dict(self.transitions.free)
         try:
-            free.update(self.transitions.pack(pods))
+            free.update(self.resource_map.pack_pods(pods, free))
         except ValueError:
             return
         candidates = [self.options[r] for r in refs if r in self.options]
@@ -201,7 +196,7 @@ class FleetSolver:
             ):
                 continue
             try:
-                free.update(self.transitions.pack(option.change.pods, free))
+                free.update(self.resource_map.pack_pods(option.change.pods, free))
             except ValueError:
                 continue
             choices[jid] = option.ref
@@ -286,10 +281,9 @@ class FleetSolver:
     def _destination_inventory(self, options):
         """Only remove movable jobs in the counterfactual. Keep all external commitments."""
         movable = {o.action.job_id for o in options if o.action.type == ActionType.SWAP}
-        free, errors = ResourceMapManager._remaining(self.snapshot.resource_map, movable)
-        if errors:
-            raise ValueError(errors[0]["message"])
-        free.update(self.transitions.pack(self.transitions.outstanding, free))
+        inventory = self.resource_map.planning_capacity(self.snapshot, released=movable)
+        if not inventory.feasible:
+            raise ValueError(inventory.violations[0]["message"])
         demands = {}
         for o in options:
             jid = o.action.job_id
@@ -297,14 +291,8 @@ class FleetSolver:
                 demands[o.ref] = o.change.pods
                 continue
             ranks = o.action.ladder or current_ranks(self.snapshot.job_intents[jid])
-            pods = defaultdict(list)
-            for r in ranks:
-                p = r.placement
-                pods[target_key(p)].extend(
-                    [p.tensor_parallelism] * (p.pipeline_parallelism * p.max_chains)
-                )
-            demands[o.ref] = pods
-        return free, demands
+            demands[o.ref] = self.resource_map.pod_demands(r.placement for r in ranks)
+        return inventory.remaining, demands
 
     def solve(
         self, deadline, *, force=None, forbid=(), reserves=None, finalists=2, destination=False

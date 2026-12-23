@@ -85,7 +85,6 @@ def test_partial_batch_admission_charges_residual_work_and_ignores_online_target
         {
             "job": {
                 "kind": "batch",
-                "headroom_factor": 1,
                 "total_token_budget": 1000 * 3600,
                 "target_p99_ttft_ms": 1,
             }
@@ -98,15 +97,43 @@ def test_partial_batch_admission_charges_residual_work_and_ignores_online_target
     session.optimize()
     action = session.decision().action_for("job")
     assert action.type == ActionType.PLACE
-    assert action.served_fraction == pytest.approx(0.4)
-    assert action.unmet_tps == 600
+    assert action.target_tps == 1500
+    assert action.served_fraction == pytest.approx(400 / 1500)
+    assert action.unmet_tps == 1100
     assert action.service_class == "partial"
     assert action.queue_state == "not_applicable"
     assert action.target_p99_ttft_ms is None
     assert predictor.calls[0]["scenario"] == "mean"
     terms = session.solver.options[ref].terms
-    assert terms["avoided_defer"] == pytest.approx(0.4 * session.inputs.penalty("job"))
+    assert terms["avoided_defer"] == pytest.approx(400 / 1500 * session.inputs.penalty("job"))
+    assert terms["service"]["basis"] == "static_batch"
+    assert terms["service"]["unmet_work_tps"] == 600
     assert terms["service"]["useful_tokens"] == 400 * 300
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"remaining_tokens": 90_000},
+        {"remaining_seconds": 300},
+        {"remaining_tokens": 90_000, "remaining_seconds": 300},
+    ],
+)
+def test_unpublished_batch_progress_cannot_change_submitted_demand(session_factory, unsupported):
+    job = {
+        "kind": "batch",
+        "total_token_budget": 360_000,
+        "deadline_hrs": 1,
+        "headroom_factor": 10,
+        **unsupported,
+    }
+    session = session_factory(snapshot({"job": job}))
+    ref = draft(session)
+    session.evaluate([ref])
+    service = session.solver.options[ref].terms["service"]
+    assert service["basis"] == "static_batch"
+    assert service["offered_tps"] == 100
+    assert service["sizing_tps"] == 150
 
 
 def test_point_capacity_is_distinct_from_latency_and_queue_guarantees(session_factory):
@@ -153,20 +180,26 @@ def test_idle_capacity_fallback_cannot_displace_real_service(session_factory):
     assert plan.action_for("small").type == ActionType.PLACE
 
 
-def test_priority_uses_workload_and_class_and_handles_malformed_optional_values(session_factory):
+def test_priority_uses_workload_class_and_orchestrator_failure_streak(session_factory):
     snap = snapshot(
         {
-            "z": {"user_priority": "NaN", "recent_failures": "N/A"},
+            "z": {"recent_failures": "N/A"},
             "a": {},
             "batch": {"kind": "batch"},
             "high": {"priority_class": "HIGH"},
-            "urgent": {"priority_class": "HIGH", "slo_margin": -1, "queue_age_ticks": 2},
+            "urgent": {"priority_class": "HIGH", "recent_failures": 2},
         }
     )
     tools = ToolRegistry(session_factory(snap))
     jobs = tools.inspect("jobs")["items"]
     assert [j["job_id"] for j in jobs] == ["urgent", "high", "a", "z", "batch"]
     assert jobs[2]["priority_score"] == jobs[3]["priority_score"]
+
+
+def test_unpublished_priority_hints_cannot_jump_the_queue(session_factory):
+    hints = {"user_priority": 5, "deadline_pressure": 1, "queue_age_ticks": 10, "slo_margin": -1}
+    session = session_factory(snapshot({"standard": {}, "hinted": hints}))
+    assert session.inputs.penalty("hinted") == session.inputs.penalty("standard")
 
 
 @pytest.mark.parametrize(

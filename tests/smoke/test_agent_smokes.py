@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import yaml
 from planner_fixtures import TARGET, PointPredictor, bound_registry, services, session_factory
 from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.agent import KoiAgentHarness
@@ -160,15 +161,7 @@ def test_in_flight_and_retry_gates_override_a_good_forecast(session_factory):
 
 def test_mixed_ladders_charge_distinct_assigned_load_and_do_not_scale_twice(session_factory):
     predictor = PointPredictor(500)
-    snap = snapshot(
-        {
-            "job": {
-                "request_arrival_rate": 10,
-                "headroom_factor": 1.0,
-                "max_concurrent_streaming": 10,
-            }
-        }
-    )
+    snap = snapshot({"job": {"request_arrival_rate": 10}})
     session = session_factory(snap, predictor)
     refs = [
         session.propose(
@@ -193,9 +186,12 @@ def test_mixed_ladders_charge_distinct_assigned_load_and_do_not_scale_twice(sess
     assert {c["job_features"]["_traffic_mode"] for c in predictor.calls} == {"request_rate"}
     assert len({c["as_of_timestamp_utc"] for c in predictor.calls}) == 1
     unequal, equal = [session.solver.options[r].action for r in refs]
-    assert unequal.achieved_tps == 750
-    assert unequal.served_fraction == 0.75 and not unequal.queue_slo_verified
-    assert equal.achieved_tps == 1000 and equal.served_fraction == 1
+    assert unequal.target_tps == equal.target_tps == 1500
+    assert unequal.achieved_tps == 875
+    assert unequal.served_fraction == pytest.approx(875 / 1500) and not unequal.queue_slo_verified
+    assert equal.achieved_tps == 1000 and equal.served_fraction == pytest.approx(1000 / 1500)
+    assert session.solver.options[refs[0]].terms["service"]["useful_tps"] == 750
+    assert session.solver.options[refs[1]].terms["service"]["useful_tps"] == 1000
     assert unequal.ladder[0].planning.predicted_y[TPS] == 490
     assert unequal.predicted_y[TPS] == 1000
     doubled = session.propose("job", [{"target": TARGET, "max_chains": 2}], "global")[0]
@@ -362,6 +358,11 @@ def test_ready_loss_accumulates_across_changes_and_ignores_reserved_chains():
     assert errors == []
     assert exposure['job:["online","a"]'] == 0.5
     assert exposure['domain:["online","c"]'] == 0.25
+    assert exposure['service:["online","STANDARD"]'] == 0.25
+    # A synthetic readiness floor or extra service group would block this safe change.
+    snap.job_intents["a"].job.update(min_ready_chains=2, service_id="unpublished")
+    injected = TransitionModel(snap, model.limits)
+    assert injected.verify([injected.change(changes[0])]) == (exposure, errors)
     exposure, errors = model.verify(deltas)
     assert exposure['domain:["online","c"]'] == 0.5
     assert any("service:" in e for e in errors) and any("domain:" in e for e in errors)
@@ -403,7 +404,7 @@ def test_pending_unobserved_intent_blocks_new_allocation(session_factory):
     assert not session.optimize(destination=True, force={"new": ref})["plans"]
 
 
-def test_oversubscribed_unobserved_intent_and_unsupported_previews_cannot_reach_s6(session_factory):
+def test_s6_blocks_failed_planning_but_exports_schema_valid_batch_intent(session_factory, tmp_path):
     snap = snapshot({"inflight": {"status": "pending"}}, rm=resource_map(width=1, count=1))
     snap.job_intents["inflight"].ranks["r"] = rank(maximum=2, rank_id="r", **LAUNCH)
     session = session_factory(snap)
@@ -415,17 +416,21 @@ def test_oversubscribed_unobserved_intent_and_unsupported_previews_cannot_reach_
     ctx = TickContext(1, cluster_snapshot=snap, validated_plan=Plan(1, []))
     ctx.planning_failure = ["no valid complete target"]
     assert fsm.S6(ctx) == FSMState.S7_EXIT_TICK
+    fsm._submit_plan.assert_not_called()
+    del fsm._submit_plan
+    fsm.plan_dir = tmp_path
+    fsm._route_confirmations = {}
     batch = snapshot({"queue": {"kind": "batch"}})
     decision = materialize(
         Plan(1, [PlanAction("queue", ActionType.PLACE, [rank(rank_id="unsupported", **LAUNCH)])]),
         batch,
     )
-    assert decision.cluster_plans and not decision.deliverable
-    assert (
-        fsm.S6(TickContext(1, cluster_snapshot=batch, validated_plan=decision))
-        == FSMState.S7_EXIT_TICK
-    )
-    fsm._submit_plan.assert_not_called()
+    assert decision.deliverable and not decision.operator_blockers
+    assert any("current adapter" in w for w in decision.operator_warnings)
+    ctx = TickContext(1, cluster_snapshot=batch, validated_plan=decision)
+    assert fsm.S6(ctx) == FSMState.S7_EXIT_TICK
+    assert yaml.safe_load((tmp_path / "c/plan.yaml").read_text()) == decision.cluster_plans["c"]
+    assert not ctx.deploy_acks
 
 
 def test_scoped_tools_keep_raw_cases_separate_from_calibration_and_stage_hypotheses(
@@ -617,6 +622,45 @@ def test_s5_admission_requires_independent_matched_deployments_and_never_resets_
                 ).fetchone()["alpha"]
                 == 8
             )
+
+
+def test_unpublished_engine_pins_cannot_change_catalog_tuning_or_evidence_matching(session_factory):
+    world = snapshot(tick=2)
+    world.model_catalogs["model"]["engine_defaults"]["vllm"]["engine_version"] = "0.34.0"
+    baseline = session_factory(world)
+    ref, _ = baseline.propose("job", [{"target": TARGET}], "global")
+    facts = baseline.drafts[ref].features[0]
+    store = Mock()
+    store.get_planning_rows.return_value = [
+        EvidenceRow(
+            1,
+            "previous",
+            "r",
+            ("reserved", "aws", "r", "z", "H100"),
+            "running",
+            "running",
+            x_snapshot=facts,
+            y_observed={TPS: EvidenceMetric([500], [1])},
+            v_observed={"depth_req_q": EvidenceMetric([1], [1])},
+            created_at=datetime.fromtimestamp(1, UTC),
+        )
+    ]
+    world.job_intents["job"].job.update(
+        engine_config={"engine_name": "other", "gpu_mem_util": 0.1},
+        engine_pins={"engine_version": "unknown", "max_num_seq": 1},
+    )
+    predictor = PointPredictor()
+    predictor.supported_engine_fields = {"max_num_seq"}
+    session = session_factory(world, predictor, store=store)
+    assert session.measured_profiles("job")["total_profiles"] == 1
+    default, _ = session.propose("job", [{"target": TARGET}], "global")
+    assert session.drafts[default].features[0] == facts
+    edited, _ = session.propose(
+        "job", [{"target": TARGET, "engine": "vllm", "max_num_seq": 64}], "agent"
+    )
+    session.evaluate([edited])
+    placement = session.solver.options[edited].action.ladder[0].placement
+    assert placement.engine_version == "0.34.0" and placement.max_num_seq == 64
 
 
 def test_perfdb_groups_real_episodes_and_keeps_idle_and_partial_windows_out_of_capacity(
@@ -994,6 +1038,8 @@ def test_s5_rejects_modified_projection_reuses_settings_and_repairs_without_new_
     store.get_fleet_settings.return_value = SlowState(tick=7)
     store.get_planning_rows.return_value = []
     runner = TickRunner.__new__(TickRunner)
+    runner.plan_dir = tmp_path / "plans"
+    runner._route_confirmations = {}
     runner.plan_validator = Validator()
     runner.agent = KoiAgentHarness(
         MockLLMClient(["invalid response"]),
@@ -1090,6 +1136,8 @@ def test_search_runner_crosses_real_evidence_and_policy_transactions(
             "search-no-llm",
             "--trace",
             "all",
+            "--plan-dir",
+            str(tmp_path / "plans"),
             "--surrogate-call-budget",
             "10",
             "--tick-interval-sec",
@@ -1131,6 +1179,10 @@ def test_search_runner_crosses_real_evidence_and_policy_transactions(
         assert decision.action_for("new").type == ActionType.PLACE
         assert decision.target["old"][0].rank_id == "r"
         assert len(decision.cluster_plans["c"]["spec"]["ranks"]) == 2
+        assert (
+            yaml.safe_load((tmp_path / "plans/c/plan.yaml").read_text())
+            == decision.cluster_plans["c"]
+        )
         assert ctx.deploy_acks == []
         with pool.connection() as conn:
             assert conn.execute("SELECT job_id FROM placement").fetchall() == [{"job_id": "old"}]

@@ -190,12 +190,13 @@ def _check_selection(session, seal, challenge):
     if not selected or selected.violations or sorted(solver.excluded) != seal["excluded"]:
         raise ValueError("no matching eligible assignment")
     target = complete_target(solver.proposal(selected.choices), session.snapshot)
-    manifests, blockers = project_cluster_plans(target, session.snapshot)
+    manifests, issues = project_cluster_plans(target, session.snapshot)
+    blockers, warnings = ([], issues) if manifests else (issues, [])
     if (
         selected.ref != seal["ref"]
         or not math.isclose(selected.score, seal["score"], abs_tol=1e-9)
         or fingerprint(target) != seal["target"]
-        or fingerprint([manifests, blockers]) != seal["projection"]
+        or fingerprint([manifests, issues]) != seal["projection"]
     ):
         raise ValueError("verified selection diverged from its recording")
     return {
@@ -204,6 +205,7 @@ def _check_selection(session, seal, challenge):
         "target": target,
         "cluster_plans": manifests,
         "operator_blockers": blockers,
+        "operator_warnings": warnings,
         "exposure": selected.exposure,
     }
 

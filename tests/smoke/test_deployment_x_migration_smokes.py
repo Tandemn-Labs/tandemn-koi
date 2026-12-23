@@ -266,7 +266,7 @@ def test_s0_reuses_predictions_only_for_matching_exported_inputs(frozen_inputs, 
         ({"pipeline_parallelism": 2}, False),
         ({"max_chains": 2}, True),
         ({"extra_args": ["--test"]}, False),
-        ({"misc_kubernetes_labels": ["team=test"]}, False),
+        ({"misc_kubernetes_labels": ["team=test"]}, True),
     ],
 )
 def test_rank_identity_reuses_only_unchanged_execution(frozen_inputs, updates, reuse):

@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from itertools import product
 
-from src.agent.planning.decision import current_ranks, materialize
+from src.agent.planning.decision import materialize
 from src.agent.planning.evaluation import (
     ENGINE_FIELDS,
     STRESS,
@@ -35,7 +35,7 @@ from src.agent.prediction.backends.aic import AICBackend
 from src.agent.prediction.compatibility import canonicalize_gpu
 from src.config.hyperparameters import GAMMA_SLO
 from src.core.models import ActionType, Plan, PlanAction, RankPlanningView, target_key
-from src.system.infra.resource_map import ResourceMapManager
+from src.system.infra.resource_map import current_ranks
 from src.validation import Validator
 
 STRATEGIES = (
@@ -100,7 +100,8 @@ class SearchSession:
                 getattr(primary, "supported_engine_fields", ()),
             )
         )
-        self.transitions = TransitionModel(snapshot, limits)
+        self.transitions = TransitionModel(snapshot, limits, validator.resource_map)
+        self.resource_map = self.transitions.resource_map
         self.inputs = ScoringInputs.freeze(
             snapshot,
             settings,
@@ -123,6 +124,7 @@ class SearchSession:
             services.get("workers"),
         )
         self.drafts: dict[str, Draft] = {}
+        self.draft_pods: dict[str, dict[str, list[int]]] = {}
         self.keys: dict[tuple, str] = {}
         self.failures: dict[str, str] = {}
         self.hypotheses: dict[str, dict] = {}
@@ -221,12 +223,9 @@ class SearchSession:
     def _engine_context(self, jid):
         job = self.snapshot.job_intents[jid].job
         catalog = self.snapshot.model_catalogs.get(job["model_id"], {})
-        pins = {**(job.get("engine_config") or {}), **(job.get("engine_pins") or {})}
         engines = catalog.get("engine_defaults") or {}
-        engine = pins.get("engine_name") or (
-            "vllm" if "vllm" in engines else next(iter(engines), None)
-        )
-        version = pins.get("engine_version") or engines.get(engine, {}).get("engine_version")
+        engine = "vllm" if "vllm" in engines else next(iter(engines), None)
+        version = engines.get(engine, {}).get("engine_version")
         if not version and engine == "vllm" and job["kind"] == "online":
             version = "0.33.0"
         return {
@@ -289,9 +288,12 @@ class SearchSession:
         self.strategy_counts[draft.source] += 1
         self.sources[ref] = {draft.source}
         self.unfunded[ref] = None
-        pods = self.transitions.demands(draft.job_id, draft.placements)
+        pods = self.resource_map.pod_demands(
+            draft.placements, retained=current_ranks(self.snapshot.get_job_detail(draft.job_id))
+        )
+        self.draft_pods[ref] = pods
         try:
-            self.transitions.pack(pods)
+            self.resource_map.pack_pods(pods, self.transitions.free)
         except (ValueError, KeyError) as exc:
             self.blocked[ref] = str(exc)
         self.trace.add(
@@ -701,7 +703,7 @@ class SearchSession:
         if current.type == ActionType.KEEP:
             health = self.snapshot.job_intents[jid].job.get("health") or {}
             residual = 1.0 if health.get("rehabilitation_eligible") else 0.0
-        pods = self.transitions.demands(jid, draft.placements)
+        pods = self.draft_pods[ref]
         pressure = 0.0
         for key, widths in pods.items():
             free = self.transitions.free[key]
@@ -1148,7 +1150,7 @@ class SearchSession:
                         )
                     ],
                 )
-                if not ResourceMapManager().simulate_plan_resources(probe, self.snapshot).feasible:
+                if not self.resource_map.simulate_plan_resources(probe, self.snapshot).feasible:
                     continue
                 if (
                     len(set().union(*(p.request_keys for p in pair)).difference(self.pool.pending))
@@ -1348,7 +1350,7 @@ class SearchSession:
                     self.evidence_refs.setdefault(ref, []).append(measurement)
                 if fallback is None:
                     fallback = ref
-                witness = self.transitions.pack({key: [tp] * pods}, self.seed_free)
+                witness = self.resource_map.pack_pods(self.draft_pods[ref], self.seed_free)
                 self.seed_free.update(witness)
                 return ref
             except (KeyError, ValueError, TypeError) as exc:
@@ -1776,6 +1778,6 @@ class SearchSession:
             excluded=sorted(self.solver.excluded),
             score=winner.score,
             target=fingerprint(decision.target),
-            projection=fingerprint([decision.cluster_plans, decision.operator_blockers]),
+            projection=fingerprint(decision.projection),
         )
         return decision

@@ -13,7 +13,7 @@ from typing import Any
 
 from src.agent.core.confidence_service import ConfidenceService
 from src.agent.core.mechanism_registry import MechanismRegistry
-from src.agent.planning.decision import current_ranks, engine_args, identify_ranks
+from src.agent.planning.decision import engine_args, identify_ranks
 from src.agent.planning.knowledge import eligible
 from src.agent.planning.scoring import (
     LATENCY,
@@ -42,6 +42,7 @@ from src.core.models import (
     RankPlanningView,
 )
 from src.deployment_x import assemble_deployment_x, build_deployment_x, materialize_placement
+from src.system.infra.resource_map import current_ranks
 from src.validation import rank_configuration_error, throughput_met
 
 STRESS = "peak_all_multiturn_stress"
@@ -258,14 +259,10 @@ ENGINE_FIELDS = SCHEDULING | MEMORY
 DIRECT_CONTROLS = frozenset({"max_num_seq", "max_num_batched_tokens"})
 
 
-def _edit_engine(p, job, edits):
+def _edit_engine(p, edits):
     if not isinstance(edits, dict) or edits.keys() - ENGINE_FIELDS:
         raise ValueError("unsupported engine edit")
-    pins = {**(job.get("engine_config") or {}), **(job.get("engine_pins") or {})}
-    edits = {**{k: v for k, v in pins.items() if v is not None and k in ENGINE_FIELDS}, **edits}
     for key, value in edits.items():
-        if pins.get(key) is not None and pins[key] != value:
-            raise ValueError(f"{key} is pinned by the job")
         if key.endswith("_enabled"):
             valid = type(value) is bool
         elif key == "gpu_mem_util":
@@ -304,7 +301,7 @@ def features_for(snapshot, jid, p):
     if (
         job.get("kind") == "online"
         and job.get("max_concurrent_streaming")
-        and (not job.get("request_arrival_rate") or job.get("_traffic_mode") == "concurrency")
+        and not job.get("request_arrival_rate")
     ):
         x["_assigned_concurrency"] = job["max_concurrent_streaming"] * p.rank_traffic_share
     if target_memory_fit(x)["status"] == "physical_no_fit":
@@ -323,10 +320,12 @@ class Draft:
 
     @cached_property
     def identity(self):
+        # New IDs are canonical after identify_ranks(). Retained IDs distinguish
+        # otherwise identical ranks with different ready chains and exposure.
         return fingerprint(
             [
                 self.job_id,
-                sorted(fingerprint(replace(p, rank_id=None)) for p in self.placements),
+                sorted(fingerprint(p) for p in self.placements),
                 self.automatic_shares,
             ]
         )
@@ -362,11 +361,13 @@ class Draft:
 
     def requests(self, scenario=None):
         for placement, x in zip(self.placements, self.features, strict=True):
+            launch = placement.launch_config()
+            launch.pop("misc_kubernetes_labels", None)
             yield (
                 json.dumps(
                     [
                         placement.target,
-                        placement.launch_config(),
+                        launch,
                         placement.rank_traffic_share,
                         x,
                         scenario or self.scenario,
@@ -446,10 +447,8 @@ def resolve_draft(model: TransitionModel, jid: str, specs: list[dict], source: s
                 not in snapshot.model_catalogs[job["model_id"]]["engine_defaults"]
             ):
                 raise ValueError("engine must come from the captured model catalog")
-            engine_pins = {**(job.get("engine_config") or {}), **(job.get("engine_pins") or {})}
-            engine = engine_pins.get("engine_name") or spec.get("engine")
-            if spec.get("engine") and engine != spec["engine"]:
-                raise ValueError("engine name is pinned by the job")
+            # TODO: enforce engine_pins here and in evidence lookup once submission
+            # and Store carry per-job constraints. JobSpec.engine_config is internal.
             p = Placement(
                 target[0],
                 target[1],
@@ -458,14 +457,12 @@ def resolve_draft(model: TransitionModel, jid: str, specs: list[dict], source: s
                 spec.get("pp", 1),
                 maximum,
                 min_chains=spec.get("min_chains", maximum if job["kind"] == "batch" else 1),
-                engine_name=engine,
+                engine_name=spec.get("engine"),
                 rank_traffic_share=share,
             )
             p = materialize_placement(snapshot=snapshot, job_id=jid, placement=p)
             if not p.engine_name:
                 raise ValueError("no engine selected by the captured catalog")
-            if engine_pins.get("engine_version"):
-                p = replace(p, engine_version=engine_pins["engine_version"])
             if p.engine_name == "vllm" and job["kind"] == "online" and not p.inference_framework:
                 # The operator's bundled default-dynamo-vllm profile. Never alter committed ranks.
                 p = replace(
@@ -478,12 +475,8 @@ def resolve_draft(model: TransitionModel, jid: str, specs: list[dict], source: s
                 if name in overrides:
                     raise ValueError(f"duplicate engine edit {name}")
                 overrides[name] = spec[name]
-            edits.update(
-                k
-                for k, v in overrides.items()
-                if engine_pins.get(k) is None and getattr(p, k, None) != v
-            )
-            p = _edit_engine(p, job, overrides)
+            edits.update(k for k, v in overrides.items() if getattr(p, k, None) != v)
+            p = _edit_engine(p, overrides)
             if p.engine_name == "vllm":
                 # Reject lost or operator-owned arguments before spending on prediction.
                 engine_args(p)
@@ -492,10 +485,7 @@ def resolve_draft(model: TransitionModel, jid: str, specs: list[dict], source: s
         if error:
             raise ValueError(error)
         node = snapshot.get_node_type(*p.target)
-        if p.max_chains * p.pipeline_parallelism > node.total_count * (
-            node.accelerators_per_node // p.tensor_parallelism
-        ):
-            raise ValueError(f"{p.target}: impossible maximum commitment")
+        model.resource_map.validate_rank_capacity(p, node)
         shape = (node.accelerator_model, p.tensor_parallelism, p.pipeline_parallelism)
         failed = {
             (d.get("gpu_type"), d.get("tp"), d.get("pp"))

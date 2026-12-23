@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 from planner_fixtures import TARGET, PointPredictor, session_factory
 from resource_fixtures import observe, rank, resource_map, snapshot
@@ -95,6 +97,12 @@ def test_fragmentation_largest_first_and_atomic_rejection():
     assert not bad.feasible
     assert bad.violations[0]["code"] == "pod_no_fit"
     assert bad.violations[0]["free_per_node"] == [4, 4]
+    assert (
+        manager.check_resource_feasibility(
+            {"actions": [action("job", rank(tp=8))]}, snap, overlap=True
+        )
+        == bad
+    )
     assert manager.simulate_plan_resources({"actions": [action("job", rank(tp=8))]}, snap) == bad
     assert manager.simulate_plan_resources(
         {"actions": [action("job", rank(tp=4, pp=2))]}, snap
@@ -133,11 +141,103 @@ def test_steady_state_swap_can_fit_without_room_for_overlap():
     snap = snapshot({"job": {}}, rm=rm)
     manager = ResourceMapManager()
     replacement = PlanAction.from_dict(action("job", rank(tp=2, pp=2, maximum=2), "swap"))
-    assert Validator(resource_map=manager).val_plan(Plan(1, [replacement]), snap).feasible
+    plan = Plan(1, [replacement])
+    assert Validator(resource_map=manager).val_plan(plan, snap).feasible
+    overlap = manager.check_resource_feasibility(plan, snap, overlap=True)
+    assert not overlap.feasible
+    assert overlap.violations[0]["code"] == "pod_no_fit"
+    assert overlap.violations[0]["free_per_node"] == [0]
     model = TransitionModel(snap, TransitionLimits())
     assert sum(model.free[target_key(rank().placement)]) == 0
     _, errors = model.verify([model.change(replacement)])
     assert any("overlap" in error for error in errors)
+
+
+@pytest.mark.parametrize("observed,stored", [(1, 3), (3, 1)])
+def test_overlap_charges_growth_above_the_larger_store_or_rm_maximum(observed, stored):
+    rm = resource_map()
+    observe(rm, "job", rank(tp=2, pp=2, maximum=observed, rank_id="r"))
+    snap = snapshot(rm=rm)
+    current = snap.job_intents["job"].ranks["r"]
+    current.placement = replace(current.placement, max_chains=stored)
+    key = target_key(current.placement)
+    manager = ResourceMapManager()
+    before = manager.simulate_plan_resources({}, snap)
+    assert before.remaining[key] == [0, 4]
+    assert snap.resources_summary()[key]["free_per_node"] == [0, 4]
+
+    growth = action("job", rank(tp=2, pp=2, maximum=4, rank_id="r"), "swap")
+    model = TransitionModel(snap, TransitionLimits(), manager)
+    assert model.change(PlanAction.from_dict(growth)).pods == {key: [2, 2]}
+    result = manager.check_resource_feasibility([growth], snap, overlap=True)
+    assert result.feasible and result.remaining[key] == [0, 0]
+    assert manager.simulate_plan_resources({}, snap) == before
+
+
+def test_store_only_intent_and_an_already_bound_stage_share_one_commitment():
+    rm = resource_map(count=1)
+    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
+    node.in_use.add().allocations.add(
+        job_id="pending", rank_id="r", chain_id="first", pod_index=0, accelerator_count=2
+    )
+    snap = snapshot({"pending": {"status": "pending"}, "new": {}}, rm=rm)
+    pending = rank(tp=2, pp=2, maximum=2, rank_id="r")
+    snap.job_intents["pending"].ranks["r"] = pending
+    manager = ResourceMapManager()
+    for overlap in (False, True):
+        held = manager.simulate_plan_resources({}, snap, overlap=overlap)
+        assert held.feasible and held.remaining[target_key(pending.placement)] == [0]
+        blocked = manager.check_resource_feasibility([action("new", rank())], snap, overlap=overlap)
+        assert not blocked.feasible
+        assert blocked.violations[0]["job_id"] == "new"
+    plan = [{"job_id": "pending", "type": "keep"}, action("new", rank())]
+    assert "C5" in Validator(resource_map=manager).val_plan(plan, snap).by_constraint
+
+
+def test_missing_rank_observation_does_not_cancel_an_rm_reservation():
+    rm = resource_map(count=1)
+    observe(rm, "busy", rank(tp=2, maximum=3, rank_id="r"))
+    rm.cluster_resource_maps[0].ClearField("jobs")
+    snap = snapshot(rm=rm)
+    result = ResourceMapManager().simulate_plan_resources({}, snap, overlap=True)
+    assert result.feasible and result.remaining[target_key(tuple(TARGET))] == [2]
+
+
+def test_partial_drain_holds_bound_pods_without_recreating_departed_stages():
+    rm = resource_map(count=1)
+    observe(rm, "job", rank(tp=2, pp=2, rank_id="r"))
+    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
+    node.in_use[0].allocations.add(
+        job_id="job", rank_id="r", chain_id="draining", pod_index=0, accelerator_count=2
+    )
+    result = ResourceMapManager().simulate_plan_resources({}, snapshot(rm=rm), overlap=True)
+    assert result.feasible and result.remaining[target_key(tuple(TARGET))] == [2]
+
+
+def test_overlap_cannot_reuse_a_retained_rank_twice_or_change_its_execution():
+    rm = resource_map()
+    observe(rm, "job", rank(tp=2, rank_id="r"))
+    snap = snapshot(rm=rm)
+    manager = ResourceMapManager()
+    changed = action("job", rank(tp=2, rank_id="r", max_num_seq=64), "swap")
+    invalid = manager.check_resource_feasibility([changed], snap, overlap=True)
+    assert not invalid.feasible and invalid.violations[0]["code"] == "invalid_placement"
+    assert "rank ID reused" in invalid.violations[0]["message"]
+    doubled = PlanAction.from_dict(action("job", rank(tp=2, rank_id="r"), "swap"))
+    doubled.ladder.append(rank(tp=2, rank_id="r"))
+    invalid = manager.simulate_plan_resources(Plan(snap.tick, [doubled]), snap, overlap=True)
+    assert not invalid.feasible and invalid.violations[0]["code"] == "invalid_plan"
+
+
+def test_absent_target_of_a_pending_rank_is_a_structured_inventory_error():
+    snap = snapshot({"job": {"status": "pending"}})
+    snap.job_intents["job"].ranks["r"] = rank(cluster="absent", rank_id="r")
+    result = ResourceMapManager().check_resource_feasibility({}, snap, overlap=True)
+    assert not result.feasible
+    error = result.violations[0]
+    assert error["code"] == "missing_commitment_target"
+    assert error["target"] == ["absent", "default", "gpu"]
+    assert (error["job_id"], error["rank_id"]) == ("job", "r")
 
 
 def test_joint_selection_preserves_scores_but_checks_pod_geometry(session_factory):
@@ -180,15 +280,22 @@ def test_placement_materializes_and_generates_with_live_targets(session_factory)
     assert session.validator.val_plan(plan, snap).feasible
 
 
-def test_joint_swaps_do_not_spend_another_jobs_release():
+@pytest.mark.parametrize("release", ["swap", "terminate"])
+def test_joint_plan_does_not_spend_another_jobs_release(release):
     rm = resource_map(clusters=("c", "d"), count=1)
     observe(rm, "busy", rank(tp=8, rank_id="old"))
     snap = snapshot({"busy": {}, "new": {}}, rm=rm)
     candidates = [
-        action("busy", rank(cluster="d", tp=8, rank_id="replacement"), "swap"),
+        action("busy", rank(cluster="d", tp=8, rank_id="replacement"), "swap")
+        if release == "swap"
+        else {"job_id": "busy", "type": "terminate"},
         action("new", rank(tp=8, rank_id="new")),
     ]
-    assert ResourceMapManager().simulate_plan_resources({"actions": candidates}, snap).feasible
+    manager = ResourceMapManager()
+    assert manager.simulate_plan_resources({"actions": candidates}, snap).feasible
+    overlap = manager.check_resource_feasibility({"actions": candidates}, snap, overlap=True)
+    assert not overlap.feasible
+    assert overlap.violations[0]["job_id"] == "new"
     model = TransitionModel(snap, TransitionLimits())
     _, errors = model.verify(model.change(PlanAction.from_dict(c)) for c in candidates)
     assert any("unconfirmed releases" in error for error in errors)
