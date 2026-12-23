@@ -1,12 +1,10 @@
-from unittest.mock import patch
-
 import pytest
+from planner_fixtures import TARGET
 from resource_fixtures import rank, resource_map, snapshot
-from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import agent_tools
+from src.agent.planning.evaluation import resolve_draft
+from src.agent.planning.transitions import TransitionLimits, TransitionModel
 from src.core.models import ActionType, Plan, PlanAction
 from src.deployment_x import materialize_launch_config
-from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator, rank_configuration_error
 
 
@@ -45,7 +43,10 @@ def test_phi_tp8_is_governed_by_catalog_geometry_not_model_policy():
     assert rank_configuration_error(proposed.placement, job, snap) is None
     plan = Plan(1, [PlanAction("phi", ActionType.PLACE, [proposed])])
     assert Validator().val_plan(plan, snap).feasible
-    assert agent_tools._generated_tp_options(heads=40, gpu_cap=8) == [1, 2, 4, 8]
+    draft = resolve_draft(
+        TransitionModel(snap, TransitionLimits()), "phi", [{"target": TARGET, "tp": 8}], "agent"
+    )
+    assert draft.placements[0].tensor_parallelism == 8
 
 
 @pytest.mark.parametrize(
@@ -61,19 +62,12 @@ def test_tool_and_validator_keep_model_sharding_checks(tp, pp, field, value):
     snap.model_catalogs["model"][field] = value
     proposed = rank(tp=tp, pp=pp)
     plan = Plan(1, [PlanAction("job", ActionType.PLACE, [proposed])])
-    validator = Validator()
-    with patch.multiple(
-        agent_tools._CTX,
-        cluster_snapshot=snap,
-        plan_validator=validator,
-        resource_map=ResourceMapManager(),
-        slow_state=SlowState(tick=1, B_t=2),
-    ):
-        assert not agent_tools.config_runnable(proposed, snap.job_intents["job"].job)[0]
-        checked = agent_tools.check_feasibility(plan)
-    final = validator.val_plan(plan, snap)
+    model = TransitionModel(snap, TransitionLimits())
+    with pytest.raises(ValueError) as rejected:
+        resolve_draft(model, "job", [{"target": TARGET, "tp": tp, "pp": pp}], "agent")
+    final = Validator().val_plan(plan, snap)
     assert not final.feasible
-    assert checked["violations"] == final.violations
+    assert any(str(rejected.value) in reason for reason in final.violations)
 
 
 @pytest.mark.parametrize("ep", [2, 8, "1", 1.5, True])

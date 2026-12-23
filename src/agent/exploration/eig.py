@@ -75,7 +75,8 @@ def compute_eig(
         touched_edge_ids |= set(mech.edge_ids)
 
     edge_sum = 0.0
-    for edge_id in touched_edge_ids:
+    # Keep floating-point accumulation stable across replay processes.
+    for edge_id in sorted(touched_edge_ids):
         edge = candidate_graph.edge_table[edge_id]
         if not _edge_eligible(edge, L_prime, evidence_store):
             continue
@@ -83,7 +84,7 @@ def compute_eig(
         edge_sum += _beta_uncertainty(alpha_e, beta_e)
 
     mech_sum = 0.0
-    for mid in deployed_mids:
+    for mid in sorted(deployed_mids):
         mech = mechanism_registry.get_mechanism(mid)
         if not check_mechanism_eligibility(mech, L_prime, candidate_graph, evidence_store):
             continue

@@ -8,8 +8,7 @@ included. This prevents local reflex prompts from racing the global planner.
 
 One tick is a closed learning loop:
 
-    S0 ENTER_TICK     Freeze a consistent snapshot; reset per-tick caches
-                      (user envelopes, validated BudgetBook).
+    S0 ENTER_TICK     Freeze a consistent snapshot and reconcile previous requests.
     S1 OBSERVE        Collect rank observations for the saved time window.
     S2 VALIDATE       Per rank: residuals -> applicable mechanisms ->
                       per-mechanism (V-CUSUM, Y-CUSUM) -> per-mechanism Q ->
@@ -22,13 +21,11 @@ One tick is a closed learning loop:
                          lambda_swit, beta_t, B_t, epsilon_dro.
                       4) Meta cadence: CUSUM (delta, h) recalibration every
                          `recalibrate_every` ticks.
-    S4 AGENTIC_PLAN   One KoiAgentHarness.run_agent_loop call -> plan.
-                      The harness owns K_P sampling, budget-first specialist
-                      protocol, and best-of-K selection.
-    S5 VALIDATE_PLAN  PlanValidator (C0..C7). One repair iteration back to
-                      S4 with violations; second failure -> keep-all.
-    S6 DEPLOY         Trace the validated plan and record any submission feedback.
-                      TODO (hetarth): delivery is not wired yet.
+    S4 AGENTIC_PLAN   Search and jointly optimize the complete desired fleet.
+    S5 VALIDATE_PLAN  C0..C6 and an independent check of the sealed target and
+                      transition. One repair on the same inputs; then keep-all.
+    S6 DEPLOY         Export validated cluster YAML. Only actual deployment
+                      receipts can feed back into the next tick.
     S7 EXIT_TICK      Sleep the REMAINDER of the tick interval (interval
                       minus elapsed), so ticks do not drift.
 
@@ -72,14 +69,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 from src.agent.learning.slow_loop import SlowState
+from src.agent.planning.decision import FleetPlan
+from src.agent.planning.transitions import ready_chains
 from src.agent.prediction.tchebycheff import compute_tchebycheff
 from src.agent.validation.cusum import CusumResult
 from src.agent.validation.icp import ICPResult
-from src.config.hyperparameters import PARTIAL_DIVERGENCE_BETA
+from src.config.hyperparameters import PARTIAL_DIVERGENCE_BETA, SIZING_HEADROOM_FACTOR
 from src.core.models import (
     SWAP_BUDGET_ACTIONS,
     ActionType,
@@ -97,8 +97,9 @@ from src.deployment_x import (
     build_deployment_x,
     build_deployment_x_index,
 )
+from src.orchestrator.plan_export import RouteConfirmation, export_cluster_plans
 from src.system.infra.metrics.base import RankKey, RankObservations
-from src.system.infra.resource_map import placement_environment
+from src.system.infra.resource_map import current_ranks, placement_environment
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 log = logging.getLogger("koi.fsm")
@@ -106,6 +107,9 @@ log = logging.getLogger("koi.fsm")
 _DEPLOYMENT_GRACE_TICKS = 1
 _DEPLOYMENT_RETRY_BACKOFF_TICKS = 1
 _DEPLOYMENT_MAX_ATTEMPTS = 3
+_ACCEPTED = {"accepted", "created", "applied", "ready"}
+_REJECTED = {"failed", "rejected", "error"}
+_FAILED_ATTEMPTS = {"executor_rejected", "partially_rejected"}
 # Consecutive ticks of zero throughput with a backlog before a shape is declared
 # dead - the same two-tick bar health uses before a degraded job becomes
 # rehabilitation-eligible.
@@ -115,6 +119,23 @@ _DEAD_SHAPE_STREAK_TICKS = 2
 # is long-lived, but not permanent: an engine or catalog fix mid-run gets one
 # more chance an hour later, and a repeat stall re-arms the mark from scratch.
 _DEAD_SHAPE_RETRY_TICKS = 12
+
+
+def _receipt_for_tick(ack, tick):
+    revision = ack.get("plan_id", ack.get("plan-id", ack.get("tick")))
+    return revision is None or str(revision) in {str(tick), f"plan-{tick}"}
+
+
+def _matches_receipt(ack, cluster_id, job_id, rank_id):
+    cluster = ack.get("cluster_id", ack.get("cluster-id", ack.get("cluster")))
+    job = ack.get("job_id", ack.get("job-id"))
+    rank = ack.get("rank_id", ack.get("rank-id"))
+    # Rank IDs are job-local. A bare rank ID cannot identify an acknowledged action.
+    return (
+        cluster in (None, cluster_id)
+        and job in (None, job_id)
+        and (rank is None or (job == job_id and rank == rank_id))
+    )
 
 
 class FSMState(Enum):
@@ -153,8 +174,11 @@ class TickContext:
     confidence_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     slow_update_diagnostics: dict[str, Any] = field(default_factory=dict)
     new_slow_state: Any = None
+    planning_settings: SlowState | None = field(default=None, init=False)
+    planning_failure: list[str] = field(default_factory=list, init=False)
     candidate_plan: Any = None
     validated_plan: Any = None
+    plan_exports: dict[str, str] = field(default_factory=dict)
     deploy_acks: list[dict[str, Any]] = field(default_factory=list)
     deployment_reconciliation: list[dict[str, Any]] = field(default_factory=list)
     active_health: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -220,9 +244,7 @@ class TickRunner:
         tick_interval_sec: Tick period; S7 sleeps the remainder.
         recalibrate_every: Meta-cadence (ticks) for CUSUM (delta, h)
             recalibration. 0 disables.
-        on_tick_start: Optional zero-arg hook run in S0. Boot wires
-            agent_tools.reset_tick_caches here so the shared envelope and the
-            validated BudgetBook cannot leak across ticks.
+        plan_dir: Root for one current plan.yaml per cluster.
     """
 
     def __init__(
@@ -244,8 +266,8 @@ class TickRunner:
         trace_logger=None,
         tick_interval_sec: int = 300,
         recalibrate_every: int = 100,
-        on_tick_start=None,
         pool=None,
+        plan_dir: str | Path = "plans",
     ):
         self.evidence_store = evidence_store
         self.telemetry = telemetry
@@ -259,6 +281,8 @@ class TickRunner:
         self.resource_map = resource_map
         self.agent = agent
         self.plan_validator = plan_validator
+        self.plan_dir = Path(plan_dir)
+        self._route_confirmations: dict[str, RouteConfirmation] = {}
         self._pool = pool
         self.candidate_graph = candidate_graph or getattr(
             confidence_service, "candidate_graph", None
@@ -267,7 +291,6 @@ class TickRunner:
         self.tick_interval_sec = int(tick_interval_sec)
         self.should_stop: Callable[[], bool] | None = None
         self.recalibrate_every = int(recalibrate_every)
-        self.on_tick_start = on_tick_start
 
         self._bundle_cache: dict[str, _MechanismBundle] = {}
         self._last_submission_tick: int | None = None
@@ -357,19 +380,11 @@ class TickRunner:
     # ------------------------------------------------------------------
 
     def S0(self, ctx: TickContext) -> FSMState:
-        """Assign the telemetry window, freeze the snapshot, and reset caches.
-
-        The snapshot is the single consistent input every later state
-        references. The on_tick_start hook clears agent-tool tick caches
-        (shared envelope, validated BudgetBook) so nothing budget-shaped
-        survives from the previous tick's capacity.
-        """
+        """Assign the telemetry window and freeze the snapshot for all later states."""
         if self._pool is not None:
             # This puts the timestamp in the store saying that
             # "HEY the tick started at XXXXXXX timestamp!""
             ctx.telemetry_start, ctx.telemetry_end = self._load_telemetry_window(ctx.tick)
-        if self.on_tick_start is not None:
-            self.on_tick_start()
         self.resource_map.snapshot_resource_map(ctx.tick)
         ctx.cluster_snapshot = self.resource_map.snapshot_resource_state(ctx.tick)
         for job_id, job in ctx.cluster_snapshot.job_intents.items():
@@ -741,16 +756,21 @@ class TickRunner:
             )
 
     def _settings_for_tick(self, ctx: TickContext) -> SlowState:
+        if ctx.planning_settings is not None:
+            return ctx.planning_settings
         settings = self.evidence_store.get_fleet_settings(ctx.tick)
         if settings is None:
             raise RuntimeError(f"Missing fleet settings for tick {ctx.tick}")
         settings.w_t = dict(self.slow_loop.default_weights)
         # These diagnostics are not settings and are only available in the current tick.
         if ctx.new_slow_state is not None and ctx.new_slow_state.tick == ctx.tick:
+            if ctx.new_slow_state.w_t:
+                settings.w_t = dict(ctx.new_slow_state.w_t)
             settings.regret_slope = ctx.new_slow_state.regret_slope
             settings.q1_rate = ctx.new_slow_state.q1_rate
             settings.observed_swap_rate = ctx.new_slow_state.observed_swap_rate
             settings.observed_coverage = ctx.new_slow_state.observed_coverage
+        ctx.planning_settings = settings
         return settings
 
     def _update_learning(self, ctx: TickContext) -> bool:
@@ -930,13 +950,19 @@ class TickRunner:
         return did_confidence_update
 
     def S4(self, ctx: TickContext) -> FSMState:
-        """Run the root RLM planner once; it returns the candidate plan.
-
-        The harness owns K_P sampling, the budget-first specialist
-        protocol, best-of-K selection, and its own bounded-trajectory
-        safety. On a repair iteration (from S5) the harness already holds
-        the violations via receive_validator_feedback.
-        """
+        """Run the selected harness or resume its repair with the same S3 policy."""
+        if not ctx.s5_repair_count and callable(getattr(type(self.agent), "begin_tick", None)):
+            interval = getattr(self, "tick_interval_sec", 0)
+            remaining = None
+            if interval > 0 and ctx.tick_started_at:
+                remaining = time.monotonic() + max(
+                    0, interval - (time.time() - ctx.tick_started_at)
+                )
+            self.agent.begin_tick(
+                deadline=remaining,
+                telemetry_start=ctx.telemetry_start,
+                telemetry_end=ctx.telemetry_end,
+            )
         ctx.candidate_plan = self.agent.run_agent_loop(
             cluster_snapshot=ctx.cluster_snapshot,
             slow_state=self._settings_for_tick(ctx),
@@ -957,6 +983,9 @@ class TickRunner:
         slow_state = self._settings_for_tick(ctx)
         if ctx.candidate_plan is None:
             log.error("S4 returned no plan at tick %d; keep-all fallback", ctx.tick)
+            ctx.planning_failure = ["no valid complete target"]
+            if callable(getattr(type(self.agent), "close_session", None)):
+                self.agent.close_session(None)
             ctx.validated_plan = self._fallback_keep_all(ctx)
             return FSMState.S6_DEPLOY
 
@@ -965,8 +994,17 @@ class TickRunner:
             cluster_snapshot=ctx.cluster_snapshot,
             slow_state=slow_state,
         )
-        if result.feasible:
+        violations = [] if result.feasible else list(result.violations)
+        if isinstance(ctx.candidate_plan, FleetPlan):
+            violations.extend(
+                self.agent.validate_decision(ctx.candidate_plan, ctx.cluster_snapshot, slow_state)
+            )
+        elif callable(getattr(type(self.agent), "validate_decision", None)):
+            violations.append("search requires a sealed fleet decision")
+        if result.feasible and not violations:
             ctx.validated_plan = ctx.candidate_plan
+            if isinstance(ctx.validated_plan, FleetPlan):
+                self.agent.close_session(ctx.validated_plan)
             return FSMState.S6_DEPLOY
 
         if ctx.s5_repair_count < ctx.max_s5_repairs:
@@ -975,41 +1013,35 @@ class TickRunner:
                 "S5 infeasible at tick %d; repair %d: %s",
                 ctx.tick,
                 ctx.s5_repair_count,
-                result.violations,
+                violations,
             )
-            self.agent.receive_validator_feedback(result.violations)
+            self.agent.receive_validator_feedback(violations)
             return FSMState.S4_AGENTIC_PLAN
 
         log.warning(
             "S5 still infeasible after %d repair(s) at tick %d: %s; keep-all",
             ctx.max_s5_repairs,
             ctx.tick,
-            result.violations,
+            violations,
         )
+        ctx.planning_failure = violations or ["validator rejected the repaired decision"]
+        if callable(getattr(type(self.agent), "close_session", None)):
+            self.agent.close_session(None)
         ctx.validated_plan = self._fallback_keep_all(ctx)
         return FSMState.S6_DEPLOY
 
     def S6(self, ctx: TickContext) -> FSMState:
-        """Keep rollout and learning feedback only for plans actually submitted."""
-        acks = self._submit_plan(ctx.validated_plan)
-        if acks is not None:
-            if not acks or any(
-                ack.get("status") not in {"accepted", "created", "rejected", "failed", "error"}
-                for ack in acks
-            ):
-                raise ValueError("plan submission returned no definitive acknowledgement")
-            ctx.deploy_acks = acks
-            attempts = self._record_deployment_requests(ctx)
-            if not self._record_deployment_acks(attempts, acks, ctx.tick):
-                raise RuntimeError("plan submission rejected")
-            self._record_prediction_ledger(ctx)
-            active_ids = {view.job["job_id"] for view in ctx.cluster_snapshot.active_jobs()}
-            self._last_active_count = len(active_ids)
-            self._last_swap_count = sum(
-                action.type in SWAP_BUDGET_ACTIONS and action.job_id in active_ids
-                for action in ctx.validated_plan.actions
-            )
-            self._last_submission_tick = ctx.tick
+        """Publishing YAML creates no deployment or learning feedback."""
+        plan = ctx.validated_plan
+        if not ctx.planning_failure and plan is not None:
+            if isinstance(plan, FleetPlan) and plan.operator_blockers:
+                log.warning("tick=%s cluster export blocked: %s", ctx.tick, plan.operator_blockers)
+            else:
+                if plan.tick != ctx.tick:
+                    raise ValueError("cannot publish a plan from a different tick")
+                acks = self._submit_plan(plan, ctx=ctx)
+                if acks is not None:
+                    self._process_receipts(ctx, acks)
         persist_tick = getattr(self.trace, "persist_tick", None)
         if callable(persist_tick):
             try:
@@ -1018,15 +1050,52 @@ class TickRunner:
                 log.exception("trace persist failed at tick %d", ctx.tick)
         return FSMState.S7_EXIT_TICK
 
-    @staticmethod
-    def _submit_plan(plan: Plan) -> list[dict[str, Any]] | None:
-        """Return plan-level delivery receipts, or None if no submission was made.
-
-        The delivery path must make accepted placements available to the next RM
-        snapshot. Validation alone must never write a committed placement.
-        """
-        # TODO: Convert Plan to PlanCRD and send it to the GitOps Layer
+    def _submit_plan(self, plan: Plan, *, ctx: TickContext) -> list[dict[str, Any]] | None:
+        """Export desired state. A future Kubernetes transport can return scoped receipts."""
+        if isinstance(plan, FleetPlan):
+            if plan.operator_warnings:
+                log.info("tick=%s operator compatibility: %s", plan.tick, plan.operator_warnings)
+            ctx.plan_exports = export_cluster_plans(
+                plan, ctx.cluster_snapshot, self.plan_dir, self._route_confirmations
+            )
         return None
+
+    def confirm_routing(self, job_id, plan_id, shares, *, drained_rank_ids=()):
+        """Record the global router's actual cutover, never a proposed traffic split."""
+        previous = self._route_confirmations.get(job_id)
+        if previous is not None and previous.plan_id > plan_id:
+            return
+        self._route_confirmations[job_id] = RouteConfirmation(
+            plan_id, dict(shares), frozenset(drained_rank_ids)
+        )
+
+    def _process_receipts(self, ctx, acks):
+        if not acks or any(ack.get("status") not in _ACCEPTED | _REJECTED for ack in acks):
+            raise ValueError("plan submission returned no definitive acknowledgement")
+        ctx.deploy_acks = [ack for ack in acks if _receipt_for_tick(ack, ctx.tick)]
+        if not ctx.deploy_acks:
+            return
+        attempts = self._record_deployment_requests(ctx)
+        accepted = self._record_deployment_acks(attempts, ctx.deploy_acks, ctx.tick)
+        if not accepted and any(ack["status"] in _REJECTED for ack in ctx.deploy_acks):
+            raise RuntimeError("plan submission rejected")
+        self._record_prediction_ledger(ctx, accepted)
+        confirmed = {
+            jid
+            for jid, _ in attempts
+            if self._deployment_ledger[jid]["attempt_details"][-1]["state"] == "acknowledged"
+        }
+        if attempts and not confirmed:
+            return
+        active_ids = {view.job["job_id"] for view in ctx.cluster_snapshot.active_jobs()}
+        self._last_active_count = len(active_ids)
+        self._last_swap_count = sum(
+            action.type in SWAP_BUDGET_ACTIONS
+            and action.job_id in active_ids
+            and action.job_id in confirmed
+            for action in ctx.validated_plan.actions
+        )
+        self._last_submission_tick = ctx.tick
 
     def _observed_swap_rate(self, ctx: TickContext) -> float | None:
         """Use the previous tick's accepted plan; an unsent tick is not a zero-swap plan."""
@@ -1043,20 +1112,20 @@ class TickRunner:
         active_jobs = snapshot.active_jobs() if snapshot is not None else []
         active_ranks: dict[str, set[str]] = defaultdict(set)
         active_shapes: dict[str, dict[str, tuple]] = {}
+        active_shares: dict[str, dict[str, float]] = defaultdict(dict)
         for view in active_jobs:
             jid = view.job["job_id"]
             active_shapes[jid] = {}
             for entry in view.active_ranks():
-                if not any(
-                    chain.status.phase == resource_map_pb2.WORKLOAD_PHASE_RUNNING
-                    for chain in entry.resource_state.chains
-                ):
-                    continue
                 rank = entry.placement
+                if ready_chains(entry) < rank.min_chains:
+                    continue
                 rank_id = rank.rank_id
                 if rank_id:
                     active_ranks[jid].add(str(rank_id))
                     active_shapes[jid][rank_id] = deployment_rank_identity(rank)
+                    if rank.rank_traffic_share is not None:
+                        active_shares[jid][rank_id] = rank.rank_traffic_share
         reconciled = []
         completed = []
         for jid, request in self._deployment_ledger.items():
@@ -1076,11 +1145,13 @@ class TickRunner:
                 (
                     attempt
                     for attempt in attempts
-                    if attempt.get("state") != "executor_rejected"
+                    if attempt.get("state") not in _FAILED_ATTEMPTS
                     and self._deployment_attempt_active(
                         attempt,
                         active_ranks.get(jid, set()),
                         active_shapes.get(jid, {}),
+                        active_shares[jid],
+                        getattr(self, "_route_confirmations", {}).get(jid),
                     )
                 ),
                 None,
@@ -1112,7 +1183,7 @@ class TickRunner:
             else:
                 attempt_state = str(latest_attempt.get("state") or "submitted")
                 request_tick = int(latest_attempt.get("request_tick", request["request_tick"]))
-                if attempt_state in {"timed_out", "executor_rejected"}:
+                if attempt_state == "timed_out" or attempt_state in _FAILED_ATTEMPTS:
                     status = "deployment_not_materialized"
                 elif ctx.tick - request_tick <= _DEPLOYMENT_GRACE_TICKS:
                     status = "deployment_pending"
@@ -1139,7 +1210,8 @@ class TickRunner:
                     terminal_attempts = [
                         attempt
                         for attempt in attempts
-                        if attempt.get("state") in {"timed_out", "executor_rejected"}
+                        if attempt.get("state") == "timed_out"
+                        or attempt.get("state") in _FAILED_ATTEMPTS
                     ]
                     retry_after_tick = latest_attempt.get("retry_after_tick")
                     attempt_count = int(request.get("attempts") or len(attempts))
@@ -1182,6 +1254,15 @@ class TickRunner:
                 for rank in action.ladder
                 if rank.placement.rank_id
             }
+            shares = {r.placement.rank_id: r.placement.rank_traffic_share for r in action.ladder}
+            prior_shares = {}
+            if ctx.cluster_snapshot is not None and action.type == ActionType.SWAP:
+                prior_shares = {
+                    r.placement.rank_id: r.placement.rank_traffic_share
+                    for r in current_ranks(ctx.cluster_snapshot.get_job_detail(action.job_id))
+                    if r.placement.rank_id
+                }
+            retiring = sorted(prior_shares.keys() - current_rank_ids)
             attempt_number = int(previous_record.get("attempts", 0)) + 1
             attempt = {
                 "attempt_number": attempt_number,
@@ -1189,6 +1270,12 @@ class TickRunner:
                 "action_type": action.type.value,
                 "rank_ids": sorted(current_rank_ids),
                 "rank_shapes": rank_shapes,
+                "rank_clusters": {
+                    r.placement.rank_id: r.placement.cluster_id for r in action.ladder
+                },
+                "rank_shares": shares,
+                "retiring_rank_ids": retiring,
+                "route_required": bool(retiring) or (len(shares) > 1 and shares != prior_shares),
                 "deployment_identity": deployment_ladder_identity(
                     rank.to_dict() for rank in action.ladder
                 ),
@@ -1216,13 +1303,9 @@ class TickRunner:
         attempt_refs: list[tuple[str, int]],
         acks: list[Any],
         tick: int,
-    ) -> bool:
-        copied_acks = copy.deepcopy(list(acks or []))
-        rejected = any(
-            str((ack or {}).get("status") or "").lower() in {"failed", "rejected", "error"}
-            for ack in copied_acks
-            if isinstance(ack, dict)
-        )
+    ) -> set[RankKey]:
+        """An unscoped receipt covers the plan; a scoped one covers only matching ranks."""
+        accepted: set[RankKey] = set()
         for job_id, attempt_number in attempt_refs:
             request = self._deployment_ledger.get(job_id) or {}
             attempt = next(
@@ -1235,12 +1318,38 @@ class TickRunner:
             )
             if attempt is None:
                 continue
-            attempt["executor_ack"] = copied_acks
-            attempt["state"] = "executor_rejected" if rejected else "acknowledged"
-            if rejected:
+            if attempt["request_tick"] != tick:
+                continue
+            statuses = attempt.setdefault("rank_status", {})
+            matched = attempt["executor_ack"]
+            for rank_id, cluster_id in attempt["rank_clusters"].items():
+                receipts = [
+                    ack
+                    for ack in acks
+                    if _receipt_for_tick(ack, tick)
+                    and _matches_receipt(ack, cluster_id, job_id, rank_id)
+                ]
+                matched.extend(ack for ack in receipts if ack not in matched)
+                if any(ack["status"] in _REJECTED for ack in receipts):
+                    statuses[rank_id] = "executor_rejected"
+                elif any(ack["status"] in _ACCEPTED for ack in receipts):
+                    statuses[rank_id] = "acknowledged"
+                else:
+                    statuses.setdefault(rank_id, "submitted")
+                if statuses[rank_id] == "acknowledged":
+                    accepted.add((job_id, rank_id))
+            attempt["executor_ack"] = copy.deepcopy(matched)
+            if "executor_rejected" in statuses.values():
+                attempt["state"] = (
+                    "partially_rejected"
+                    if "acknowledged" in statuses.values()
+                    else "executor_rejected"
+                )
                 attempt["terminal_tick"] = tick
                 attempt["retry_after_tick"] = tick + _DEPLOYMENT_RETRY_BACKOFF_TICKS
-        return not rejected
+            elif set(statuses.values()) == {"acknowledged"}:
+                attempt["state"] = "acknowledged"
+        return accepted
 
     @staticmethod
     def _deployment_shape_signature(raw: dict[str, Any]) -> tuple:
@@ -1251,10 +1360,22 @@ class TickRunner:
         attempt: dict[str, Any],
         observed_rank_ids: set[str],
         observed_shapes: dict[str, tuple],
+        observed_shares: dict[str, float],
+        route: RouteConfirmation | None,
     ) -> bool:
         expected_ids = set(attempt.get("rank_ids") or [])
         expected_shapes = dict(attempt.get("rank_shapes") or {})
         ids_active = bool(expected_ids) and expected_ids <= observed_rank_ids
+        shares = attempt.get("rank_shares", {})
+        retiring = attempt.get("retiring_rank_ids", [])
+        if attempt.get("route_required"):
+            if route is None or not route.matches(attempt["request_tick"], shares):
+                return False
+            active = {rid: value for rid, value in observed_shares.items() if rid not in retiring}
+            if not route.matches(attempt["request_tick"], active):
+                return False
+            if not set(retiring) <= route.drained:
+                return False
         if not expected_shapes:
             return ids_active
         return ids_active and all(
@@ -1262,10 +1383,10 @@ class TickRunner:
             for rank_id in expected_ids
         )
 
-    def _record_prediction_ledger(self, ctx: TickContext) -> None:
+    def _record_prediction_ledger(self, ctx: TickContext, accepted: set[RankKey]) -> None:
         for action in getattr(ctx.validated_plan, "actions", []) or []:
             for rank in action.ladder or []:
-                if not rank.placement.rank_id:
+                if (action.job_id, rank.placement.rank_id) not in accepted:
                     continue
                 self._prediction_ledger[(action.job_id, rank.placement.rank_id)] = RankPlanningView(
                     placement=copy.deepcopy(rank.placement),
@@ -1453,7 +1574,7 @@ class TickRunner:
                     required_throughput = (
                         float(job.get("request_arrival_rate") or 0.0)
                         * float(job.get("osl_token_avg") or 0.0)
-                        * float(job.get("headroom_factor") or 1.5)
+                        * SIZING_HEADROOM_FACTOR
                     )
             except (TypeError, ValueError, OverflowError):
                 required_throughput = 0.0
@@ -1596,6 +1717,9 @@ class TickRunner:
     # in planning.
     def _handle_abort(self, ctx: TickContext) -> None:
         """Trace a keep-all fallback without submitting it, then wait at tick pace."""
+        agent = getattr(self, "agent", None)
+        if agent is not None and callable(getattr(type(agent), "close_session", None)):
+            agent.close_session(None)
         try:
             ctx.validated_plan = self._fallback_keep_all(ctx)
         except Exception:
@@ -1807,12 +1931,12 @@ class TickRunner:
         traces = []
         for name in sorted(names):
             obs = np.asarray(observed[name], dtype=float)
-            prediction = predicted[name]
-            if np.isscalar(prediction):
-                pred = np.full_like(obs, float(prediction))
+            prediction = np.asarray(predicted[name], dtype=float)
+            if prediction.ndim == 0:
                 logged_prediction: float | list[float] = float(prediction)
+                pred = np.full_like(obs, logged_prediction)
             else:
-                pred = np.asarray(prediction, dtype=float)
+                pred = prediction
                 if pred.shape != obs.shape:
                     raise ValueError(
                         f"shape mismatch: observed {obs.shape} vs predicted {pred.shape}"

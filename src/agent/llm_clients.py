@@ -34,15 +34,16 @@ Example, Gemma 3 27B served locally by vLLM:
         llm_client=root_llm,
         specialist_llm_client=specialist_llm,
         resource_map=resource_map,
-        config={"k_p": 3, "max_history_messages": 0},
+        tool_dependencies=planner_services,
+        config={"k_p": 3, "k_max": 4},
     )
 
-For an 8K-context model (Gemma 2), set config={"k_max": 24,
-"max_history_messages": 24, "stdout_limit": 1200}.
+Use stdout_limit to bound each tool-result preview in the transcript.
 """
 
 import logging
 import time
+from threading import Lock
 from typing import Any, cast
 
 log = logging.getLogger("koi.llm_clients")
@@ -89,6 +90,7 @@ class OpenAICompatClient:
                 "OpenAICompatClient needs the openai package: pip install openai"
             ) from exc
         self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_sec)
+        self.timeout_sec = timeout_sec
         self.model = model
         self.fold_system = bool(fold_system)
         self.temperature = None if temperature is None else float(temperature)
@@ -96,7 +98,13 @@ class OpenAICompatClient:
         self.extra = dict(extra or {})
         self.token_limit_param = token_limit_param
 
-    def complete(self, messages: list[dict[str, str]]) -> str:
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        deadline: float | None = None,
+        usage: dict[str, int] | None = None,
+    ) -> str:
         """Run one chat completion and return the assistant text."""
         payload = self._fold(messages) if self.fold_system else list(messages)
         kwargs: dict[str, Any] = {
@@ -108,7 +116,19 @@ class OpenAICompatClient:
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
         kwargs.update(self.extra)
-        response = self._client.chat.completions.create(**kwargs)
+        client = self._client
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("reasoning window expired")
+            # SDK retries would each receive a fresh timeout after the search closed.
+            client = client.with_options(timeout=min(self.timeout_sec, remaining), max_retries=0)
+        response = client.chat.completions.create(**kwargs)
+        if usage is not None and getattr(response, "usage", None) is not None:
+            for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                value = getattr(response.usage, name, None)
+                if isinstance(value, int):
+                    usage[name] = value
         return response.choices[0].message.content or ""
 
     def _token_limit_param(self) -> str:
@@ -154,10 +174,16 @@ class RecordingLLMClient:
         self.print_messages = bool(print_messages)
         self.log_string_limit = int(log_string_limit)
         self.calls: list[dict[str, Any]] = []
+        self._record_lock = Lock()
 
-    def complete(self, messages: list[dict[str, str]]) -> str:
+    def complete(self, messages: list[dict[str, str]], *, deadline: float | None = None) -> str:
         """Run one completion, record it, and return the assistant text."""
-        call_index = len(self.calls)
+        # Reserve the transcript slot before network I/O. A late reply updates only
+        # its original record, even after the runner has cleared the tick buffer.
+        with self._record_lock:
+            call_index = len(self.calls)
+            call: dict[str, Any] = {"call_index": call_index}
+            self.calls.append(call)
         copied_messages = [dict(message) for message in messages]
         if self.live:
             log.info("LLM call %d started", call_index)
@@ -170,24 +196,22 @@ class RecordingLLMClient:
                         self._compact(message.get("content", "")),
                     )
 
-        started = time.time()
+        started = time.monotonic()
         try:
-            response = self.inner.complete(messages)
+            if isinstance(self.inner, OpenAICompatClient):
+                usage: dict[str, int] = {}
+                response = self.inner.complete(messages, deadline=deadline, usage=usage)
+                if usage:
+                    call["usage"] = usage
+            else:
+                response = self.inner.complete(messages)
         except Exception as exc:
-            elapsed = round(time.time() - started, 3)
-            self.calls.append(
-                {"call_index": call_index, "elapsed_sec": elapsed, "error": repr(exc)}
-            )
+            elapsed = round(time.monotonic() - started, 3)
+            call.update(elapsed_sec=elapsed, error=repr(exc))
             raise
 
-        elapsed = round(time.time() - started, 3)
-        call = {
-            "call_index": call_index,
-            "elapsed_sec": elapsed,
-            "messages": copied_messages,
-            "response": response,
-        }
-        self.calls.append(call)
+        elapsed = round(time.monotonic() - started, 3)
+        call.update(elapsed_sec=elapsed, messages=copied_messages, response=response)
         if self.live:
             log.info("LLM response %d (%.3fs)\n%s", call_index, elapsed, self._compact(response))
         return response
