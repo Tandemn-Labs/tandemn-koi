@@ -317,7 +317,7 @@ class Validator:
         violations = [f"C5 capacity: {violation['message']}" for violation in result.violations]
         total = sum(
             node.total_count * node.accelerators_per_node
-            for cluster in snapshot.resource_map.cluster_resource_maps
+            for cluster in snapshot.schedulable_clusters
             for pool in cluster.capacity_pools
             for node in pool.node_types
         )

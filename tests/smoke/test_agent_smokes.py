@@ -52,7 +52,7 @@ from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
 from src.system.db.postgres import postgres_pool
 from src.system.infra.metrics.base import RankObservations
 from src.validation import Validator
-from tandemn.resourcemap.v1alpha1 import global_resource_map_pb2
+from tandemn.resourcemap.v1alpha1 import global_resource_map_pb2, resource_map_pb2
 from test_migration_smokes import migration_database
 from test_perfdb_backend_smokes import _write_perfdb
 
@@ -286,7 +286,12 @@ def test_migration_has_complete_source_destination_and_job_local_rank_ids():
     assert decision.deferred == {"later": "budget"}
     assert decision.target["stay"][0].rank_id == "local"
     assert not decision.operator_blockers
-    assert set(decision.cluster_plans) == {"c", "d"}
+    assert set(decision.cluster_plans) == {"c", "d", "idle"}
+    assert decision.cluster_plans["idle"]["spec"] == {
+        "cluster-id": "idle",
+        "plan-id": 27,
+        "ranks": [],
+    }
     assert decision.cluster_plans["c"]["spec"] == {"cluster-id": "c", "plan-id": 27, "ranks": []}
     destination = decision.cluster_plans["d"]
     assert destination["metadata"] == {"name": "koi"}
@@ -389,11 +394,24 @@ def test_no_phantom_release_even_when_destination_packs(session_factory):
     assert solver.incumbent == solver.baseline
 
 
-def test_pending_unobserved_intent_blocks_new_allocation(session_factory):
-    snap = snapshot(
-        {"inflight": {"status": "pending"}, "new": {}}, rm=resource_map(width=2, count=1)
+def pending_launch(width):
+    rm = resource_map(width=width, count=1)
+    observe(
+        rm,
+        "inflight",
+        rank(maximum=2, rank_id="r"),
+        chains=0,
+        bound=0,
+        phase=resource_map_pb2.WORKLOAD_PHASE_UNBOUND,
     )
-    snap.job_intents["inflight"].ranks["r"] = rank(maximum=2, rank_id="r", **LAUNCH)
+    snap = snapshot({"inflight": {}, "new": {}}, rm=rm)
+    pending = snap.job_intents["inflight"].ranks["r"]
+    pending.placement = replace(pending.placement, **LAUNCH)
+    return snap
+
+
+def test_unbound_rank_with_no_pods_blocks_new_allocation(session_factory):
+    snap = pending_launch(width=2)
     session = session_factory(snap)
     session.advance(["new"], 3)
     plan = session.decision()
@@ -405,8 +423,7 @@ def test_pending_unobserved_intent_blocks_new_allocation(session_factory):
 
 
 def test_s6_blocks_failed_planning_but_exports_schema_valid_batch_intent(session_factory, tmp_path):
-    snap = snapshot({"inflight": {"status": "pending"}}, rm=resource_map(width=1, count=1))
-    snap.job_intents["inflight"].ranks["r"] = rank(maximum=2, rank_id="r", **LAUNCH)
+    snap = pending_launch(width=1)
     session = session_factory(snap)
     assert session.decision() is None
     assert session.solver.baseline.violations
@@ -1185,7 +1202,43 @@ def test_search_runner_crosses_real_evidence_and_policy_transactions(
         )
         assert ctx.deploy_acks == []
         with pool.connection() as conn:
-            assert conn.execute("SELECT job_id FROM placement").fetchall() == [{"job_id": "old"}]
+            saved = conn.execute("SELECT job_id, rank_id FROM placement").fetchall()
+            assert {r["job_id"]: r["rank_id"] for r in saved} == {
+                "old": "r",
+                "new": decision.target["new"][0].rank_id,
+            }
+            assert (
+                conn.execute("SELECT status FROM jobs WHERE job_id='new'").fetchone()["status"]
+                == "pending"
+            )
+        # The previous plan is not yet visible. Freeze the entire cluster.
+        manager = fsm.resource_map
+        manager.snapshot_resource_map(2)
+        unseen = manager.snapshot_resource_state(2)
+        assert unseen.job_intents["new"].held
+        assert unseen.resources_summary() == {}
+
+        # The operator reports UNBOUND before any pod exists. No external Store write.
+        proposed = decision.target["new"][0]
+        rm.cluster_resource_maps[0].current_tick = 1
+        rm.cluster_resource_maps[0].logical_counter = 2
+        rm.vector_clock["c"] = 2
+        observe(
+            rm,
+            "new",
+            RankPlanningView(proposed),
+            chains=0,
+            bound=0,
+            phase=resource_map_pb2.WORKLOAD_PHASE_UNBOUND,
+        )
+        manager.snapshot_resource_map(3)
+        pending = manager.snapshot_resource_state(3)
+        assert pending.job_intents["new"].job["status"] == "pending"
+        assert pending.job_intents["new"].ranks[proposed.rank_id].placement == proposed
+        assert (
+            sum(t["free"] for t in pending.resources_summary().values())
+            == 15 - proposed.total_gpus()
+        )
     log = DebugLogger(tmp_path, trace="all")
     log.persist_runner_tick(ctx, agent, llm)
     events = next(
@@ -1206,7 +1259,7 @@ def test_search_runner_crosses_real_evidence_and_policy_transactions(
 
 @pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="Requires local PostgreSQL")
 def test_confirmed_deployment_updates_confidence_and_guides_a_new_job_after_restart(
-    migration_database, monkeypatch
+    migration_database, monkeypatch, tmp_path
 ):
     """Exercise S4 -> test-only operator receipt -> S0-S3 -> fresh runner -> S4."""
     rm = resource_map()
@@ -1233,6 +1286,8 @@ def test_confirmed_deployment_updates_confidence_and_guides_a_new_job_after_rest
                 "all",
                 "--surrogate-call-budget",
                 str(budget),
+                "--plan-dir",
+                str(tmp_path),
                 "--prometheus-url",
                 "http://127.0.0.1:9090",
             ]
@@ -1276,21 +1331,9 @@ def test_confirmed_deployment_updates_confidence_and_guides_a_new_job_after_rest
         assert first.confidence_service.get_mechanism_alpha_beta(mid) == (1, 1)
         p = placed.validated_plan.target["source"][0]
         assert p.tensor_parallelism == 2
-        # Only this test fixture stands in for the operator's committed state.
-        with pool.connection() as conn:
-            conn.execute(
-                """INSERT INTO placement (job_id,rank_id,cluster_id,pool_id,node_type_id,
-                        tensor_parallelism,pipeline_parallelism,min_chains,max_chains,rank_traffic_share,
-                        engine_name,engine_version,inference_framework)
-                        VALUES ('source',%s,'c','default','p5',%s,%s,%s,%s,1,'vllm','0.33.0','nvidia-dynamo')""",
-                (
-                    p.rank_id,
-                    p.tensor_parallelism,
-                    p.pipeline_parallelism,
-                    p.min_chains,
-                    p.max_chains,
-                ),
-            )
+        # Only RM transport is simulated: Koi must already own the full placement.
+        cluster.current_tick = 1
+        cluster.logical_counter = rm.vector_clock["c"] = 2
         observe(rm, "source", RankPlanningView(p))
 
         def collect(*, end, **kw):
@@ -1315,10 +1358,10 @@ def test_confirmed_deployment_updates_confidence_and_guides_a_new_job_after_rest
         assert first.dro.get_residual_history(TPS).tolist() == [-100]
         agent.close()
 
-        cluster.ClearField("jobs")
-        node.ClearField("in_use")
-        node.ClearField("reserved_for_autoscaling")
+        cluster.current_tick = 2
+        cluster.logical_counter = rm.vector_clock["c"] = 3
         with pool.connection() as conn:
+            conn.execute("UPDATE jobs SET status='finished' WHERE job_id='source'")
             enqueue(conn, "next")
         restarted, _, fresh = start(pool, 1)
         assert restarted.confidence_service.get_mechanism_alpha_beta(mid) == posterior

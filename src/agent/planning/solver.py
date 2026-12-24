@@ -72,7 +72,7 @@ class FleetSolver:
         self.base_score = 0.0
         self.base = {}
         for jid in self.jobs:
-            waiting = self.snapshot.get_job_detail(jid).job["status"] == "queued"
+            waiting = self.snapshot.get_job_detail(jid).waiting
             if waiting:
                 self.base_score -= inputs.penalty(jid)
             action = PlanAction(
@@ -123,7 +123,7 @@ class FleetSolver:
             return self.plans[self.by_choices[key]]
         options = [self.options[r] for r in key]
         plan = self.proposal(choices)
-        # C5 below checks the destination including pending Store placements.
+        # C5 below checks the destination, including TDCP's pending reservations.
         exposure: dict[str, float] = {}
         violations: list[str] = []
         if not destination:

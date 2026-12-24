@@ -14,7 +14,7 @@ from src.core.models import (
     deployment_ladder_identity,
     target_key,
 )
-from src.system.infra.resource_map import ResourceMapManager, current_ranks
+from src.system.infra.resource_map import ResourceMapManager, current_ranks, execution_key
 from src.validation import throughput_met
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2 as rm
 
@@ -84,17 +84,63 @@ def recovery_error(job, action):
     return None
 
 
+def _ready_chain(chain, stages):
+    return (
+        chain.status.phase == rm.WORKLOAD_PHASE_RUNNING
+        and len(chain.pods) == stages
+        and all(p.status.phase == rm.WORKLOAD_PHASE_RUNNING for p in chain.pods)
+    )
+
+
 def ready_chains(rank) -> int:
     """Never count a reservation or a partially started chain as serving."""
     state = rank.resource_state
     if state is None or state.status.phase != rm.WORKLOAD_PHASE_RUNNING:
         return 0
-    return sum(
-        chain.status.phase == rm.WORKLOAD_PHASE_RUNNING
-        and len(chain.pods) == rank.placement.pipeline_parallelism
-        and all(p.status.phase == rm.WORKLOAD_PHASE_RUNNING for p in chain.pods)
-        for chain in state.chains
-    )
+    return sum(_ready_chain(c, rank.placement.pipeline_parallelism) for c in state.chains)
+
+
+def unready_reason(rank) -> str | None:
+    """Require affirmative RM evidence. A single serving chain rules out blind replacement."""
+    state = rank.resource_state
+    if state is None or any(
+        _ready_chain(c, rank.placement.pipeline_parallelism) for c in state.chains
+    ):
+        return None
+    if state.status.phase == rm.WORKLOAD_PHASE_FAILED:
+        return "rank_failed"
+    chains = {c.status.phase for c in state.chains}
+    pods = {p.status.phase for c in state.chains for p in c.pods}
+    if rm.WORKLOAD_PHASE_FAILED in pods:
+        return "pod_failed"
+    if rm.WORKLOAD_PHASE_FAILED in chains:
+        return "chain_failed"
+    if {state.status.phase, *chains, *pods} & {
+        rm.WORKLOAD_PHASE_UNBOUND,
+        rm.WORKLOAD_PHASE_STARTING,
+    }:
+        return "starting"
+    return None
+
+
+def recovery_placement_error(view, placements) -> str | None:
+    """During launch recovery, only replace the affected share with a different execution."""
+    affected = view.replacement_reason_by_rank.keys()
+    if not affected:
+        return None
+    proposed = {p.rank_id: p for p in placements}
+    preserved = {
+        r.placement.rank_id: r.placement
+        for r in current_ranks(view)
+        if r.placement.rank_id not in affected
+    }
+    if any(proposed.get(rid) != old for rid, old in preserved.items()):
+        return "recovery must preserve the other ranks, bounds and traffic shares"
+    blocked = {execution_key(view.ranks[rid].placement) for rid in affected}
+    for p in placements:
+        if p.rank_id in affected or (p.rank_id not in preserved and execution_key(p) in blocked):
+            return "recovery cannot retry the unavailable execution"
+    return None
 
 
 class TransitionModel:
@@ -112,6 +158,8 @@ class TransitionModel:
         for view in snapshot.active_jobs():
             job = view.job
             jid = job["job_id"]
+            if view.held:
+                continue
             for rank in current_ranks(view):
                 p = rank.placement
                 if target_key(p) not in self.free:
@@ -151,7 +199,10 @@ class TransitionModel:
 
     def change_blocker(self, jid):
         """Lifecycle checks that can rule out a move before buying any forecasts."""
-        job = self.snapshot.job_intents[jid].job
+        view = self.snapshot.job_intents[jid]
+        job = view.job
+        if view.held:
+            return f"{jid}: uncertain cluster requires KEEP"
         if jid in self.unavailable:
             return f"{jid}: committed target absent from the snapshot"
         if job.get("deployment_status") == "deployment_pending":
@@ -160,9 +211,18 @@ class TransitionModel:
             job.get("deployment_status") == "deployment_not_materialized"
             and job.get("deployment_retry_allowed") is not True
         ):
-            return f"{jid}: retry is blocked or exhausted"
-        if job["status"] == "pending":
-            return f"{jid}: pending intent cannot be replaced"
+            return f"{jid}: deployment retry backoff"
+        if job["status"] == "pending" and not view.waiting and not view.replacement_reason_by_rank:
+            return f"{jid}: awaiting readiness or a confirmed launch failure"
+        if view.replacement_reason_by_rank:
+            for rank in current_ranks(view):
+                if (
+                    rank.placement.rank_id not in view.replacement_reason_by_rank
+                    and not ready_chains(rank)
+                ):
+                    return f"{jid}: another rank is still starting or unobserved"
+            # Startup failures have no serving metrics. Only the failed legs may change.
+            return None
         if job["status"] != "running":
             return None
         health = job.get("health") or {}
@@ -232,6 +292,12 @@ class TransitionModel:
             delta.violations.append(f"{jid}: cannot retry a failed deployment shape")
         current = {rank.placement.rank_id: rank for rank in current_ranks(view)}
         placements = [r.placement for r in action.ladder or []]
+        if any(p.cluster_id in self.snapshot.uncertain_clusters for p in placements):
+            delta.violations.append(f"{jid}: cannot place on an uncertain cluster")
+            return delta
+        if error := recovery_placement_error(view, placements):
+            delta.violations.append(f"{jid}: {error}")
+            return delta
         proposed = {p.rank_id: p for p in placements}
         try:
             delta.pods = self.resource_map.pod_demands(placements, retained=current.values())
@@ -239,8 +305,10 @@ class TransitionModel:
             delta.violations.append(f"{jid}/{exc}")
             return delta
         if action.type == ActionType.SWAP:
-            if not current:
+            if not current and not view.replacement_reason_by_rank:
                 delta.violations.append(f"{jid}: no reliable incumbent to replace")
+            if view.replacement_reason_by_rank and not action.meets_target:
+                delta.violations.append(f"{jid}: launch recovery must cover the service objective")
             health = job.get("health") or {}
             if health.get("status") in {"critical", "degraded"}:
                 if error := recovery_error(job, action):
@@ -261,7 +329,7 @@ class TransitionModel:
                         delta.violations.append(f"{jid}/{rid}: preserve burst headroom")
                     if action.target_tps and not action.meets_target:
                         delta.violations.append(f"{jid}/{rid}: shrink would miss service objective")
-                if after is None and not ready:
+                if after is None and not ready and rid not in view.replacement_reason_by_rank:
                     delta.violations.append(f"{jid}/{rid}: readiness unknown or in flight")
                 retained = self._retained_chains(old.placement, after, ready)
                 lost = ready - retained

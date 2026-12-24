@@ -76,6 +76,29 @@ def submit_job(submission: JobSubmissionRequest, request: Request) -> JobSubmiss
     return receipt
 
 
+@app.post("/job_finish/{job_id}")
+def finish_job(job_id: str, request: Request) -> dict[str, str]:
+    """Finish an online job idempotently. Batch completion belongs to the chunk manager."""
+    pool = request.app.state.pool
+    if request.app.state.shutting_down or pool is None:
+        raise HTTPException(503, "Job completion temporarily unavailable")
+    try:
+        with pool.connection() as conn, conn.transaction():
+            job = conn.execute(
+                "SELECT kind, status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+            ).fetchone()
+            if job is None:
+                raise HTTPException(404, "Unknown job_id")
+            if job["kind"] != "online":
+                raise HTTPException(409, "Only online jobs can be finished through this endpoint")
+            if job["status"] != "finished":
+                conn.execute("UPDATE jobs SET status = 'finished' WHERE job_id = %s", (job_id,))
+    except (OperationalError, PoolTimeout) as exc:
+        log.exception("Database unavailable while finishing job %s", job_id)
+        raise HTTPException(503, "Job completion temporarily unavailable") from exc
+    return {"job_id": job_id, "status": "finished"}
+
+
 @app.get("/resource_map", status_code=status.HTTP_501_NOT_IMPLEMENTED)
 async def get_resource_map() -> None:
     """Reserve resource-map access until its Store integration is implemented."""

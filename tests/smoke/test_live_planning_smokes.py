@@ -9,6 +9,7 @@ from src.core.models import Plan, PlanAction, RankPlanningView, target_key
 from src.deployment_x import assemble_deployment_x, build_deployment_x
 from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 __all__ = ["session_factory"]
 
@@ -33,17 +34,17 @@ def test_planning_uses_views_and_only_tool_outputs_are_serialized(session_factor
     assert snap.get_canonical_job_states() == {
         "busy": "running",
         "waiting": "waiting",
-        "pending": "running",
+        "pending": "waiting",
     }
     assert ResourceMapManager.build_keep_all_plan(snap) == {
         "busy": {"type": "keep"},
         "waiting": {"type": "defer"},
-        "pending": {"type": "keep"},
+        "pending": {"type": "defer"},
     }
-    assert snap.active_jobs() == [view, snap.get_job_detail("pending")]
+    assert snap.active_jobs() == [view]
     assert snap.active_jobs()[0] is view
     assert view.active_ranks()[0] is view.ranks["r1"]
-    assert [entry.job["job_id"] for entry in snap.pending_jobs()] == ["waiting"]
+    assert [entry.job["job_id"] for entry in snap.pending_jobs()] == ["waiting", "pending"]
     session = session_factory(snap)
     jobs = ToolRegistry(session).dispatch("inspect", {"subject": "jobs"})["data"]["items"]
     assert {row["job_id"] for row in jobs} == {"busy", "pending", "waiting"}
@@ -153,8 +154,8 @@ def test_steady_state_swap_can_fit_without_room_for_overlap():
     assert any("overlap" in error for error in errors)
 
 
-@pytest.mark.parametrize("observed,stored", [(1, 3), (3, 1)])
-def test_overlap_charges_growth_above_the_larger_store_or_rm_maximum(observed, stored):
+@pytest.mark.parametrize("observed,stored,free", [(1, 3, [4, 8]), (3, 1, [0, 4])])
+def test_overlap_charges_growth_above_the_reported_maximum(observed, stored, free):
     rm = resource_map()
     observe(rm, "job", rank(tp=2, pp=2, maximum=observed, rank_id="r"))
     snap = snapshot(rm=rm)
@@ -163,26 +164,24 @@ def test_overlap_charges_growth_above_the_larger_store_or_rm_maximum(observed, s
     key = target_key(current.placement)
     manager = ResourceMapManager()
     before = manager.simulate_plan_resources({}, snap)
-    assert before.remaining[key] == [0, 4]
-    assert snap.resources_summary()[key]["free_per_node"] == [0, 4]
+    assert before.remaining[key] == free
+    assert snap.resources_summary()[key]["free_per_node"] == free
 
     growth = action("job", rank(tp=2, pp=2, maximum=4, rank_id="r"), "swap")
     model = TransitionModel(snap, TransitionLimits(), manager)
-    assert model.change(PlanAction.from_dict(growth)).pods == {key: [2, 2]}
+    assert model.change(PlanAction.from_dict(growth)).pods == {key: [2] * (sum(free) // 2)}
     result = manager.check_resource_feasibility([growth], snap, overlap=True)
     assert result.feasible and result.remaining[key] == [0, 0]
     assert manager.simulate_plan_resources({}, snap) == before
 
 
-def test_store_only_intent_and_an_already_bound_stage_share_one_commitment():
+def test_starting_rank_and_an_already_bound_stage_share_one_commitment():
     rm = resource_map(count=1)
-    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
-    node.in_use.add().allocations.add(
-        job_id="pending", rank_id="r", chain_id="first", pod_index=0, accelerator_count=2
-    )
-    snap = snapshot({"pending": {"status": "pending"}, "new": {}}, rm=rm)
     pending = rank(tp=2, pp=2, maximum=2, rank_id="r")
-    snap.job_intents["pending"].ranks["r"] = pending
+    observe(rm, "pending", pending, phase=resource_map_pb2.WORKLOAD_PHASE_STARTING)
+    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
+    del node.in_use[0].allocations[1]
+    snap = snapshot({"pending": {}, "new": {}}, rm=rm)
     manager = ResourceMapManager()
     for overlap in (False, True):
         held = manager.simulate_plan_resources({}, snap, overlap=overlap)
@@ -229,15 +228,15 @@ def test_overlap_cannot_reuse_a_retained_rank_twice_or_change_its_execution():
     assert not invalid.feasible and invalid.violations[0]["code"] == "invalid_plan"
 
 
-def test_absent_target_of_a_pending_rank_is_a_structured_inventory_error():
-    snap = snapshot({"job": {"status": "pending"}})
-    snap.job_intents["job"].ranks["r"] = rank(cluster="absent", rank_id="r")
+def test_draining_rank_only_occupies_its_remaining_bound_stage():
+    rm = resource_map(count=1)
+    state = observe(rm, "job", rank(tp=2, pp=2, rank_id="r"))
+    snap = snapshot(rm=rm)
+    state.min_chains = state.max_chains = 0
+    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
+    del node.in_use[0].allocations[1]
     result = ResourceMapManager().check_resource_feasibility({}, snap, overlap=True)
-    assert not result.feasible
-    error = result.violations[0]
-    assert error["code"] == "missing_commitment_target"
-    assert error["target"] == ["absent", "default", "gpu"]
-    assert (error["job_id"], error["rank_id"]) == ("job", "r")
+    assert result.feasible and result.remaining[target_key(tuple(TARGET))] == [6]
 
 
 def test_joint_selection_preserves_scores_but_checks_pod_geometry(session_factory):

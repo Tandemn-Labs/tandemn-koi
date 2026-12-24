@@ -74,8 +74,8 @@ from typing import Any, cast
 
 import numpy as np
 from src.agent.learning.slow_loop import SlowState
-from src.agent.planning.decision import FleetPlan
-from src.agent.planning.transitions import ready_chains
+from src.agent.planning.decision import FleetPlan, committed_ranks
+from src.agent.planning.transitions import ready_chains, unready_reason
 from src.agent.prediction.tchebycheff import compute_tchebycheff
 from src.agent.validation.cusum import CusumResult
 from src.agent.validation.icp import ICPResult
@@ -97,7 +97,11 @@ from src.deployment_x import (
     build_deployment_x,
     build_deployment_x_index,
 )
-from src.orchestrator.plan_export import RouteConfirmation, export_cluster_plans
+from src.orchestrator.plan_export import (
+    RouteConfirmation,
+    export_cluster_plans,
+    store_placement_intent,
+)
 from src.system.infra.metrics.base import RankKey, RankObservations
 from src.system.infra.resource_map import current_ranks, placement_environment
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2
@@ -110,6 +114,7 @@ _DEPLOYMENT_MAX_ATTEMPTS = 3
 _ACCEPTED = {"accepted", "created", "applied", "ready"}
 _REJECTED = {"failed", "rejected", "error"}
 _FAILED_ATTEMPTS = {"executor_rejected", "partially_rejected"}
+_UNMATERIALIZED_ATTEMPTS = _FAILED_ATTEMPTS | {"timed_out", "launch_failed"}
 # Consecutive ticks of zero throughput with a backlog before a shape is declared
 # dead - the same two-tick bar health uses before a degraded job becomes
 # rehabilitation-eligible.
@@ -148,6 +153,12 @@ class FSMState(Enum):
     S6_DEPLOY = "S6_DEPLOY"
     S7_EXIT_TICK = "S7_EXIT_TICK"
     ABORT = "ABORT"
+
+
+@dataclass(frozen=True)
+class _StartupObservation:
+    counter: int
+    reports: int
 
 
 @dataclass
@@ -297,6 +308,7 @@ class TickRunner:
         self._last_swap_count = 0
         self._last_active_count = 0
         self._deployment_ledger: dict[str, dict[str, Any]] = {}
+        self._startups: dict[tuple, _StartupObservation] = {}
         self._prediction_ledger: dict[RankKey, RankPlanningView] = {}
         self._health_state: dict[str, dict[str, Any]] = {}
         # Run-lifetime memory of shapes that launched and served nothing under
@@ -1039,6 +1051,8 @@ class TickRunner:
             else:
                 if plan.tick != ctx.tick:
                     raise ValueError("cannot publish a plan from a different tick")
+                if isinstance(plan, FleetPlan) and getattr(self, "_pool", None):
+                    store_placement_intent(self._pool, plan)
                 acks = self._submit_plan(plan, ctx=ctx)
                 if acks is not None:
                     self._process_receipts(ctx, acks)
@@ -1103,9 +1117,64 @@ class TickRunner:
             return self._last_swap_count / self._last_active_count
         return None
 
-    # TODO (hetarth): Code Smells - not readable and doing too many things
+    def _startup_grace(self, snapshot, job_id):
+        """Never time out a cold start before the catalog's minimum warmup."""
+        view = snapshot.job_intents.get(job_id)
+        if view is None:
+            return _DEPLOYMENT_GRACE_TICKS
+        catalog = snapshot.model_catalogs.get(view.job["model_id"], {})
+        warmup = catalog.get("min_chain_warmup_time")
+        if not warmup or not math.isfinite(warmup) or self.tick_interval_sec <= 0:
+            return _DEPLOYMENT_GRACE_TICKS
+        return max(_DEPLOYMENT_GRACE_TICKS, math.ceil(warmup / self.tick_interval_sec))
+
+    def _observe_startups(self, ctx):
+        """Track only continuously observed, zero-ready ranks, even without a transport receipt."""
+        snapshot = ctx.cluster_snapshot
+        previous = getattr(self, "_startups", {})
+        self._startups = {}
+        if snapshot is None or not snapshot.job_intents:
+            return
+        held = {jid for jid, view in snapshot.job_intents.items() if view.held}
+        self._startups = {k: v for k, v in previous.items() if k[0] in held}
+        counters = {c.cluster.cluster_id: c.logical_counter for c in snapshot.schedulable_clusters}
+        for jid, view in snapshot.job_intents.items():
+            if view.held or not view.active_intent:
+                continue
+            request = self._deployment_ledger.get(jid, {})
+            for rank in committed_ranks(view):
+                p = rank.placement
+                rid = p.rank_id
+                if not rid or p.cluster_id not in counters:
+                    continue
+                view.replacement_reason_by_rank.pop(rid, None)
+                reason = unready_reason(rank)
+                if not reason:
+                    continue
+                if reason != "starting":
+                    view.replacement_reason_by_rank[rid] = reason
+                    continue
+                identity = deployment_rank_identity(p)
+                key = (jid, rid, identity)
+                counter = counters[p.cluster_id]
+                watch = previous.get(key)
+                if watch is None:
+                    # An acknowledged request anchors the first interval. Without one,
+                    # the first observed STARTING report establishes the baseline.
+                    matched = request.get("rank_shapes", {}).get(rid) == identity
+                    watch = _StartupObservation(counter, int(matched))
+                elif counter > watch.counter:
+                    watch = _StartupObservation(counter, watch.reports + 1)
+                self._startups[key] = watch
+                if (
+                    watch.reports
+                    > self._startup_grace(snapshot, jid) + _DEPLOYMENT_RETRY_BACKOFF_TICKS
+                ):
+                    view.replacement_reason_by_rank[rid] = "startup_timeout"
+
     def _reconcile_deployments(self, ctx: TickContext) -> list[dict[str, Any]]:
         """Compare prior PLACE/SWAP requests with the next frozen active snapshot."""
+        self._observe_startups(ctx)
         if not self._deployment_ledger:
             return []
         snapshot = ctx.cluster_snapshot
@@ -1129,6 +1198,16 @@ class TickRunner:
         reconciled = []
         completed = []
         for jid, request in self._deployment_ledger.items():
+            view = snapshot.job_intents.get(jid)
+            if view is not None and view.held:
+                continue
+            if view is not None and (
+                view.job["status"] == "finished"
+                or (view.waiting and view.job["status"] == "pending")
+                or "cluster_lost" in view.replacement_reason_by_rank.values()
+            ):
+                completed.append(jid)
+                continue
             attempts = request.get("attempt_details") or [
                 {
                     "attempt_number": index + 1,
@@ -1183,14 +1262,27 @@ class TickRunner:
             else:
                 attempt_state = str(latest_attempt.get("state") or "submitted")
                 request_tick = int(latest_attempt.get("request_tick", request["request_tick"]))
-                if attempt_state == "timed_out" or attempt_state in _FAILED_ATTEMPTS:
+                age = ctx.tick - request_tick
+                for rid, shape in latest_attempt.get("rank_shapes", {}).items():
+                    watch = self._startups.get((jid, rid, shape))
+                    if watch:
+                        age = min(age, watch.reports)
+                failed = view is not None and any(
+                    reason != "startup_timeout"
+                    and latest_attempt.get("rank_shapes", {}).get(rid)
+                    == deployment_rank_identity(view.ranks[rid])
+                    for rid, reason in view.replacement_reason_by_rank.items()
+                )
+                if attempt_state in _UNMATERIALIZED_ATTEMPTS:
                     status = "deployment_not_materialized"
-                elif ctx.tick - request_tick <= _DEPLOYMENT_GRACE_TICKS:
+                elif not failed and age <= self._startup_grace(snapshot, jid):
                     status = "deployment_pending"
                 else:
-                    latest_attempt["state"] = "timed_out"
+                    latest_attempt["state"] = "launch_failed" if failed else "timed_out"
                     latest_attempt["terminal_tick"] = ctx.tick
-                    latest_attempt["retry_after_tick"] = ctx.tick + _DEPLOYMENT_RETRY_BACKOFF_TICKS
+                    # A reported failure needs no startup grace. Still pace successive requests.
+                    last_tick = request_tick if failed else ctx.tick
+                    latest_attempt["retry_after_tick"] = last_tick + _DEPLOYMENT_RETRY_BACKOFF_TICKS
                     status = "deployment_not_materialized"
             request["attempt_details"] = attempts
             row = {
@@ -1210,8 +1302,7 @@ class TickRunner:
                     terminal_attempts = [
                         attempt
                         for attempt in attempts
-                        if attempt.get("state") == "timed_out"
-                        or attempt.get("state") in _FAILED_ATTEMPTS
+                        if attempt.get("state") in _UNMATERIALIZED_ATTEMPTS
                     ]
                     retry_after_tick = latest_attempt.get("retry_after_tick")
                     attempt_count = int(request.get("attempts") or len(attempts))
@@ -1472,6 +1563,8 @@ class TickRunner:
         if snapshot is None:
             return
         for view in snapshot.active_jobs() + snapshot.pending_jobs():
+            if view.held:
+                continue
             job = view.job
             model_id = job["model_id"]
             dead: dict[tuple[str, int, int], dict[str, Any]] = {}
@@ -1485,11 +1578,23 @@ class TickRunner:
                 dead[(entry["gpu_type"], entry["tp"], entry["pp"])] = dict(entry)
             for rank_id, entry in view.ranks.items():
                 state = entry.resource_state
-                if (
-                    state is None
-                    or state.status.phase != resource_map_pb2.WORKLOAD_PHASE_FAILED
-                    or state.status.reason not in self._DETERMINISTIC_RANK_FAILURES
-                ):
+                if state is None:
+                    continue
+                statuses = [state.status]
+                if rank_id in view.replacement_reason_by_rank:
+                    for chain in state.chains:
+                        statuses.append(chain.status)
+                        statuses.extend(pod.status for pod in chain.pods)
+                failure = next(
+                    (
+                        status.reason
+                        for status in statuses
+                        if status.phase == resource_map_pb2.WORKLOAD_PHASE_FAILED
+                        and status.reason in self._DETERMINISTIC_RANK_FAILURES
+                    ),
+                    None,
+                )
+                if not failure:
                     continue
                 placement = entry.placement
                 gpu_type = snapshot.get_node_type(*placement.target).accelerator_model
@@ -1501,7 +1606,7 @@ class TickRunner:
                         "gpu_type": str(gpu_type),
                         "tp": tp,
                         "pp": pp,
-                        "reason": state.status.reason,
+                        "reason": failure,
                         "rank_id": rank_id,
                     },
                 )
@@ -1522,6 +1627,8 @@ class TickRunner:
         health: dict[str, dict[str, Any]] = {}
         active_jobs = ctx.cluster_snapshot.active_jobs()
         for view in active_jobs:
+            if view.held:
+                continue
             job = view.job
             jid = job["job_id"]
             rows = samples.get(jid, [])

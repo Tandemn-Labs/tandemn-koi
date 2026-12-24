@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import urlsplit
@@ -9,8 +10,10 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from resource_fixtures import rank, snapshot
+from src.agent.planning.decision import materialize
 from src.core.models import ActionType, Plan, PlanAction
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
+from src.orchestrator.plan_export import store_placement_intent
 from src.system.db.postgres import postgres_pool
 from src.system.infra.resource_map import ResourceMapManager
 
@@ -93,3 +96,42 @@ def test_plan_and_abort_do_not_commit_or_submit(pool, abort):
         assert conn.execute("SELECT * FROM placement").fetchall() == before
         assert conn.execute("SELECT * FROM plans").fetchall() == assigned_window
         assert conn.execute("SELECT * FROM plan_rank").fetchall() == []
+
+
+def test_placement_ids_allow_bound_and_share_edits_but_never_execution_drift(pool):
+    with pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO plans (tick, telemetry_start, telemetry_end) "
+            "SELECT t, now() - interval '5 minutes', now() FROM generate_series(2,3) t"
+        )
+
+    def save(tick, *ranks):
+        plan = Plan(tick, [PlanAction("queued", ActionType.PLACE, list(ranks))])
+        store_placement_intent(pool, materialize(plan, snapshot({"queued": {}}, tick=tick)))
+
+    settings = {
+        "engine_name": "vllm",
+        "engine_version": "0.33.0",
+        "extra_args": ["--enforce-eager"],
+    }
+    first = rank(rank_id="r", **settings)
+    save(1, first)
+    save(1, first)
+    with pytest.raises(ValueError, match="conflicting intent"):
+        save(1, rank(rank_id="other", **settings))
+    scaled = replace(
+        first, placement=replace(first.placement, max_chains=2, rank_traffic_share=0.6)
+    )
+    save(2, scaled, rank(rank_id="s", rank_traffic_share=0.4, **settings))
+    drift = replace(scaled, placement=replace(scaled.placement, tensor_parallelism=2, max_chains=3))
+    with pytest.raises(ValueError, match="new rank ID"):
+        save(3, rank(rank_id="rollback", rank_traffic_share=0.4, **settings), drift)
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT rank_id, max_chains, rank_traffic_share, extra_args FROM placement "
+            "WHERE job_id='queued' ORDER BY rank_id"
+        ).fetchall()
+        assert [tuple(r.values()) for r in rows] == [
+            ("r", 2, 0.6, ["--enforce-eager"]),
+            ("s", 1, 0.4, ["--enforce-eager"]),
+        ]

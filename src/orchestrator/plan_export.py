@@ -6,18 +6,99 @@ import logging
 import math
 from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
 import yaml
-from src.agent.planning.decision import FleetPlan, rank_spec
+from psycopg.types.json import Jsonb
+from src.agent.planning.decision import FleetPlan, committed_ranks, rank_spec
 from src.agent.planning.transitions import ready_chains
 from src.core.models import Placement, deployment_rank_identity
-from src.system.infra.resource_map import current_ranks
 
 log = logging.getLogger("koi.plan_export")
+
+
+def _upsert_placements(conn, rows):
+    """Under a stable rank ID only scaling, routing and labels can change."""
+    if not rows:
+        return
+    saved = conn.execute(
+        """
+        INSERT INTO placement
+        SELECT * FROM jsonb_populate_recordset(NULL::placement, %s)
+        ON CONFLICT (job_id, rank_id) DO UPDATE SET
+            min_chains = EXCLUDED.min_chains,
+            max_chains = EXCLUDED.max_chains,
+            rank_traffic_share = EXCLUDED.rank_traffic_share,
+            misc_kubernetes_labels = EXCLUDED.misc_kubernetes_labels
+        RETURNING *
+        """,
+        (Jsonb(list(rows.values())),),
+    )
+    # A historical ID can collide even when it no longer appears in the RM.
+    for row in saved:
+        key = row["job_id"], row["rank_id"]
+        row["role"] = row["role"] or "aggregate"
+        if any(row[name] != value for name, value in rows[key].items()):
+            raise ValueError(f"{key}: execution change requires a new rank ID")
+
+
+def store_placement_intent(pool, plan: FleetPlan) -> None:
+    """Commit one complete fleet revision, including KEEP and an empty target."""
+    plan.validate_target()
+    membership = {(jid, p.rank_id) for jid, ranks in plan.target.items() for p in ranks}
+    rows = {
+        (action.job_id, rank.placement.rank_id): {"job_id": action.job_id, **asdict(rank.placement)}
+        for action in plan.actions
+        for rank in action.ladder or []
+    }
+    with pool.connection() as conn, conn.transaction():
+        jobs = conn.execute(
+            "SELECT job_id, status FROM jobs WHERE job_id = ANY(%s) ORDER BY job_id FOR UPDATE",
+            (list(plan.target),),
+        )
+        if any(r["status"] == "finished" for r in jobs):
+            raise ValueError("job finished after S0; discard stale plan")
+        if conn.execute(
+            "SELECT 1 FROM plans WHERE status = 'committed' AND tick > %s", (plan.tick,)
+        ).fetchone():
+            raise ValueError("cannot replace a newer committed plan")
+        revision = conn.execute(
+            "SELECT status FROM plans WHERE tick = %s FOR UPDATE", (plan.tick,)
+        ).fetchone()
+        if revision is None:
+            raise ValueError("missing S0 plan revision")
+        if revision["status"] == "committed":
+            existing = {
+                (r["job_id"], r["rank_id"]): r
+                for r in conn.execute(
+                    "SELECT p.* FROM placement p JOIN plan_rank USING (job_id, rank_id) WHERE tick = %s",
+                    (plan.tick,),
+                )
+            }
+            if existing.keys() != membership or any(
+                existing[key][name] != value
+                for key, row in rows.items()
+                for name, value in row.items()
+            ):
+                raise ValueError(f"conflicting intent for committed tick {plan.tick}")
+            return
+        _upsert_placements(conn, rows)
+        conn.execute(
+            "UPDATE jobs SET status = 'pending' WHERE job_id = ANY(%s) AND status IN ('queued','failed')",
+            (sorted({jid for jid, _ in rows}),),
+        )
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO plan_rank (tick, job_id, rank_id) VALUES (%s, %s, %s)",
+                [(plan.tick, jid, rid) for jid, rid in sorted(membership)],
+            )
+        conn.execute(
+            "UPDATE plans SET status = 'committed', tick_rationale = %s WHERE tick = %s",
+            (plan.tick_rationale, plan.tick),
+        )
 
 
 @dataclass(frozen=True)
@@ -49,6 +130,28 @@ def _plan_path(directory: Path, cluster_id: str) -> Path:
     return folder / "plan.yaml"
 
 
+def _previous_exports(directory: Path, cluster_ids) -> dict[str, dict]:
+    """Check output ordering and protect unfinished cutovers during export only."""
+    plans = {}
+    for cid in cluster_ids:
+        path = _plan_path(directory, cid)
+        if not path.exists():
+            continue
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        spec = doc.get("spec", {}) if isinstance(doc, dict) else {}
+        if (
+            spec.get("cluster-id") != cid
+            or doc.get("apiVersion") != "planner.tandemn.com/v1alpha1"
+            or doc.get("kind") != "ClusterPlan"
+            or doc.get("metadata", {}).get("name") != "koi"
+            or type(spec.get("plan-id")) is not int
+            or not isinstance(spec.get("ranks"), list)
+        ):
+            raise ValueError(f"unexpected cluster plan at {path}")
+        plans[cid] = doc
+    return plans
+
+
 def _cutover_complete(plan, view, previous, source_id, confirmation):
     jid = view.job["job_id"]
     ranks = plan.target[jid]
@@ -58,8 +161,7 @@ def _cutover_complete(plan, view, previous, source_id, confirmation):
     if not ranks:
         return False
     for p in ranks:
-        # The source can stay at an older revision while the destination
-        # warms up. The route must acknowledge the actual destination revision.
+        # A new KEEP tick alone says nothing about readiness or routing.
         destination = previous.get(p.cluster_id, {}).get("spec", {})
         observed = view.ranks.get(p.rank_id)
         if (
@@ -83,58 +185,35 @@ def _stage_plans(plan, snapshot, directory, confirmations):
         raise ValueError("export requires the matching frozen snapshot")
     if plan.target.keys() != snapshot.get_canonical_job_states().keys():
         raise ValueError("cannot publish a partial fleet")
-    reported = {c.cluster.cluster_id for c in snapshot.resource_map.cluster_resource_maps}
-    if not documents.keys() <= reported:
-        raise ValueError("cannot update an unreported cluster")
+    reported = snapshot.reported_cluster_ids
+    if documents.keys() != reported:
+        raise ValueError("expected one ClusterPlan per reported cluster")
 
-    # The previous local export identifies sources even after the RM reports
-    # only the destination. Its existence is never a readiness signal.
-    active: dict[str, dict[tuple[str, str], Placement]] = {}
+    previous = _previous_exports(directory, reported)
+    sources_by_cluster: dict[str, dict[tuple[str, str], Placement]] = {}
     for view in snapshot.active_jobs():
-        for rank in current_ranks(view):
-            p = rank.placement
+        sources = [r.placement for r in committed_ranks(view)]
+        for p in view.migration_sources.values():
+            # A stale report must not reintroduce a source already drained from
+            # the last export. After a restart we can rebuild a live source from Store.
+            if p.cluster_id not in previous or p.cluster_id not in snapshot.uncertain_clusters:
+                sources.append(p)
+        for p in sources:
+            if p.cluster_id not in reported:
+                continue
             if not p.rank_id:
                 raise ValueError("cannot stage a source without a rank ID")
-            active.setdefault(p.cluster_id, {})[view.job["job_id"], p.rank_id] = p
-    previous = {}
-    for cid in reported:
-        path = _plan_path(directory, cid)
-        if not path.exists():
-            continue
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if (
-            not isinstance(doc, dict)
-            or doc.get("apiVersion") != "planner.tandemn.com/v1alpha1"
-            or doc.get("kind") != "ClusterPlan"
-            or doc.get("metadata", {}).get("name") != "koi"
-            or doc.get("spec", {}).get("cluster-id") != cid
-            or type(doc["spec"].get("plan-id")) is not int
-            or not isinstance(doc["spec"].get("ranks"), list)
-        ):
-            raise ValueError(f"unexpected cluster plan at {path}")
-        previous[cid] = doc
+            sources_by_cluster.setdefault(p.cluster_id, {})[view.job["job_id"], p.rank_id] = p
 
-    for cid in sorted(documents.keys() | previous.keys()):
+    for cid, document in documents.items():
         prior = previous.get(cid, {}).get("spec", {})
         previous_tick = prior.get("plan-id")
         old = {(r["job-id"], r["rank-id"]): r for r in prior.get("ranks", [])}
-        document = documents.get(cid)
-        if document is None:
-            # Do not clear an idle cluster just because it disappeared from a target.
-            if not any(
-                jid in snapshot.job_intents
-                and (snapshot.job_intents[jid].job["status"] == "finished" or jid in confirmations)
-                for jid, _ in old
-            ):
-                continue
-            document = deepcopy(previous[cid])
-            document["spec"] = {"cluster-id": cid, "plan-id": plan.tick, "ranks": []}
-            documents[cid] = document
         if previous_tick is not None and previous_tick > plan.tick:
             raise ValueError(f"{cid}: refusing to overwrite a newer plan")
         ranks = document["spec"]["ranks"]
         desired = {(r["job-id"], r["rank-id"]): r for r in ranks}
-        for key, p in active.get(cid, {}).items():
+        for key, p in sources_by_cluster.get(cid, {}).items():
             if key not in desired:
                 jid = key[0]
                 old[key] = rank_spec(jid, snapshot.job_intents[jid].job, p)
@@ -147,30 +226,15 @@ def _stage_plans(plan, snapshot, directory, confirmations):
                 ):
                     raise ValueError(f"{jid}/{rid}: execution change requires a new rank ID")
                 continue
-            source = snapshot.job_intents.get(jid)
-            if source and source.job["status"] == "finished":
+            if not plan.target.get(jid) or snapshot.job_intents[jid].waiting:
+                # Superseded proposals and finished jobs are not migration sources.
                 continue
-            if source and source.job["status"] == "queued" and not source.ranks:
-                # A superseded proposal, not an observed or pending deployment.
-                continue
-            if (
-                source
-                and jid in plan.target
-                and _cutover_complete(plan, source, previous, rid, confirmations.get(jid))
+            if cid not in snapshot.uncertain_clusters and _cutover_complete(
+                plan, snapshot.job_intents[jid], previous, rid, confirmations.get(jid)
             ):
                 continue
-            if (jid, rid) not in active.get(cid, {}):
-                # This source is not in the current packing witness. Preserve
-                # the old file rather than adding unaccounted ranks to a new one.
-                log.info(
-                    "tick=%s holding %s pending confirmation for %s/%s", plan.tick, cid, jid, rid
-                )
-                del documents[cid]
-                break
             ranks.append(row)
             log.info("tick=%s holding source %s/%s on %s pending cutover", plan.tick, jid, rid, cid)
-        if cid not in documents:
-            continue
         ranks.sort(key=lambda row: (row["job-id"], row["rank-id"]))
         if previous_tick == plan.tick and document != previous[cid]:
             raise ValueError(f"{cid}: conflicting export for plan {plan.tick}")

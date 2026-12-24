@@ -167,11 +167,19 @@ def _keep(view, reference, weights, penalty):
                 or {}
             ).get(TPS)
             for r in view.active_ranks()
+            if r.placement.rank_id not in view.replacement_reason_by_rank
         ]
         if predicted and all(v is not None and v > 0 for v in predicted):
             rate = math.fsum(v for v in predicted if v is not None)
             loaded = True
-    floor = -penalty * max(0.0, 1 - rate / reference[TPS]) if loaded and rate is not None else 0.0
+    # A launch forecast cannot cover a lost or failed rank's share. Charge the
+    # larger shortfall once, even when telemetry also shows the outage.
+    unavailable = math.fsum(
+        view.ranks[rid].placement.rank_traffic_share or 0.0
+        for rid in view.replacement_reason_by_rank
+    )
+    deficit = 1 - rate / reference[TPS] if loaded and rate is not None else 0.0
+    floor = -penalty * max(unavailable, deficit)
     return min(floor, _objective(observed, reference, weights))
 
 
@@ -290,8 +298,12 @@ def sigma_terms(inputs, action, service):
         - GAMMA_SLO * risk
         - settings.lambda_swit * switching
     )
-    keep = _keep(view, reference, weights, penalty) if prior else 0.0
-    recovery = penalty * {"critical": 1.0, "degraded": 0.5}.get(action.rehabilitation_status, 0.0)
+    keep = _keep(view, reference, weights, penalty) if action.type == ActionType.SWAP else 0.0
+    recovery = 0.0
+    if not view.replacement_reason_by_rank:
+        recovery = penalty * {"critical": 1.0, "degraded": 0.5}.get(
+            action.rehabilitation_status, 0.0
+        )
     sigma = model + recovery
     legacy_sigma = sigma - (settings.lambda_swit * switch.c_risk if prior else 0.0)
     avoided = penalty * action.served_fraction if action.type == ActionType.PLACE else 0.0

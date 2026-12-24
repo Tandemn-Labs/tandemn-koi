@@ -70,7 +70,11 @@ def _running_spend(session, assignment):
 
 def _current_service(view, inputs):
     """A KEEP estimate is a fixed launch proxy, never a fresh stress measurement."""
-    ranks = current_ranks(view)
+    ranks = [
+        r for r in current_ranks(view) if r.placement.rank_id not in view.replacement_reason_by_rank
+    ]
+    if view.replacement_reason_by_rank and not ranks:
+        return {k: {"q": 0.0, "useful_tps": 0.0} for k in SCENARIOS}
     ys = [
         (r.planning.prediction_lineage or {}).get("decision_y") or r.planning.predicted_y or {}
         for r in ranks

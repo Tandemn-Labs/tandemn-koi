@@ -13,7 +13,7 @@ from typing import Any
 
 from src.agent.core.confidence_service import ConfidenceService
 from src.agent.core.mechanism_registry import MechanismRegistry
-from src.agent.planning.decision import engine_args, identify_ranks
+from src.agent.planning.decision import committed_ranks, engine_args, identify_ranks
 from src.agent.planning.knowledge import eligible
 from src.agent.planning.scoring import (
     LATENCY,
@@ -25,7 +25,7 @@ from src.agent.planning.scoring import (
     sigma_terms,
 )
 from src.agent.planning.session import fingerprint
-from src.agent.planning.transitions import TransitionModel
+from src.agent.planning.transitions import TransitionModel, recovery_placement_error
 from src.agent.prediction.analytic_v import target_memory_fit
 from src.agent.prediction.backends.aic import AICBackend
 from src.agent.prediction.calibration import EVIDENCE_SCAN_LIMIT
@@ -385,6 +385,8 @@ def resolve_draft(model: TransitionModel, jid: str, specs: list[dict], source: s
     """Only geometry, shares, retained ranks and catalog engine names are agent controls."""
     snapshot = model.snapshot
     view = snapshot.get_job_detail(jid)
+    if view.held:
+        raise ValueError(f"{jid}: uncertain cluster requires KEEP")
     job = view.job
     if job.get("kind") not in {"online", "batch"}:
         raise ValueError("job kind required before resolving chain bounds")
@@ -436,6 +438,8 @@ def resolve_draft(model: TransitionModel, jid: str, specs: list[dict], source: s
             target = spec["target"]
             if not isinstance(target, list | tuple) or len(target) != 3:
                 raise ValueError("target is [cluster_id, pool_id, node_type_id]")
+            if target[0] in snapshot.uncertain_clusters:
+                raise ValueError(f"{target[0]}: uncertain cluster")
             maximum = spec.get("max_chains", 1)
             if spec.get("engine") is not None and (
                 not isinstance(spec["engine"], str) or not spec["engine"]
@@ -499,12 +503,14 @@ def resolve_draft(model: TransitionModel, jid: str, specs: list[dict], source: s
     if not math.isclose(sum(p.rank_traffic_share or 0.0 for p in placements), 1.0):
         raise ValueError("traffic shares must sum to one")
     total = sum(r["total"] for r in model.resources.values())
-    previous = sum(r.placement.total_gpus() for r in current_ranks(view))
+    previous = sum(r.placement.total_gpus() for r in committed_ranks(view))
     if sum(p.total_gpus() for p in placements) > max(
         previous, math.ceil(FOOTPRINT_FLEET_FRACTION * total)
     ):
         raise ValueError("per-job footprint exceeds C5")
     placements = identify_ranks(snapshot, jid, placements)
+    if error := recovery_placement_error(view, placements):
+        raise ValueError(error)
     if {p.rank_id for p in placements} == {
         r.placement.rank_id for r in current_ranks(view)
     } and all(view.ranks[p.rank_id].placement == p for p in placements):
@@ -859,7 +865,8 @@ def score_option(
     """Price assigned-load service once, then reuse it in every whole-fleet assignment."""
     jid = draft.job_id
     snapshot = inputs.cluster_snapshot
-    job = snapshot.get_job_detail(jid).job
+    view = snapshot.get_job_detail(jid)
+    job = view.job
     if draft.automatic_shares:
         raise ValueError("capacity probes do not certify assigned-load service")
     target = demand(job).sizing
@@ -942,7 +949,7 @@ def score_option(
             if set(queues) == {"stable"}
             else "unmodeled"
         )
-    placing = job["status"] == "queued"
+    placing = view.waiting
     assessment = {
         "basis": "composed_point_estimate"
         if any(
@@ -962,9 +969,10 @@ def score_option(
         assessment["selection_mode"] = "work_conserving"
     health = job.get("health") or {}
     reason = None
+    recovery_reasons = list(health.get("reasons", []))
     if not placing:
-        active = current_ranks(snapshot.get_job_detail(jid))
-        before = {r.placement.rank_id: r.placement for r in active}
+        recovery_reasons.extend(sorted(set(view.replacement_reason_by_rank.values())))
+        before = {r.placement.rank_id: r.placement for r in committed_ranks(view)}
         if set(before) == {p.rank_id for p in draft.placements}:
             old_count = sum(p.total_gpus() for p in before.values())
             new_count = sum(p.total_gpus() for p in draft.placements)
@@ -999,7 +1007,7 @@ def score_option(
         rehabilitation_status=health.get("status")
         if not placing and health.get("status") in {"critical", "degraded"}
         else None,
-        rehabilitation_reasons=list(health.get("reasons", [])) if not placing else None,
+        rehabilitation_reasons=recovery_reasons if not placing else None,
         rationale=f"{draft.source}: {achieved:.2f}/{target:.2f} sizing tokens/s; queue {queue_state}",
         target_p99_ttft_ms=job.get("target_p99_ttft_ms") if online else None,
         target_p99_tpot_ms=job.get("target_p99_tpot_ms") if online else None,

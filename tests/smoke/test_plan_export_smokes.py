@@ -269,12 +269,14 @@ def test_migration_holds_source_until_ready_routed_and_drained(tmp_path, runner)
     runner.confirm_routing("chat", 7, {"new": 1.0}, drained_rank_ids={"old"})
     publish(runner, cold, materialize(Plan(8, keep), cold))
     assert read_plan(tmp_path, "east")["spec"]["ranks"]
+    assert read_plan(tmp_path, "east")["spec"]["plan-id"] == 8
     rm = inventory(("east", "west"))
     observe(rm, "chat", rank(cluster="west", node="p5", rank_id="new"))
     ready = replace(fleet({"chat": {}}, rm), tick=9)
     runner.confirm_routing("chat", 8, {"new": 1.0})
     publish(runner, ready, materialize(Plan(9, keep), ready))
     assert read_plan(tmp_path, "east")["spec"]["ranks"]
+    assert read_plan(tmp_path, "east")["spec"]["plan-id"] == 9
     runner.confirm_routing("chat", 9, {"new": 1.0}, drained_rank_ids={"old"})
     final = replace(ready, tick=10)
     publish(runner, final, materialize(Plan(10, keep), final))
@@ -282,7 +284,7 @@ def test_migration_holds_source_until_ready_routed_and_drained(tmp_path, runner)
     assert read_plan(tmp_path, "west")["spec"]["ranks"][0]["rank-id"] == "new"
 
 
-def test_confirmed_completion_clears_only_owned_reported_cluster(tmp_path, runner):
+def test_completion_and_idle_plans_advance_but_missing_cluster_is_untouched(tmp_path, runner):
     rm = inventory(("east", "idle"))
     observe(rm, "job", rank(cluster="east", node="p5", rank_id="r"))
     world = fleet(rm=rm)
@@ -290,11 +292,12 @@ def test_confirmed_completion_clears_only_owned_reported_cluster(tmp_path, runne
     missing = replace(fleet({}, inventory(("idle",))), tick=8)
     publish(runner, missing, materialize(Plan(8), missing))
     assert read_plan(tmp_path, "east")["spec"]["ranks"]
-    assert not (tmp_path / "idle").exists()
+    assert read_plan(tmp_path, "east")["spec"]["plan-id"] == 7
+    assert read_plan(tmp_path, "idle")["spec"] == {"cluster-id": "idle", "plan-id": 8, "ranks": []}
     finished = replace(fleet({"job": {"status": "finished"}}, inventory(("east", "idle"))), tick=9)
     publish(runner, finished, materialize(Plan(9), finished))
     assert read_plan(tmp_path, "east")["spec"]["ranks"] == []
-    assert not (tmp_path / "idle").exists()
+    assert read_plan(tmp_path, "idle")["spec"] == {"cluster-id": "idle", "plan-id": 9, "ranks": []}
 
 
 def test_missing_engine_and_fallback_do_not_publish_destructive_updates(tmp_path, runner):
