@@ -33,11 +33,17 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def prefilter_job(submission: JobSubmissionRequest) -> None:
+    """Reject workloads unsupported by the current cluster operator."""
+    # TODO: Allow batch submissions once the operator has a batch executor.
+    if submission.kind != "online":
+        raise HTTPException(422, "Only online jobs are supported in this release")
+
+
 @app.post("/job", status_code=status.HTTP_202_ACCEPTED)
 def submit_job(submission: JobSubmissionRequest, request: Request) -> JobSubmissionResponse:
-    """Queue a workload. Online jobs require both latency targets and allow at most
-    one traffic field. Batch jobs require deadline_hrs and total_token_budget.
-    """
+    """Queue an online workload with both latency targets and at most one traffic field."""
+    prefilter_job(submission)
     pool = getattr(request.app.state, "pool", None)
     if request.app.state.shutting_down or pool is None:
         raise HTTPException(503, "Job submission temporarily unavailable")
