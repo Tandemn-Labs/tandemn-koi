@@ -1,6 +1,5 @@
 import unittest
 from copy import deepcopy
-from uuid import UUID
 
 from src.agent.core.candidate_graph import CandidateGraph
 from src.agent.core.confidence_service import ConfidenceService
@@ -359,7 +358,7 @@ class CoreSmokeTests(unittest.TestCase):
             with self.subTest(unsupported=name), self.assertRaises(TypeError):
                 Placement.from_dict({**raw, name: 2}, job_kind="online")
 
-    def test_plan_action_autofills_and_preserves_rank_ids(self):
+    def test_plan_action_preserves_explicit_and_unassigned_rank_ids(self):
         plan = Plan.from_raw(
             {
                 "actions": [
@@ -387,15 +386,10 @@ class CoreSmokeTests(unittest.TestCase):
         )
 
         action = plan.actions[0]
-        generated_id = action.ladder[0].placement.rank_id
-        self.assertEqual(UUID(generated_id).version, 4)
-        self.assertEqual(str(UUID(generated_id)), generated_id)
-        self.assertNotEqual(action.ladder[0].placement.rank_id, "latency_rank")
+        self.assertIsNone(action.ladder[0].placement.rank_id)
         self.assertEqual(action.ladder[1].placement.rank_id, "latency_rank")
-        self.assertEqual(
-            [rank["placement"]["rank_id"] for rank in action.to_dict()["ladder"]],
-            [action.ladder[0].placement.rank_id, "latency_rank"],
-        )
+        self.assertNotIn("rank_id", action.to_dict()["ladder"][0]["placement"])
+        self.assertEqual(action.to_dict()["ladder"][1]["placement"]["rank_id"], "latency_rank")
         self.assertEqual(action.ladder[0].planning.predicted_y, {"p99_ttft_ms": 120.0})
         self.assertEqual(action.ladder[0].planning.predicted_v, {"kv_cache_util": 0.4})
         self.assertEqual(
@@ -427,36 +421,6 @@ class CoreSmokeTests(unittest.TestCase):
                 },
                 tick=1,
             )
-
-    def test_plan_autofilled_rank_ids_are_global(self):
-        plan = Plan.from_raw(
-            {
-                "actions": [
-                    {
-                        "job_id": "job_a",
-                        "type": "place",
-                        "ladder": [
-                            {
-                                "placement": Placement("c", "default", "gpu", 1, 1, 1).to_dict(),
-                            }
-                        ],
-                    },
-                    {
-                        "job_id": "job_b",
-                        "type": "place",
-                        "ladder": [
-                            {
-                                "placement": Placement("c", "default", "gpu", 1, 1, 1).to_dict(),
-                            }
-                        ],
-                    },
-                ]
-            },
-            tick=1,
-        )
-
-        rank_ids = [action.ladder[0].placement.rank_id for action in plan.actions]
-        self.assertEqual(len(set(rank_ids)), 2)
 
     def test_rank_ids_are_scoped_by_job(self):
         plan = Plan.from_raw(

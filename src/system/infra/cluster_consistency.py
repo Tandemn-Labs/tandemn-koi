@@ -3,29 +3,22 @@
 from collections import defaultdict
 
 
-def check_clusters(clusters, counters, placements, expected_ranks, committed_tick):
-    """Every participating cluster gets the same committed tick, including KEEP ALL."""
+def check_clusters(clusters, placements, expected_ranks, committed_tick):
+    """TDCP expires old reports. Koi checks them against committed intent."""
     expected = defaultdict(set)
     for key in expected_ranks:
         expected[placements[key].cluster_id].add(key)
-    dead = (expected.keys() | counters.keys()) - {c.cluster.cluster_id for c in clusters}
+    dead = expected.keys() - {c.cluster.cluster_id for c in clusters}
     holds = {}
     for cluster in clusters:
         cid = cluster.cluster.cluster_id
-        last = counters.get(cid)
-        reason = _mismatch(cluster, last, placements, expected[cid], committed_tick)
+        reason = _mismatch(cluster, placements, expected[cid], committed_tick)
         if reason:
             holds[cid] = reason
-        if last is None or cluster.logical_counter > last:
-            counters[cid] = cluster.logical_counter
     return holds, dead
 
 
-def _mismatch(cluster, previous_counter, placements, expected, committed_tick):
-    """Return a hold reason, or None for a fresh, consistent cluster report."""
-    if previous_counter is not None and cluster.logical_counter <= previous_counter:
-        return "stale Resource Map counter"
-
+def _mismatch(cluster, placements, expected, committed_tick):
     # current_tick means seen, not applied. Check the actual rank shapes as well.
     if committed_tick is not None and cluster.current_tick != committed_tick:
         return f"expected plan {committed_tick}, operator saw {cluster.current_tick}"

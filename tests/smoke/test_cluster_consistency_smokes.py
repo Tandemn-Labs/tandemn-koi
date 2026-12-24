@@ -174,7 +174,7 @@ def test_keep_advances_a_protected_source_until_confirmed_cutover(runner, pool, 
         assert source["ranks"] == (source_ranks if tick < 5 else [])
 
 
-def test_repeated_counter_and_wrong_bounds_or_missing_pods_do_not_age_startup(runner, pool):
+def test_repeated_report_stays_schedulable_without_aging_startup(runner, pool):
     capture = setup_fleet(runner, pool)
     for tick, count, edit in [
         (2, 1, None),
@@ -189,7 +189,7 @@ def test_repeated_counter_and_wrong_bounds_or_missing_pods_do_not_age_startup(ru
     ]:
         world = capture(tick, east=count, phase=rm.WORKLOAD_PHASE_STARTING, change=edit)
         view = world.job_intents["job"]
-        assert view.held == (3 <= tick <= 7)
+        assert view.held == (5 <= tick <= 7)
         assert bool(view.replacement_reason_by_rank) == (tick == 10)
         assert view.ranks["east"].placement.max_chains == 1
 

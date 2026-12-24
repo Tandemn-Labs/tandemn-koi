@@ -14,7 +14,7 @@ from src.core.models import (
     deployment_ladder_identity,
     target_key,
 )
-from src.system.infra.resource_map import ResourceMapManager, current_ranks, execution_key
+from src.system.infra.resource_map import ResourceMapManager, current_ranks
 from src.validation import throughput_met
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2 as rm
 
@@ -136,9 +136,9 @@ def recovery_placement_error(view, placements) -> str | None:
     }
     if any(proposed.get(rid) != old for rid, old in preserved.items()):
         return "recovery must preserve the other ranks, bounds and traffic shares"
-    blocked = {execution_key(view.ranks[rid].placement) for rid in affected}
+    blocked = {view.ranks[rid].placement.execution_key() for rid in affected}
     for p in placements:
-        if p.rank_id in affected or (p.rank_id not in preserved and execution_key(p) in blocked):
+        if p.rank_id in affected or (p.rank_id not in preserved and p.execution_key() in blocked):
             return "recovery cannot retry the unavailable execution"
     return None
 
