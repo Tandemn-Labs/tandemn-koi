@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from uuid import NAMESPACE_URL, uuid5
 
 from src.core.models import LADDER_ACTIONS, ActionType, Placement, Plan
-from src.system.infra.resource_map import GlobalPlanningSnapshot, current_ranks, execution_key
+from src.system.infra.resource_map import GlobalPlanningSnapshot, current_ranks
 
 
 @dataclass
@@ -171,7 +171,7 @@ def committed_ranks(view):
 
 
 def identify_ranks(snapshot, job_id: str, placements: list[Placement]) -> list[Placement]:
-    """Match identical ranks before bound edits, one to one, independent of proposal order."""
+    """Reuse eligible IDs one to one, then assign stable IDs to unmatched placements."""
     view = snapshot.get_job_detail(job_id)
     available = [r.placement for r in current_ranks(view)]
     ordered = sorted(placements, key=lambda p: json.dumps(p.to_dict(), sort_keys=True))
@@ -183,7 +183,7 @@ def identify_ranks(snapshot, job_id: str, placements: list[Placement]) -> list[P
         if (
             not old
             or old.placement not in available
-            or execution_key(old.placement) != execution_key(p)
+            or old.placement.execution_key() != p.execution_key()
         ):
             raise ValueError(f"{job_id}: invalid or repeated retained rank")
         ids[index] = p.rank_id
@@ -193,7 +193,7 @@ def identify_ranks(snapshot, job_id: str, placements: list[Placement]) -> list[P
             if index in ids:
                 continue
             for old in available:
-                if execution_key(old) != execution_key(placement):
+                if old.execution_key() != placement.execution_key():
                     continue
                 if (
                     exact in {"all", "share"}
@@ -221,7 +221,7 @@ def identify_ranks(snapshot, job_id: str, placements: list[Placement]) -> list[P
     for index, placement in enumerate(ordered):
         rank_id = ids.get(index)
         if rank_id is None:
-            key = execution_key(placement)
+            key = placement.execution_key()
             while True:
                 identity = [job_id, view.job["model_id"], view.job["kind"], key, ordinal[key]]
                 ordinal[key] += 1
@@ -283,7 +283,7 @@ def complete_target(
         for p in placements:
             assert p.rank_id is not None
             old = view.ranks.get(p.rank_id)
-            if old and execution_key(old.placement) != execution_key(p):
+            if old and old.placement.execution_key() != p.execution_key():
                 raise ValueError(f"{jid}/{p.rank_id}: execution change requires a new rank ID")
         result[jid] = placements
     return result

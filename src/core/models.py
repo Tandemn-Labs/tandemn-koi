@@ -1,9 +1,8 @@
 import json
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
 import numpy as np
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2
@@ -383,6 +382,19 @@ class Placement:
     def to_dict(self) -> dict:
         return {key: value for key, value in asdict(self).items() if value is not None}
 
+    def execution_key(self) -> str:
+        """Stable input to rank IDs. Scaling, routing and label edits retain execution."""
+        values = self.to_dict()
+        for key in (
+            "rank_id",
+            "rank_traffic_share",
+            "min_chains",
+            "max_chains",
+            "misc_kubernetes_labels",
+        ):
+            values.pop(key, None)
+        return json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
     def launch_config(self) -> dict:
         return {
             name: getattr(self, name)
@@ -566,7 +578,10 @@ class PlanAction:
             if isinstance(ladder_raw, list)
             else None
         )
-        cls.assign_rank_ids(str(jid), ladder)
+        # Only the planner has the committed placements needed to assign missing IDs.
+        ids = [r.placement.rank_id for r in ladder or [] if r.placement.rank_id is not None]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"job {jid}: duplicate rank_id")
         return cls(
             job_id=str(jid),
             type=action_type,
@@ -597,39 +612,6 @@ class PlanAction:
             rationale=raw.get("rationale"),
             predicted_y=raw.get("predicted_y") or raw.get("y_hat"),
         )
-
-    @staticmethod
-    def assign_rank_ids(
-        job_id: str,
-        ladder: list[RankPlanningView] | None,
-        *,
-        current: list[Placement] | None = None,
-    ) -> None:
-        """Resolve deployment IDs against current placements, or fill provisional parse IDs."""
-        if not ladder:
-            return
-        seen: set[str] = set()
-
-        for rank in ladder:
-            if current is None:
-                rank_id = rank.placement.rank_id
-            else:
-                identity = deployment_rank_identity(rank.placement)
-                rank_id = next(
-                    (
-                        placement.rank_id
-                        for placement in current
-                        if placement.rank_id not in seen
-                        and deployment_rank_identity(placement) == identity
-                    ),
-                    None,
-                )
-            if not rank_id:
-                rank_id = str(uuid4())
-            rank.placement = replace(rank.placement, rank_id=rank_id)
-            if rank_id in seen:
-                raise ValueError(f"job {job_id}: duplicate rank_id {rank_id!r}")
-            seen.add(rank_id)
 
     def to_dict(self) -> dict:
         raw = {

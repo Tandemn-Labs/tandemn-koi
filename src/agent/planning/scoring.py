@@ -13,7 +13,7 @@ from src.agent.exploration import eig
 from src.agent.prediction.tchebycheff import compute_tchebycheff
 from src.config.hyperparameters import GAMMA_SLO, SIZING_HEADROOM_FACTOR
 from src.core.models import ActionType, target_key
-from src.system.infra.resource_map import current_ranks, execution_key, placement_environment
+from src.system.infra.resource_map import current_ranks, placement_environment
 
 TPS = "throughput_token_per_sec"
 LATENCY = ("p99_ttft_ms", "p99_tpot_ms")
@@ -199,7 +199,7 @@ def _runtime_config(p, snapshot):
 def _chains(ranks, snapshot):
     return [
         ChainEntry(
-            f"{r.placement.rank_id}:{execution_key(r.placement)}",
+            f"{r.placement.rank_id}:{r.placement.execution_key()}",
             _runtime_config(r.placement, snapshot),
             target_key(r.placement),
             r.placement.max_chains,

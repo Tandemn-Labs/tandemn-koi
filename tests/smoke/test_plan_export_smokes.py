@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
-from resource_fixtures import observe, rank
+from resource_fixtures import observe, rank, resource_map, snapshot
 from src.agent.planning.decision import FleetPlan, identify_ranks, materialize
 from src.agent.planning.evaluation import TPS
 from src.agent.tools.agent_tools import ToolRegistry
@@ -47,8 +47,21 @@ def read_plan(directory, cluster):
     return yaml.safe_load((directory / cluster / "plan.yaml").read_text(encoding="utf-8"))
 
 
+def test_parsed_proposals_get_stable_distinct_ids_per_job_and_copy():
+    world = snapshot({"a": {}, "b": {}}, rm=resource_map(clusters=()))
+    ids = set()
+    for jid in world.job_intents:
+        raw = {"job_id": jid, "type": "place", "ladder": [rank().to_dict()] * 2}
+        action = PlanAction.from_dict(raw)
+        proposals = [r.placement for r in action.ladder]
+        assigned = identify_ranks(world, jid, proposals)
+        assert identify_ranks(world, jid, proposals) == assigned
+        ids.update(p.rank_id for p in assigned)
+    assert len(ids) == 4
+
+
 def test_export_ids_survive_replanning_before_and_after_first_observation():
-    world = fleet()
+    world = snapshot(rm=resource_map(clusters=()))
     original = rank(node="p5", engine_name="vllm", engine_version="0.33.0").placement
     first = identify_ranks(world, "job", [original])[0]
     later = replace(world, tick=world.tick + 1)

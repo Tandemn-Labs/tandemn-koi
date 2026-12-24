@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from copy import deepcopy
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from typing import Any
 
@@ -187,20 +187,6 @@ def current_ranks(view: JobPlanningView) -> list[RankPlanningView]:
     return list(_current_by_id(view).values())
 
 
-def execution_key(placement: Placement) -> str:
-    """Only unchanged execution can reuse a rank's committed pods during a rollout."""
-    values = placement.to_dict()
-    for key in (
-        "rank_id",
-        "rank_traffic_share",
-        "min_chains",
-        "max_chains",
-        "misc_kubernetes_labels",
-    ):
-        values.pop(key, None)
-    return json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
 @dataclass
 class ResourceSimulation:
     feasible: bool
@@ -322,7 +308,6 @@ class ResourceMapManager:
         self._resource_map_tick: int | None = None
         self._frozen_resource_map = None
         self._frozen_planning_snapshot: GlobalPlanningSnapshot | None = None
-        self._last_counters: dict[str, int] = {}
 
     def snapshot_resource_map(self, tick: int):
         # TODO (Hetarth): need to extend the cluster dead timeout in operator / TDCP
@@ -437,7 +422,7 @@ class ResourceMapManager:
                 (max(0, tick - RANK_FAILURE_HISTORY_TICKS), tick, job_ids),
             ).fetchall()
         uncertain, dead = check_clusters(
-            resource_map.cluster_resource_maps, self._last_counters, placements, expected, committed
+            resource_map.cluster_resource_maps, placements, expected, committed
         )
         for view in jobs.values():
             view.update_job_and_ranks_from_rm(
@@ -736,7 +721,7 @@ class ResourceMapManager:
         """Each chain has PP stages. Reusing an execution only adds stages above its ceiling."""
         committed = 0
         if old is not None:
-            if execution_key(old.placement) != execution_key(placement):
+            if old.placement.execution_key() != placement.execution_key():
                 raise ValueError(f"{placement.rank_id}: rank ID reused across execution changes")
             if old.resource_state is not None:
                 committed = old.resource_state.max_chains
@@ -769,7 +754,6 @@ class ResourceMapManager:
         During overlap, old ranks stay committed. An unchanged rank pays only for
         growth; a replacement needs its entire footprint alongside the old one.
         """
-        submitted = plan
         try:
             plan = Plan.from_raw(plan, tick=snapshot.tick, job_kinds=snapshot.job_kinds())
             if len(plan.job_ids()) != len(plan.actions):
@@ -781,22 +765,6 @@ class ResourceMapManager:
                 ids = [r.placement.rank_id for r in action.ladder or [] if r.placement.rank_id]
                 if len(ids) != len(set(ids)):
                     raise ValueError(f"{action.job_id}: duplicate rank ID")
-            if not isinstance(submitted, Plan):
-                actions = (
-                    submitted.get("actions", list(submitted.values()))
-                    if isinstance(submitted, dict)
-                    else submitted
-                )
-                if isinstance(actions, dict):
-                    actions = actions.values()
-                for source, action in zip(actions, plan.actions, strict=True):
-                    for raw, rank in zip(
-                        source.get("ladder") or [], action.ladder or [], strict=True
-                    ):
-                        # Preview ties use declared rank IDs, or the stable proposal order.
-                        rank.placement = replace(
-                            rank.placement, rank_id=raw["placement"].get("rank_id")
-                        )
         except (ValueError, TypeError, KeyError) as exc:
             return ResourceSimulation(False, [{"code": "invalid_plan", "message": str(exc)}])
         released = {

@@ -254,6 +254,7 @@ def test_created_ack_is_recorded_without_claiming_materialization():
                     cluster="reserved|aws|r1|z1|H100",
                     node="p5",
                     tp=8,
+                    rank_id="rank-1",
                     mechanism_id=None,
                 ).to_dict()
             ],
@@ -282,7 +283,11 @@ def test_swap_cooldown_starts_when_swap_materializes():
             "type": "swap",
             "ladder": [
                 planned_rank(
-                    cluster="reserved|aws|r1|z1|H100", node="p5", tp=2, mechanism_id=None
+                    cluster="reserved|aws|r1|z1|H100",
+                    node="p5",
+                    tp=2,
+                    rank_id="rank-1",
+                    mechanism_id=None,
                 ).to_dict()
             ],
         }
