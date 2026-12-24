@@ -270,10 +270,7 @@ class KoiAgentHarness:
         while (
             s.pool.status()["search_remaining"]
             and time.monotonic() < s.search_deadline
-            and any(
-                j not in s.covered and s.snapshot.job_intents[j].job["status"] == "queued"
-                for j in jobs
-            )
+            and any(j not in s.covered and s.snapshot.job_intents[j].waiting for j in jobs)
         ):
             before = len(s.covered)
             s.advance(jobs, batch_size)

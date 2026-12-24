@@ -61,7 +61,16 @@ def _snapshot(record):
                 else None,
                 RankPlanningMetadata(**rank["planning"]),
             )
-        jobs[jid] = JobPlanningView(job, ranks)
+        jobs[jid] = JobPlanningView(
+            job,
+            ranks,
+            replacement_reason_by_rank=view.get("replacement_reason_by_rank", {}),
+            held=view.get("held", False),
+            migration_sources={
+                rid: Placement.from_dict(p, job_kind=job["kind"])
+                for rid, p in view.get("migration_sources", {}).items()
+            },
+        )
     return GlobalPlanningSnapshot(
         record["tick"],
         datetime.fromisoformat(record["captured_at"]),
@@ -70,6 +79,8 @@ def _snapshot(record):
         record["model_catalogs"],
         record["hardware_catalog"],
         record["recent_rank_failures"],
+        record.get("uncertain_clusters", {}),
+        set(record.get("dead_clusters", [])),
     )
 
 

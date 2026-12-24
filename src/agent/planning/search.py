@@ -607,6 +607,13 @@ class SearchSession:
         # Rotate targets within a shape, rather than spending the whole budget on target zero.
         default_tp, default_pp = self._parallel_axes(jid)
         knobs = sorted(ENGINE_FIELDS.intersection(domains))
+        keep = []
+        if view.replacement_reason_by_rank:
+            keep = [
+                {"retain": r.placement.rank_id, "share": r.placement.rank_traffic_share}
+                for r in current
+                if r.placement.rank_id not in view.replacement_reason_by_rank
+            ]
         for count, pp, tp, engine, minimum, target, *values in product(
             domains.get("max_chains", [1, 2, 4, 8]),
             domains.get("pp", default_pp),
@@ -620,7 +627,9 @@ class SearchSession:
             spec.update(zip(knobs, values, strict=True))
             if minimum is not None:
                 spec["min_chains"] = minimum
-            yield [spec]
+            if keep:
+                spec["share"] = 1.0 - math.fsum(r["share"] for r in keep)
+            yield [*keep, spec]
 
     def generate(self, jobs, strategies, limit, *, domains=None, parents=(), bundles=()):
         domains = domains or {}
@@ -1365,8 +1374,11 @@ class SearchSession:
         for jid in jobs:
             if time.monotonic() >= self.search_deadline:
                 break
-            job = self.snapshot.job_intents[jid].job
-            if job["status"] != "queued" or jid in self.covered or len(self.solver.menu[jid]) > 1:
+            if (
+                not self.snapshot.job_intents[jid].waiting
+                or jid in self.covered
+                or len(self.solver.menu[jid]) > 1
+            ):
                 continue
             if jid not in self.seed_options:
                 self.seed_options[jid] = self._coverage_seed(jid)
@@ -1448,7 +1460,7 @@ class SearchSession:
         for jid in jobs:
             if blocker := self.transitions.change_blocker(jid):
                 self.rejections[jid][blocker] += 1
-                if self.snapshot.job_intents[jid].job["status"] == "queued":
+                if self.snapshot.job_intents[jid].waiting:
                     self.covered.add(jid)
             else:
                 eligible.append(jid)
@@ -1737,6 +1749,13 @@ class SearchSession:
                 "transition": {
                     j: self.solver.options[r].change.readiness for j, r in winner.choices.items()
                 },
+                "launch_recovery": {
+                    j: dict(view.replacement_reason_by_rank)
+                    for j, view in self.snapshot.job_intents.items()
+                    if view.replacement_reason_by_rank
+                },
+                "uncertain_clusters": dict(self.snapshot.uncertain_clusters),
+                "dead_clusters": sorted(self.snapshot.dead_clusters),
                 "retained": {
                     action.job_id: {
                         rank.placement.rank_id: {

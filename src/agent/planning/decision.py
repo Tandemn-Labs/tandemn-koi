@@ -20,6 +20,7 @@ class FleetPlan(Plan):
     jobs: dict[str, dict[str, str]] = field(default_factory=dict)
     deferred: dict[str, str] = field(default_factory=dict)
     cluster_plans: dict[str, dict] = field(default_factory=dict)
+    withheld_clusters: list[str] = field(default_factory=list)
     operator_blockers: list[str] = field(default_factory=list)
     operator_warnings: list[str] = field(default_factory=list)
     score: dict = field(default_factory=dict)
@@ -55,6 +56,7 @@ class FleetPlan(Plan):
             "deferred": dict(self.deferred),
             "actions": actions,
             "cluster_plans": deepcopy(self.cluster_plans),
+            "withheld_clusters": list(self.withheld_clusters),
             "operator_blockers": list(self.operator_blockers),
             "operator_warnings": list(self.operator_warnings),
             "deliverable": self.deliverable,
@@ -119,6 +121,7 @@ class FleetPlan(Plan):
             jobs=jobs,
             target=placements,
             cluster_plans=data["cluster_plans"],
+            withheld_clusters=data.get("withheld_clusters", []),
             deferred=data.get("deferred", {}),
             operator_blockers=data.get("operator_blockers", []),
             operator_warnings=data.get("operator_warnings", []),
@@ -155,22 +158,15 @@ class FleetPlan(Plan):
             raise ValueError("expected cluster_plans keyed by cluster ID")
         if not self.cluster_plans and self.operator_blockers:
             return
-        expected = _manifests(self.tick, self.jobs, self.target, self.cluster_plans.keys())
+        expected = _manifests(
+            self.tick, self.jobs, self.target, self.cluster_plans.keys(), self.withheld_clusters
+        )
         if self.cluster_plans != expected:
             raise ValueError("cluster plans differ from fleet target")
 
 
 def committed_ranks(view):
-    """KEEP preserves the recorded allocation, even during a partial failure.
-
-    Previously removed ranks can remain in RM history. Include a terminal leg
-    only when the live subset alone would lose part of the recorded routing.
-    """
-    live = current_ranks(view)
-    if live and math.isclose(
-        sum(r.placement.rank_traffic_share or 0 for r in live), 1, rel_tol=1e-6
-    ):
-        return live
+    """S0 has already selected the committed target, excluding staged migration sources."""
     return [r for _, r in sorted(view.ranks.items())]
 
 
@@ -277,6 +273,8 @@ def complete_target(
         )
         if action.type not in allowed or bool(action.ladder) != (action.type in LADDER_ACTIONS):
             raise ValueError(f"{jid}: invalid action or ladder for {states[jid]}")
+        if view.held and action.type != ActionType.KEEP:
+            raise ValueError(f"{jid}: uncertain cluster requires KEEP")
         ranks = committed_ranks(view) if action.type == ActionType.KEEP else action.ladder or []
         if active and not ranks:
             raise ValueError(f"{jid}: active intent missing; cannot infer an empty target")
@@ -422,12 +420,14 @@ def rank_spec(jid: str, job: dict, p: Placement) -> dict:
     }
 
 
-def _manifests(tick, jobs, target, sources):
+def _manifests(tick, jobs, target, clusters, withheld):
     if type(tick) is not int or not 0 <= tick < 2**63:
         raise ValueError("plan-id must fit a nonnegative int64")
-    ranks: dict[str, list] = {cid: [] for cid in sources}
+    ranks: dict[str, list] = {cid: [] for cid in clusters if cid not in withheld}
     for jid, ladder in sorted(target.items()):
         for p in sorted(ladder, key=lambda item: item.rank_id or ""):
+            if p.cluster_id in withheld:
+                continue
             try:
                 spec = rank_spec(jid, jobs[jid], p)
             except ValueError as exc:
@@ -450,34 +450,24 @@ def project_cluster_plans(
     """Return complete manifests and runtime warnings, or no manifests and a blocking error."""
     if set(target) != set(snapshot.get_canonical_job_states()):
         return {}, ["incomplete fleet target"]
-    clusters = {c.cluster.cluster_id: c for c in snapshot.resource_map.cluster_resource_maps}
-    sources = set()
+    clusters = snapshot.reported_cluster_ids
+    withheld = snapshot.dead_clusters
+    multiple_pools = {
+        c.cluster.cluster_id for c in snapshot.schedulable_clusters if len(c.capacity_pools) > 1
+    }
     warnings = []
-    for view in snapshot.active_jobs():
-        for rank in current_ranks(view):
-            # Include an explicit empty source on a deliberate last-rank migration.
-            source = rank.placement.cluster_id
-            if source not in clusters:
-                return {}, [f"{source}: previously active cluster missing from snapshot"]
-            sources.add(source)
-    # Only affirmative completion on a reported cluster authorizes clearing
-    # its last placement. A missing cluster is not an empty cluster.
-    for view in snapshot.job_intents.values():
-        if view.job["status"] == "finished":
-            sources.update(
-                rank.placement.cluster_id
-                for rank in view.ranks.values()
-                if rank.placement.cluster_id in clusters
-            )
     for jid, ladder in sorted(target.items()):
         view = snapshot.get_job_detail(jid)
         job = view.job
-        if job.get("deployment_status") == "deployment_pending":
+        if not view.held and job.get("deployment_status") == "deployment_pending":
             return {}, [f"{jid}: previous deployment is still in flight"]
-        if not ladder and job["status"] in {"pending", "running"}:
+        if not ladder and view.active_intent:
             return {}, [f"{jid}: refusing to omit active job"]
         live = {r.placement.rank_id for r in current_ranks(view)}
-        if any(p.rank_id in view.ranks and p.rank_id not in live for p in ladder):
+        if any(
+            p.cluster_id not in withheld and p.rank_id in view.ranks and p.rank_id not in live
+            for p in ladder
+        ):
             return {}, [f"{jid}: partial failure; reconcile recorded routing before delivery"]
         try:
             _validate_ranks(jid, job["kind"], ladder)
@@ -488,6 +478,14 @@ def project_cluster_plans(
         if any(p.misc_kubernetes_labels for p in ladder):
             warnings.append(f"{jid}: job labels retained in Koi; RankSpec has no pod label field")
         for p in sorted(ladder, key=lambda item: item.rank_id or ""):
+            if p.cluster_id in snapshot.uncertain_clusters:
+                # Reissue the committed rank even if this report lacks its node type.
+                old = view.ranks.get(p.rank_id)
+                if old is None or old.placement != p:
+                    return {}, [f"{jid}: uncertain cluster requires KEEP"]
+                continue
+            if p.cluster_id in withheld:
+                continue
             prefix = f"{jid}/{p.rank_id}"
             try:
                 node = snapshot.get_node_type(*p.target)
@@ -505,11 +503,11 @@ def project_cluster_plans(
                 )
             if node.instance_type and p.node_type_id != node.instance_type:
                 warnings.append(f"{prefix}: node-type-id differs from the instance-type selector")
-            if len(clusters[p.cluster_id].capacity_pools) > 1:
+            if p.cluster_id in multiple_pools:
                 warnings.append(f"{prefix}: operator does not enforce pool selection")
     try:
         jobs = {jid: snapshot.job_intents[jid].job for jid in target}
-        return _manifests(snapshot.tick, jobs, target, sources), warnings
+        return _manifests(snapshot.tick, jobs, target, clusters, withheld), warnings
     except (TypeError, ValueError) as exc:
         return {}, [str(exc)]
 
@@ -534,6 +532,7 @@ def materialize(plan: Plan, snapshot, **diagnostics) -> FleetPlan:
             if a.type == ActionType.DEFER
         },
         cluster_plans=manifests,
+        withheld_clusters=sorted(snapshot.dead_clusters),
         operator_blockers=[] if manifests else issues,
         operator_warnings=issues if manifests else [],
         **deepcopy(diagnostics),
