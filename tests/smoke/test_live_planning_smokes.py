@@ -1,22 +1,24 @@
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from dataclasses import replace
 
 import pytest
+from planner_fixtures import TARGET, PointPredictor, session_factory
 from resource_fixtures import observe, rank, resource_map, snapshot
-from src.agent.agent import KoiAgentHarness
-from src.agent.learning.slow_loop import SlowState
-from src.agent.tools import agent_tools
+from src.agent.planning.transitions import TransitionLimits, TransitionModel
+from src.agent.tools.agent_tools import ToolRegistry
 from src.core.models import Plan, PlanAction, RankPlanningView, target_key
 from src.deployment_x import assemble_deployment_x, build_deployment_x
 from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator
+from tandemn.resourcemap.v1alpha1 import resource_map_pb2
+
+__all__ = ["session_factory"]
 
 
 def action(job, proposed, kind="place", **values):
     return {"job_id": job, "type": kind, "ladder": [proposed.to_dict()], **values}
 
 
-def test_planning_uses_views_and_only_tool_outputs_are_serialized():
+def test_planning_uses_views_and_only_tool_outputs_are_serialized(session_factory):
     rm = resource_map()
     observe(rm, "busy", rank(tp=2, maximum=3, rank_id="r1"), chains=1)
     snap = snapshot(
@@ -32,45 +34,30 @@ def test_planning_uses_views_and_only_tool_outputs_are_serialized():
     assert snap.get_canonical_job_states() == {
         "busy": "running",
         "waiting": "waiting",
-        "pending": "running",
+        "pending": "waiting",
     }
     assert ResourceMapManager.build_keep_all_plan(snap) == {
         "busy": {"type": "keep"},
         "waiting": {"type": "defer"},
-        "pending": {"type": "keep"},
+        "pending": {"type": "defer"},
     }
-    assert snap.active_jobs() == [view, snap.get_job_detail("pending")]
+    assert snap.active_jobs() == [view]
     assert snap.active_jobs()[0] is view
     assert view.active_ranks()[0] is view.ranks["r1"]
-    assert [entry.job["job_id"] for entry in snap.pending_jobs()] == ["waiting"]
-    with patch.multiple(
-        agent_tools._CTX,
-        cluster_snapshot=snap,
-        resource_map=ResourceMapManager(),
-        slow_loop=SimpleNamespace(state=SimpleNamespace(tick=1)),
-        user_envelopes=None,
-    ):
-        serialized = agent_tools.get_active_jobs()[0]
-        with (
-            patch.object(
-                agent_tools, "get_active_jobs", side_effect=AssertionError("internal serialization")
-            ),
-            patch.object(
-                agent_tools,
-                "get_pending_jobs",
-                side_effect=AssertionError("internal serialization"),
-            ),
-        ):
-            assert set(agent_tools.allocate_budget_book()["job_budgets"]) == {
-                "busy",
-                "pending",
-                "waiting",
-            }
-    assert set(serialized) == {"job", "ranks"}
-    assert serialized["ranks"][0]["placement"]["max_chains"] == 3
-    assert len(serialized["ranks"][0]["resource_state"]["chains"]) == 1
-    serialized["job"]["model_id"] = "changed"
-    serialized["ranks"][0]["placement"]["max_chains"] = 100
+    assert [entry.job["job_id"] for entry in snap.pending_jobs()] == ["waiting", "pending"]
+    session = session_factory(snap)
+    jobs = ToolRegistry(session).dispatch("inspect", {"subject": "jobs"})["data"]["items"]
+    assert {row["job_id"] for row in jobs} == {"busy", "pending", "waiting"}
+    serialized = next(row for row in jobs if row["job_id"] == "busy")
+    assert serialized["current"][0]["max_chains"] == 3
+    serialized["model_id"] = "changed"
+    serialized["current"][0]["max_chains"] = 100
+    serialized["options"].clear()
+    frozen = session.snapshot.get_job_detail("busy")
+    assert frozen.job["model_id"] == "model"
+    assert frozen.ranks["r1"].placement.max_chains == 3
+    assert len(frozen.ranks["r1"].resource_state.chains) == 1
+    assert session.solver.menu["busy"] == [session.solver.base["busy"]]
     assert view.job["model_id"] == "model"
     assert view.ranks["r1"].placement.max_chains == 3
 
@@ -111,6 +98,12 @@ def test_fragmentation_largest_first_and_atomic_rejection():
     assert not bad.feasible
     assert bad.violations[0]["code"] == "pod_no_fit"
     assert bad.violations[0]["free_per_node"] == [4, 4]
+    assert (
+        manager.check_resource_feasibility(
+            {"actions": [action("job", rank(tp=8))]}, snap, overlap=True
+        )
+        == bad
+    )
     assert manager.simulate_plan_resources({"actions": [action("job", rank(tp=8))]}, snap) == bad
     assert manager.simulate_plan_resources(
         {"actions": [action("job", rank(tp=4, pp=2))]}, snap
@@ -143,135 +136,168 @@ def test_prediction_uses_placement_and_frozen_facts_without_double_dp():
     assert x["price_per_hour"] == 2
 
 
-def test_budget_and_final_validator_use_same_swap_replacement():
+def test_steady_state_swap_can_fit_without_room_for_overlap():
     rm = resource_map(count=1)
     observe(rm, "job", rank(tp=4, maximum=2, rank_id="old"))
     snap = snapshot({"job": {}}, rm=rm)
     manager = ResourceMapManager()
-    with patch.multiple(
-        agent_tools._CTX,
-        resource_map=manager,
-        cluster_snapshot=snap,
-        slow_loop=SimpleNamespace(state=SlowState(tick=0, B_t=0)),
-        slow_state=SlowState(tick=1, B_t=2),
-        user_envelopes=None,
-        validated_budget_book=None,
-    ):
-        book = agent_tools.allocate_budget_book()
-        assert agent_tools.validate_budget_book(book)["ok"]
-        replacement = PlanAction.from_dict(action("job", rank(tp=2, pp=2, maximum=2), "swap"))
-        assert not agent_tools._budget_violations(replacement, book["job_budgets"]["job"])
-        assert Validator(resource_map=manager).val_plan(Plan(1, [replacement]), snap).feasible
-        assert (
-            sum(agent_tools.get_resource_map()[target_key(rank().placement)]["free_per_node"]) == 0
-        )
+    replacement = PlanAction.from_dict(action("job", rank(tp=2, pp=2, maximum=2), "swap"))
+    plan = Plan(1, [replacement])
+    assert Validator(resource_map=manager).val_plan(plan, snap).feasible
+    overlap = manager.check_resource_feasibility(plan, snap, overlap=True)
+    assert not overlap.feasible
+    assert overlap.violations[0]["code"] == "pod_no_fit"
+    assert overlap.violations[0]["free_per_node"] == [0]
+    model = TransitionModel(snap, TransitionLimits())
+    assert sum(model.free[target_key(rank().placement)]) == 0
+    _, errors = model.verify([model.change(replacement)])
+    assert any("overlap" in error for error in errors)
 
 
-def test_joint_selection_preserves_scores_but_checks_pod_geometry():
+@pytest.mark.parametrize("observed,stored,free", [(1, 3, [4, 8]), (3, 1, [0, 4])])
+def test_overlap_charges_growth_above_the_reported_maximum(observed, stored, free):
     rm = resource_map()
+    observe(rm, "job", rank(tp=2, pp=2, maximum=observed, rank_id="r"))
+    snap = snapshot(rm=rm)
+    current = snap.job_intents["job"].ranks["r"]
+    current.placement = replace(current.placement, max_chains=stored)
+    key = target_key(current.placement)
+    manager = ResourceMapManager()
+    before = manager.simulate_plan_resources({}, snap)
+    assert before.remaining[key] == free
+    assert snap.resources_summary()[key]["free_per_node"] == free
+
+    growth = action("job", rank(tp=2, pp=2, maximum=4, rank_id="r"), "swap")
+    model = TransitionModel(snap, TransitionLimits(), manager)
+    assert model.change(PlanAction.from_dict(growth)).pods == {key: [2] * (sum(free) // 2)}
+    result = manager.check_resource_feasibility([growth], snap, overlap=True)
+    assert result.feasible and result.remaining[key] == [0, 0]
+    assert manager.simulate_plan_resources({}, snap) == before
+
+
+def test_starting_rank_and_an_already_bound_stage_share_one_commitment():
+    rm = resource_map(count=1)
+    pending = rank(tp=2, pp=2, maximum=2, rank_id="r")
+    observe(rm, "pending", pending, phase=resource_map_pb2.WORKLOAD_PHASE_STARTING)
+    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
+    del node.in_use[0].allocations[1]
+    snap = snapshot({"pending": {}, "new": {}}, rm=rm)
+    manager = ResourceMapManager()
+    for overlap in (False, True):
+        held = manager.simulate_plan_resources({}, snap, overlap=overlap)
+        assert held.feasible and held.remaining[target_key(pending.placement)] == [0]
+        blocked = manager.check_resource_feasibility([action("new", rank())], snap, overlap=overlap)
+        assert not blocked.feasible
+        assert blocked.violations[0]["job_id"] == "new"
+    plan = [{"job_id": "pending", "type": "keep"}, action("new", rank())]
+    assert "C5" in Validator(resource_map=manager).val_plan(plan, snap).by_constraint
+
+
+def test_missing_rank_observation_does_not_cancel_an_rm_reservation():
+    rm = resource_map(count=1)
+    observe(rm, "busy", rank(tp=2, maximum=3, rank_id="r"))
+    rm.cluster_resource_maps[0].ClearField("jobs")
+    snap = snapshot(rm=rm)
+    result = ResourceMapManager().simulate_plan_resources({}, snap, overlap=True)
+    assert result.feasible and result.remaining[target_key(tuple(TARGET))] == [2]
+
+
+def test_partial_drain_holds_bound_pods_without_recreating_departed_stages():
+    rm = resource_map(count=1)
+    observe(rm, "job", rank(tp=2, pp=2, rank_id="r"))
+    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
+    node.in_use[0].allocations.add(
+        job_id="job", rank_id="r", chain_id="draining", pod_index=0, accelerator_count=2
+    )
+    result = ResourceMapManager().simulate_plan_resources({}, snapshot(rm=rm), overlap=True)
+    assert result.feasible and result.remaining[target_key(tuple(TARGET))] == [2]
+
+
+def test_overlap_cannot_reuse_a_retained_rank_twice_or_change_its_execution():
+    rm = resource_map()
+    observe(rm, "job", rank(tp=2, rank_id="r"))
+    snap = snapshot(rm=rm)
+    manager = ResourceMapManager()
+    changed = action("job", rank(tp=2, rank_id="r", max_num_seq=64), "swap")
+    invalid = manager.check_resource_feasibility([changed], snap, overlap=True)
+    assert not invalid.feasible and invalid.violations[0]["code"] == "invalid_placement"
+    assert "rank ID reused" in invalid.violations[0]["message"]
+    doubled = PlanAction.from_dict(action("job", rank(tp=2, rank_id="r"), "swap"))
+    doubled.ladder.append(rank(tp=2, rank_id="r"))
+    invalid = manager.simulate_plan_resources(Plan(snap.tick, [doubled]), snap, overlap=True)
+    assert not invalid.feasible and invalid.violations[0]["code"] == "invalid_plan"
+
+
+def test_draining_rank_only_occupies_its_remaining_bound_stage():
+    rm = resource_map(count=1)
+    state = observe(rm, "job", rank(tp=2, pp=2, rank_id="r"))
+    snap = snapshot(rm=rm)
+    state.min_chains = state.max_chains = 0
+    node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
+    del node.in_use[0].allocations[1]
+    result = ResourceMapManager().check_resource_feasibility({}, snap, overlap=True)
+    assert result.feasible and result.remaining[target_key(tuple(TARGET))] == [6]
+
+
+def test_joint_selection_preserves_scores_but_checks_pod_geometry(session_factory):
+    rm = resource_map(count=3)
     node = rm.cluster_resource_maps[0].capacity_pools[0].node_types[0]
     for _ in range(2):
         node.in_use.add().allocations.add(job_id="occupied", accelerator_count=4)
+    node.in_use.add().allocations.add(job_id="occupied", accelerator_count=8)
     snap = snapshot({"a": {}, "b": {}}, rm=rm)
-    candidates = [
-        action("a", rank(tp=8), sigma=100),
-        action("a", rank(tp=4), sigma=2),
-        action("b", rank(tp=4), sigma=3),
+    session = session_factory(snap)
+    refs = [
+        session.propose(jid, [{"target": TARGET, "tp": tp}], "agent")[0]
+        for jid, tp in (("a", 8), ("a", 4), ("b", 4))
     ]
-    for candidate in candidates:
-        candidate.update(target_tps=100, achieved_tps=100, served_fraction=1)
-    with patch.multiple(
-        agent_tools._CTX,
-        resource_map=ResourceMapManager(),
-        cluster_snapshot=snap,
-        slow_state=SlowState(tick=1, B_t=2),
-    ):
-        selected = agent_tools.jointly_select_placements(candidates)["chosen"]
-    assert {c["job_id"] for c in selected} == {"a", "b"}
-    assert all(c["ladder"][0]["placement"]["tensor_parallelism"] == 4 for c in selected)
+    assert refs[0] in session.blocked
+    session.evaluate(refs)
+    session.optimize()
+    assert session.solver.incumbent.choices == {"a": refs[1], "b": refs[2]}
 
 
-def test_sizing_rejects_physical_failure_before_surrogate():
-    snap = snapshot(rm=resource_map(count=1))
-    surrogate = Mock()
-    with patch.multiple(
-        agent_tools._CTX,
-        resource_map=ResourceMapManager(),
-        cluster_snapshot=snap,
-        surrogate=surrogate,
-        candidate_graph=object(),
-        dro=object(),
-    ):
-        result = agent_tools.size_ladder(
-            [rank(tp=8, maximum=2).to_dict()], snap.job_intents["job"].job, job_id="job"
-        )
-    assert result["failure_status"] == "no_pool_capacity"
-    surrogate.compose_prediction.assert_not_called()
-    with patch.multiple(
-        agent_tools._CTX,
-        resource_map=ResourceMapManager(),
-        cluster_snapshot=snap,
-        surrogate=surrogate,
-        candidate_graph=object(),
-        dro=object(),
-    ):
-        huge = agent_tools.size_ladder(
-            [rank(maximum=10**30).to_dict()], snap.job_intents["job"].job, job_id="job"
-        )
-        invalid_rank = rank().to_dict()
-        invalid_rank["placement"]["max_chains"] = 0
-        malformed = agent_tools.size_ladder(
-            [rank().to_dict(), invalid_rank], snap.job_intents["job"].job, job_id="job"
-        )
-    assert huge["failure_status"] == "no_pool_capacity"
-    assert malformed["failure_status"] == "invalid_config"
-    surrogate.compose_prediction.assert_not_called()
+@pytest.mark.parametrize("tp,maximum", [(8, 2), (1, 10**30), (1, 0)])
+def test_sizing_rejects_physical_failure_before_surrogate(session_factory, tp, maximum):
+    predictor = PointPredictor()
+    session = session_factory(snapshot(rm=resource_map(count=1)), predictor)
+    with pytest.raises(ValueError):
+        session.propose("job", [{"target": TARGET, "tp": tp, "max_chains": maximum}], "agent")
+    assert not predictor.calls
 
 
-def test_placement_materializes_and_generates_with_live_targets():
+def test_placement_materializes_and_generates_with_live_targets(session_factory):
     snap = snapshot()
-    from src.agent.core.mechanism_registry import MechanismRegistry
-    from src.core.models import Mechanism
-
-    registry = MechanismRegistry()
-    mid = registry.add_mechanism(
-        Mechanism(edge_ids=[], scope={"x": ["tp"], "v": []}, narrative="test")
-    )
-    raw = action("job", rank(tp=2, mechanism_id=mid), target_tps=100, mechanism_id=mid)
-    harness = KoiAgentHarness.__new__(KoiAgentHarness)
-    harness._current_tick = 1
-    harness.resource_map = ResourceMapManager()
-    with patch.multiple(
-        agent_tools._CTX,
-        resource_map=harness.resource_map,
-        cluster_snapshot=snap,
-        mechanism_registry=registry,
-        validated_budget_book=None,
-    ):
-        plan = harness.materialize_plan({"actions": [raw]}, snap)
-        assert plan.actions[0].ladder[0].placement.tensor_parallelism == 2
-        assert Validator(resource_map=harness.resource_map).val_plan(plan, snap).feasible
+    session = session_factory(snap)
+    tools = ToolRegistry(session)
+    refs = tools.generate_variants(["job"], bundles=[{"job": [{"target": TARGET, "tp": 2}]}])
+    tools.score_ladders(refs["refs"])
+    tools.optimize_cluster()
+    plan = session.decision()
+    assert plan.target["job"][0].tensor_parallelism == 2
+    assert plan.target["job"][0].max_num_seq == 128
+    assert session.validator.val_plan(plan, snap).feasible
 
 
-def test_joint_swaps_do_not_spend_another_jobs_release():
+@pytest.mark.parametrize("release", ["swap", "terminate"])
+def test_joint_plan_does_not_spend_another_jobs_release(release):
     rm = resource_map(clusters=("c", "d"), count=1)
     observe(rm, "busy", rank(tp=8, rank_id="old"))
     snap = snapshot({"busy": {}, "new": {}}, rm=rm)
     candidates = [
-        action("busy", rank(cluster="d", tp=8), "swap", sigma=10, swap_gain_over_keep=10),
-        action("new", rank(tp=8), sigma=5),
+        action("busy", rank(cluster="d", tp=8, rank_id="replacement"), "swap")
+        if release == "swap"
+        else {"job_id": "busy", "type": "terminate"},
+        action("new", rank(tp=8, rank_id="new")),
     ]
-    for candidate in candidates:
-        candidate.update(target_tps=100, achieved_tps=100, served_fraction=1)
-    with patch.multiple(
-        agent_tools._CTX,
-        resource_map=ResourceMapManager(),
-        cluster_snapshot=snap,
-        slow_state=SlowState(tick=1, B_t=2),
-    ):
-        selected = agent_tools.jointly_select_placements(candidates)["chosen"]
-    assert [candidate["job_id"] for candidate in selected] == ["busy"]
-    assert ResourceMapManager().simulate_plan_resources({"actions": candidates}, snap).feasible
+    manager = ResourceMapManager()
+    assert manager.simulate_plan_resources({"actions": candidates}, snap).feasible
+    overlap = manager.check_resource_feasibility({"actions": candidates}, snap, overlap=True)
+    assert not overlap.feasible
+    assert overlap.violations[0]["job_id"] == "new"
+    model = TransitionModel(snap, TransitionLimits())
+    _, errors = model.verify(model.change(PlanAction.from_dict(c)) for c in candidates)
+    assert any("unconfirmed releases" in error for error in errors)
 
 
 @pytest.mark.parametrize(

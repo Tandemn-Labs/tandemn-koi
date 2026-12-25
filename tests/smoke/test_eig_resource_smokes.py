@@ -678,6 +678,8 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             )
             job.status.phase = phase
             desired = maximum if kinds[job_id] == "batch" else 1
+            if rank_id == "aws-rank":
+                desired = 2
             rank = job.ranks.add(rank_id=rank_id, min_chains=desired, max_chains=maximum)
             rank.status.phase = phase
             rank.runtime.engine = "sglang"
@@ -774,7 +776,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                 "unreported": "pending",
             },
         )
-        self.assertEqual(manager.get_waiting_job_ids(), ["waiting"])
+        self.assertEqual(manager.get_waiting_job_ids(), ["unreported", "waiting"])
         shared = manager.get_job_detail("shared")
         self.assertEqual(set(shared.ranks), {"aws-rank", "gcp-rank"})
         self.assertEqual(shared.job["kind"], "online")
@@ -833,7 +835,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
             self.assertEqual(repeated.resource_map, resource_map)
             self.assertEqual(manager.get_job_detail("shared").job["kind"], "online")
             self.assertEqual(manager.get_placement("shared", "aws-rank").max_chains, 3)
-            self.assertEqual(manager.get_waiting_job_ids(), ["waiting"])
+            self.assertEqual(manager.get_waiting_job_ids(), ["unreported", "waiting"])
             self.assertEqual(
                 repeated.model_catalogs["model"]["engine_defaults"]["vllm"]["max_num_seq"][0][
                     "value"
@@ -863,16 +865,18 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "planning inputs"):
             manager.get_job_detail("shared")
         partial = manager.snapshot_resource_state(tick=43)
-        self.assertEqual(partial.job_intents["batch"].job["status"], "running")
+        self.assertEqual(partial.dead_clusters, {"gcp"})
+        self.assertIn("aws", partial.uncertain_clusters)
+        self.assertTrue(partial.job_intents["batch"].held)
         manager.reconcile_job_statuses(partial)
 
-        # Test completion after a restart: S2's persisted status tracks prior observation.
+        # Missing ranks on present clusters cannot finish a batch, even after restart.
         stub.GetCurrGlobalRM.return_value = response
         manager = ResourceMapManager(pool=self.pool, resource_map_stub=stub)
         manager.snapshot_resource_map(tick=44)
         completed = manager.snapshot_resource_state(tick=44)
-        self.assertEqual(completed.job_intents["batch"].job["status"], "finished")
-        self.assertNotIn("batch", {view.job["job_id"] for view in completed.active_jobs()})
+        self.assertTrue(completed.job_intents["batch"].held)
+        self.assertIn("batch", {view.job["job_id"] for view in completed.active_jobs()})
         self.assertEqual(
             completed.model_catalogs["model"]["engine_defaults"]["vllm"]["max_num_seq"][0]["value"],
             256,
@@ -884,10 +888,10 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                 row["job_id"]: row["status"]
                 for row in conn.execute("SELECT job_id, status FROM jobs")
             }
-        self.assertEqual(statuses["shared"], "running")
+        self.assertEqual(statuses["shared"], "pending")
         self.assertEqual(statuses["starting"], "pending")
         self.assertEqual(statuses["unbound"], "pending")
-        self.assertEqual(statuses["batch"], "finished")
+        self.assertEqual(statuses["batch"], "pending")
         self.assertEqual(statuses["waiting"], "queued")
         self.assertEqual(statuses["failed"], "failed")
         self.assertEqual(statuses["unreported"], "pending")

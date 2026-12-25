@@ -55,6 +55,13 @@ class ApiSmokeTests(unittest.TestCase):
         self.assertIn("mutually exclusive", errors[0]["msg"])
         app.state.pool.connection.assert_not_called()
 
+    def test_valid_batch_rejected_before_store_access(self):
+        app.state.pool = MagicMock()
+        response = self.submit("batch", deadline_hrs=2, total_token_budget=5000)
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("Only online jobs", response.json()["detail"])
+        app.state.pool.connection.assert_not_called()
+
     def test_job_insert(self):
         app.state.pool = MagicMock()
         execute = app.state.pool.connection.return_value.__enter__.return_value.execute
@@ -62,9 +69,14 @@ class ApiSmokeTests(unittest.TestCase):
             ("online", {}),
             ("online", {"request_arrival_rate": 10}),
             ("online", {"max_concurrent_streaming": 5}),
-            ("online", {"request_arrival_rate": 3, "request_arrival_pattern": "Bursty",
-                        "peak_to_mean_ratio": 4}),
-            ("batch", {"deadline_hrs": 2, "total_token_budget": 5000}),
+            (
+                "online",
+                {
+                    "request_arrival_rate": 3,
+                    "request_arrival_pattern": "Bursty",
+                    "peak_to_mean_ratio": 4,
+                },
+            ),
         ]:
             response = self.submit(kind, **fields)
             self.assertEqual(response.status_code, 202, response.text)

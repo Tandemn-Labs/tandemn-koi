@@ -74,6 +74,13 @@ _SOFT_PREDICTION_STATUSES = frozenset(
 )
 
 
+def throughput_met(achieved: float, target: float) -> bool:
+    """Use exactly the same boundary for sizing, selection and C6."""
+    return achieved >= target or math.isclose(
+        achieved, target, rel_tol=_ADMISSION_REL_TOL, abs_tol=_ADMISSION_ABS_TOL
+    )
+
+
 @dataclass
 class ValidationResult:
     """Outcome of a validation pass.
@@ -191,7 +198,7 @@ class Validator:
         self._record(by, "C5", self._check_capacity(typed, cluster_snapshot))
         self._record(by, "C6", self._check_chain_physics(typed, cluster_snapshot))
         # TODO(v1): Re-enable when SLO/DRO has a clear hard-gate policy.
-        # MVP keeps SLO/DRO score-only in agent_tools.compute_sigma.
+        # Direct SLO/DRO risk is priced by the planner; it is not a queue guarantee.
         # self._record(by, "C7", self._check_slo(typed, cluster_snapshot))
 
         return self._result(by)
@@ -304,13 +311,13 @@ class Validator:
             return []
         from src.system.infra.resource_map import ResourceMapManager
 
-        result = (self.resource_map or ResourceMapManager()).simulate_plan_resources(
+        result = (self.resource_map or ResourceMapManager()).check_resource_feasibility(
             typed, snapshot
         )
         violations = [f"C5 capacity: {violation['message']}" for violation in result.violations]
         total = sum(
             node.total_count * node.accelerators_per_node
-            for cluster in snapshot.resource_map.cluster_resource_maps
+            for cluster in snapshot.schedulable_clusters
             for pool in cluster.capacity_pools
             for node in pool.node_types
         )
@@ -477,9 +484,9 @@ class Validator:
                 f"{prefix} served_fraction must approximately equal achieved_tps / target_tps"
             )
         if target is not None and achieved is not None and isinstance(action.meets_target, bool):
-            throughput_met = achieved >= target or self._admission_close(achieved, target)
-            invalid_meets_target = action.meets_target and not throughput_met
-            invalid_miss = not action.meets_target and throughput_met and not has_latency_target
+            covered = throughput_met(achieved, target)
+            invalid_meets_target = action.meets_target and not covered
+            invalid_miss = not action.meets_target and covered and not has_latency_target
             if invalid_meets_target or invalid_miss:
                 violations.append(
                     f"{prefix} meets_target must match whether achieved_tps meets target_tps "
@@ -546,7 +553,7 @@ class Validator:
     def _check_slo(self, typed: Plan, snapshot) -> list[str]:
         """Future hard SLO gate; intentionally not called in MVP.
 
-        SLO/DRO risk is currently score-only via agent_tools.compute_sigma.
+        SLO/DRO risk is currently score-only via planning.scoring.sigma_terms.
         """
         predictor = self.slo_predictor
         if predictor is None:

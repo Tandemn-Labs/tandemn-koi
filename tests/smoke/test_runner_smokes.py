@@ -10,6 +10,7 @@ from itertools import pairwise
 from threading import Event, Thread
 from unittest.mock import DEFAULT, Mock, patch
 
+from src.agent.agent import KoiAgentHarness
 from src.orchestrator import runner
 from src.orchestrator.debug_logging import DebugLogger
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
@@ -69,6 +70,8 @@ class RunnerSmokeTests(unittest.TestCase):
                     "https://metrics.example",
                     "--telemetry-step-sec",
                     "15",
+                    "--surrogate-call-budget",
+                    "17",
                     "--partial-online-admission",
                     "advisory",
                 ]
@@ -79,26 +82,22 @@ class RunnerSmokeTests(unittest.TestCase):
         resource_map = object()
         stub = object()
 
-        with (
-            patch.object(runner.agent_tools, "configure_surrogate_call_budget"),
-            patch.object(runner.agent_tools, "configure_partial_online_admission"),
-            patch.multiple(
-                runner,
-                init_causal_graph=DEFAULT,
-                EvidenceService=DEFAULT,
-                DRO=DEFAULT,
-                RegretCalculator=DEFAULT,
-                Cusum=DEFAULT,
-                ICP=DEFAULT,
-                QuadrantValidator=DEFAULT,
-                SlowLoop=DEFAULT,
-                ResourceMapManager=DEFAULT,
-                Validator=DEFAULT,
-                PrometheusReader=DEFAULT,
-                init_surrogate_stack=DEFAULT,
-                KoiAgentHarness=DEFAULT,
-            ) as dependencies,
-        ):
+        with patch.multiple(
+            runner,
+            init_causal_graph=DEFAULT,
+            EvidenceService=DEFAULT,
+            DRO=DEFAULT,
+            RegretCalculator=DEFAULT,
+            Cusum=DEFAULT,
+            ICP=DEFAULT,
+            QuadrantValidator=DEFAULT,
+            SlowLoop=DEFAULT,
+            ResourceMapManager=DEFAULT,
+            Validator=DEFAULT,
+            PrometheusReader=DEFAULT,
+            init_surrogate_stack=DEFAULT,
+            OpenAICompatClient=DEFAULT,
+        ) as dependencies:
             dependencies["init_causal_graph"].return_value = (
                 candidate_graph,
                 mechanism_registry,
@@ -106,8 +105,14 @@ class RunnerSmokeTests(unittest.TestCase):
             )
             dependencies["ResourceMapManager"].return_value = resource_map
             dependencies["EvidenceService"].return_value.get_fleet_settings.return_value = None
-            built, _, _, _ = runner.build_runner(args, pool=self.pool, resource_map_stub=stub)
+            built, _, agent, llm = runner.build_runner(args, pool=self.pool, resource_map_stub=stub)
 
+        self.assertIsInstance(agent, KoiAgentHarness)
+        self.assertIs(built.agent, agent)
+        self.assertIs(agent.llm, llm)
+        self.assertIsNotNone(llm)
+        self.assertIs(agent.validator, built.plan_validator)
+        self.assertEqual(agent.config["surrogate_call_budget"], 17)
         dependencies["init_causal_graph"].assert_called_once_with(self.pool)
         dependencies["ResourceMapManager"].assert_called_once_with(
             pool=self.pool, resource_map_stub=stub
@@ -296,11 +301,8 @@ class RunnerSmokeTests(unittest.TestCase):
 
         tick_runner._dispatch = dispatch
         previous_handler = signal.getsignal(signal.SIGTERM)
-        with (
-            patch.multiple(
-                runner, DebugLogger=DEFAULT, configure_logging=DEFAULT, emit_run_manifest=DEFAULT
-            ),
-            patch.object(runner.agent_tools, "bind_tools"),
+        with patch.multiple(
+            runner, DebugLogger=DEFAULT, configure_logging=DEFAULT, emit_run_manifest=DEFAULT
         ):
             code = runner.main(
                 ["--ticks", "0"],
@@ -324,7 +326,6 @@ class RunnerSmokeTests(unittest.TestCase):
             patch.multiple(
                 runner, DebugLogger=DEFAULT, configure_logging=DEFAULT, emit_run_manifest=DEFAULT
             ),
-            patch.object(runner.agent_tools, "bind_tools"),
             patch.object(
                 Event, "set", side_effect=AssertionError("SIGTERM must not call Event.set()")
             ),
@@ -369,7 +370,6 @@ class RunnerSmokeTests(unittest.TestCase):
                     configure_logging=DEFAULT,
                     emit_run_manifest=DEFAULT,
                 ),
-                patch.object(runner.agent_tools, "bind_tools"),
             ):
                 self.pool_context.reset_mock()
                 build_runner = Mock(return_value=(object(), object(), _Agent(), _LLM()))

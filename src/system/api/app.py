@@ -33,11 +33,17 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def prefilter_job(submission: JobSubmissionRequest) -> None:
+    """Reject workloads unsupported by the current cluster operator."""
+    # TODO: Allow batch submissions once the operator has a batch executor.
+    if submission.kind != "online":
+        raise HTTPException(422, "Only online jobs are supported in this release")
+
+
 @app.post("/job", status_code=status.HTTP_202_ACCEPTED)
 def submit_job(submission: JobSubmissionRequest, request: Request) -> JobSubmissionResponse:
-    """Queue a workload. Online jobs require both latency targets and allow at most
-    one traffic field. Batch jobs require deadline_hrs and total_token_budget.
-    """
+    """Queue an online workload with both latency targets and at most one traffic field."""
+    prefilter_job(submission)
     pool = getattr(request.app.state, "pool", None)
     if request.app.state.shutting_down or pool is None:
         raise HTTPException(503, "Job submission temporarily unavailable")
@@ -74,6 +80,29 @@ def submit_job(submission: JobSubmissionRequest, request: Request) -> JobSubmiss
         log.exception("Database unavailable while submitting job %s", receipt.job_id)
         raise HTTPException(503, "Job submission temporarily unavailable") from exc
     return receipt
+
+
+@app.post("/job_finish/{job_id}")
+def finish_job(job_id: str, request: Request) -> dict[str, str]:
+    """Finish an online job idempotently. Batch completion belongs to the chunk manager."""
+    pool = request.app.state.pool
+    if request.app.state.shutting_down or pool is None:
+        raise HTTPException(503, "Job completion temporarily unavailable")
+    try:
+        with pool.connection() as conn, conn.transaction():
+            job = conn.execute(
+                "SELECT kind, status FROM jobs WHERE job_id = %s FOR UPDATE", (job_id,)
+            ).fetchone()
+            if job is None:
+                raise HTTPException(404, "Unknown job_id")
+            if job["kind"] != "online":
+                raise HTTPException(409, "Only online jobs can be finished through this endpoint")
+            if job["status"] != "finished":
+                conn.execute("UPDATE jobs SET status = 'finished' WHERE job_id = %s", (job_id,))
+    except (OperationalError, PoolTimeout) as exc:
+        log.exception("Database unavailable while finishing job %s", job_id)
+        raise HTTPException(503, "Job completion temporarily unavailable") from exc
+    return {"job_id": job_id, "status": "finished"}
 
 
 @app.get("/resource_map", status_code=status.HTTP_501_NOT_IMPLEMENTED)

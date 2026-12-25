@@ -22,6 +22,7 @@ htmlcov/
 # Data / logs
 *.log
 logs/
+/plans/
 *.csv
 data/
 
