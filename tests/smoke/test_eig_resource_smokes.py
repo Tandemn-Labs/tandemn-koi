@@ -384,8 +384,15 @@ class EigResourceSmokeTests(unittest.TestCase):
                 )
 
                 rank.status.phase = resource_map_pb2.WORKLOAD_PHASE_FAILED
-                node_type.ClearField("reserved_for_autoscaling")
                 manager.snapshot_resource_map(tick=tick + 2)
+                self.assertEqual(
+                    manager.schedulable_capacity_per_node("aws", "default", "gpu"), expected
+                )
+
+                # Only removal from the operator spec cancels outstanding pod demand.
+                rank.min_chains = rank.max_chains = 0
+                node_type.ClearField("reserved_for_autoscaling")
+                manager.snapshot_resource_map(tick=tick + 3)
                 self.assertEqual(
                     manager.schedulable_capacity_per_node("aws", "default", "gpu"),
                     [8 - bound_count * 2] + [8] * (node_count - 1),

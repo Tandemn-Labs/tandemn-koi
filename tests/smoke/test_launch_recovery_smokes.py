@@ -223,7 +223,7 @@ def test_a_serving_chain_or_missing_rank_report_is_not_a_failed_launch(runner):
         assert not absent.job_intents["other"].replacement_reason_by_rank
 
 
-def test_eligible_recovery_still_needs_a_different_execution_overlap_and_swap_budget(runner):
+def test_eligible_recovery_still_needs_a_different_execution_and_swap_budget(runner):
     world = report(8, rm.WORKLOAD_PHASE_RUNNING, clusters=("east",), width=1)
     view = world.job_intents["job"]
     view.ranks["old"].resource_state.chains[0].status.phase = rm.WORKLOAD_PHASE_FAILED

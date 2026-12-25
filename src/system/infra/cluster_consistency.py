@@ -22,7 +22,10 @@ def _mismatch(cluster, placements, expected, committed_tick):
     # current_tick means seen, not applied. Check the actual rank shapes as well.
     if committed_tick is not None and cluster.current_tick != committed_tick:
         return f"expected plan {committed_tick}, operator saw {cluster.current_tick}"
-
+    # TODO (hetarth): this logic seems a bit redundant - we can trim it
+    # we trust the operator to report a lot of stuff properly. The biggest check should be'
+    # current_tick != committed_tick or no RM is present. Rest is OK!
+    # this will lead to even more simplification of check_clusters - consider moving to RM.py
     cid = cluster.cluster.cluster_id
     seen = set()
     for job in cluster.jobs:

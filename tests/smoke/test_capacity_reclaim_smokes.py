@@ -1,4 +1,4 @@
-"""Check shrink eligibility, unconfirmed releases and footprint tie-breaking."""
+"""Check shrink eligibility, joint admissions and footprint tie-breaking."""
 
 import pytest
 from planner_fixtures import TARGET, PointPredictor, session_factory
@@ -54,10 +54,9 @@ def test_reclaim_does_not_offer_live_or_burst_headroom(session_factory, chains, 
     snap.job_intents["donor"].ranks["old"].planning.predicted_y = {TPS: 2000}
     session = session_factory(snap)
     receiver, _ = session.propose("waiting", [{"target": TARGET}], "global")
-    assert receiver in session.blocked
-    session.evaluate_releases()
-    assert not session.release_cases
-    assert session.pool.status()["misses"] == 0
+    shrink, _ = session.propose("donor", [{"retain": "old", "max_chains": 3}], "local")
+    session.evaluate([receiver, shrink])
+    assert not session.optimize(force={"donor": shrink, "waiting": receiver})["plans"]
     assert session.decision().action_for("donor").type == ActionType.KEEP
 
 

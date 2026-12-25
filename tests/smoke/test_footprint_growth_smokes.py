@@ -1,4 +1,4 @@
-"""Check maximum commitments, growth overlap and the observed traffic-share contract."""
+"""Check maximum commitments, retained growth and the observed traffic-share contract."""
 
 import unittest
 from copy import deepcopy

@@ -9,7 +9,6 @@ from src.agent.planning.scoring import LATENCY, TPS, demand
 from src.core.models import (
     LADDER_ACTIONS,
     ActionType,
-    Plan,
     PlanAction,
     deployment_ladder_identity,
     target_key,
@@ -34,7 +33,6 @@ class TransitionLimits:
 
 @dataclass
 class Change:
-    action: PlanAction
     pods: dict[str, list[int]] = field(default_factory=dict)
     lost: dict[str, float] = field(default_factory=lambda: defaultdict(float))
     violations: list[str] = field(default_factory=list)
@@ -150,7 +148,9 @@ class TransitionModel:
         self.snapshot = snapshot
         self.limits = limits
         self.resource_map = resource_map or ResourceMapManager()
-        self.free = self.resource_map.planning_capacity(snapshot).remaining
+        inventory = self.resource_map.planning_capacity(snapshot)
+        self.free = inventory.remaining
+        self.commitment_deficits = inventory.violations
         self.resources = snapshot.resources_summary(remaining=self.free)
         self.unavailable: set[str] = set()
         self.capacity: dict[str, float] = defaultdict(float)
@@ -274,8 +274,8 @@ class TransitionModel:
         return uncovered / increases if increases else 0.0
 
     def change(self, action: PlanAction) -> Change:
-        """A new runtime overlaps the old one, even for a same-job replacement."""
-        delta = Change(action)
+        """Estimate service lost while the replacement starts."""
+        delta = Change()
         if action.type not in LADDER_ACTIONS:
             return delta
         jid = action.job_id
@@ -353,12 +353,10 @@ class TransitionModel:
         return delta
 
     def verify(self, changes) -> tuple[dict[str, float], list[str]]:
-        """Sum losses across the fleet and require a separate RM overlap witness."""
-        plan = Plan(self.snapshot.tick)
+        """Check service exposure across the fleet. C5 verifies the GPU destination."""
         lost: dict[str, float] = defaultdict(float)
         errors = []
         for change in changes:
-            plan.actions.append(change.action)
             errors.extend(change.violations)
             for group, amount in change.lost.items():
                 lost[group] += amount
@@ -370,7 +368,4 @@ class TransitionModel:
                     errors.append(
                         f"simultaneous exposure {group}={exposure[group]:.2%} exceeds cap"
                     )
-        result = self.resource_map.check_resource_feasibility(plan, self.snapshot, overlap=True)
-        for violation in result.violations:
-            errors.append(f"overlap cannot spend unconfirmed releases: {violation['message']}")
         return exposure, errors

@@ -34,7 +34,7 @@ from src.agent.planning.transitions import TransitionModel
 from src.agent.prediction.backends.aic import AICBackend
 from src.agent.prediction.compatibility import canonicalize_gpu
 from src.config.hyperparameters import GAMMA_SLO
-from src.core.models import ActionType, Plan, PlanAction, RankPlanningView, target_key
+from src.core.models import ActionType, target_key
 from src.system.infra.resource_map import current_ranks
 from src.validation import Validator
 
@@ -149,13 +149,20 @@ class SearchSession:
         self.covered: set[str] = set()
         self.seed_options: dict[str, str | None] = {}
         self.scarcity: dict[str, dict] = {}
+        # A draft can fit jointly with another job's SWAP. Only C5 credits actual selections.
+        movable = {
+            jid: {}
+            for jid, view in snapshot.job_intents.items()
+            if settings.B_t and view.active_intent and not self.transitions.change_blocker(jid)
+        }
+        self.search_free = self.resource_map.planning_capacity(
+            snapshot, replacements=movable
+        ).remaining
         self.seed_free = dict(self.transitions.free)
         self.round = 0
         self.shadow: dict = {}
-        self.release_cases: list[dict] = []
         self.finish_requested = False
         self.repaired = False
-        self.release_feedback = self._reconcile_releases(config.get("release_history", ()))
         self.uncertainty: dict[str, dict] = {}
         self.telemetry_window = recording(config.get("telemetry_window"))
         self.admission_mode = getattr(validator, "partial_online_admission_mode", "advisory")
@@ -288,12 +295,10 @@ class SearchSession:
         self.strategy_counts[draft.source] += 1
         self.sources[ref] = {draft.source}
         self.unfunded[ref] = None
-        pods = self.resource_map.pod_demands(
-            draft.placements, retained=current_ranks(self.snapshot.get_job_detail(draft.job_id))
-        )
+        pods = self.resource_map.pod_demands(draft.placements)
         self.draft_pods[ref] = pods
         try:
-            self.resource_map.pack_pods(pods, self.transitions.free)
+            self.resource_map.pack_pods(pods, self.search_free)
         except (ValueError, KeyError) as exc:
             self.blocked[ref] = str(exc)
         self.trace.add(
@@ -559,7 +564,7 @@ class SearchSession:
             )
             tensor, _ = self._parallel_axes(jid)
             for target in targets:
-                free = self.transitions.free[target_key(target)]
+                free = self.search_free[target_key(target)]
                 for tp in tensor:
                     count = sum(width // tp for width in free)
                     if count:
@@ -715,7 +720,7 @@ class SearchSession:
         pods = self.draft_pods[ref]
         pressure = 0.0
         for key, widths in pods.items():
-            free = self.transitions.free[key]
+            free = self.search_free[key]
             pressure += sum(widths) / max(1, sum(free))
             pressure += 1 / max(1, sum(n // max(widths) for n in free))
         represented = {
@@ -729,9 +734,10 @@ class SearchSession:
         freed_value = 0.0
         if current.type in {ActionType.SWAP, ActionType.PLACE}:
             old = self.solver.options[incumbent.choices[jid]]
-            if sum(map(sum, old.change.pods.values())) > sum(map(sum, pods.values())):
+            old_pods = self.draft_pods[old.ref]
+            if sum(map(sum, old_pods.values())) > sum(map(sum, pods.values())):
                 exploration += 1
-            for key, widths in old.change.pods.items():
+            for key, widths in old_pods.items():
                 if sum(widths) > sum(pods.get(key, ())):
                     freed_value += self.scarcity.get(key, {}).get("lost_value", 0)
         cost = len(unseen) + (len(draft.placements) if draft.automatic_shares else 0)
@@ -971,14 +977,14 @@ class SearchSession:
         leader = self.solver.incumbent
         if not leader or time.monotonic() >= self.search_deadline:
             return
-        totals: Counter = Counter()
-        for ref in leader.choices.values():
-            for key, widths in self.solver.options[ref].change.pods.items():
-                totals[key] += sum(widths)
-        tight = [k for k, n in totals.items() if n and n == sum(self.transitions.free[k])]
+        remaining = self.resource_map.simulate_plan_resources(
+            self.solver.proposal(leader.choices), self.snapshot
+        ).remaining
+        used = {k for ref in leader.choices.values() for k in self.solver.options[ref].change.pods}
+        tight = sorted(k for k in used if not sum(remaining[k]))
         if not tight:
             return
-        key = sorted(tight)[self.round % len(tight)]
+        key = tight[self.round % len(tight)]
         result = self.optimize(reserves={key: 1}, finalists=1, seconds=0.25)
         if result["plans"]:
             rival = self.solver.plans[result["plans"][0]]
@@ -1061,159 +1067,6 @@ class SearchSession:
         if time.monotonic() < deadline:
             self.solver.solve(deadline)
         self._rank_finalists(select_finalists(self.solver))
-
-    def _reconcile_releases(self, previous):
-        checks = []
-        for case in previous:
-            if case["tick"] != self.snapshot.tick - 1:
-                continue
-            for leg in case["donors"]:
-                view = self.snapshot.job_intents.get(leg["job"])
-                rank = view.ranks.get(leg["rank"]) if view else None
-                state = rank.resource_state if rank else None
-                observed = bool(state is not None and state.max_chains <= leg["after"])
-                checks.append(
-                    {
-                        **leg,
-                        "observed": observed,
-                        "free_now": sum(self.transitions.free.get(leg["target"], ())),
-                    }
-                )
-        return checks
-
-    def evaluate_releases(self):
-        """Price a contingent second tick without selling the same slot to two jobs."""
-        best = self.solver.incumbent
-        if not best or time.monotonic() >= self.search_deadline:
-            return
-        waiting = [
-            j
-            for j, r in best.choices.items()
-            if self.solver.options[r].action.type == ActionType.DEFER
-            or self.solver.options[r].action.service_class in {"partial", "idle_capacity_fallback"}
-        ]
-        if not waiting or not self.snapshot.active_jobs():
-            return
-        receivers = sorted(
-            (r for r in self.blocked if self.drafts[r].job_id in waiting),
-            key=lambda r: (
-                -self.inputs.penalty(self.drafts[r].job_id),
-                sum(p.total_gpus() for p in self.drafts[r].placements),
-            ),
-        )
-        if not receivers:
-            return
-        targets = {p.target for r in receivers for p in self.drafts[r].placements}
-        donors = {}
-        for view in self.snapshot.active_jobs():
-            jid = view.job["job_id"]
-            health = view.job.get("health") or {}
-            if (
-                health.get("status") != "healthy"
-                or view.job.get("deployment_status") == "deployment_pending"
-            ):
-                continue
-            ranks = current_ranks(view)
-            for i, rank in enumerate(ranks):
-                p = rank.placement
-                if (
-                    p.target not in targets
-                    or p.max_chains <= p.min_chains
-                    or rank.resource_state is None
-                ):
-                    continue
-                if (
-                    len(rank.resource_state.chains) >= p.max_chains
-                    or (view.job.get("peak_to_mean_ratio") or 1) >= 3
-                ):
-                    continue
-                specs: list[dict] = [{"retain": r.placement.rank_id} for r in ranks]
-                specs[i]["max_chains"] = p.max_chains - 1
-                try:
-                    ref, _ = self.propose(jid, specs, "resource")
-                except (ValueError, KeyError, TypeError):
-                    continue
-                donors[ref] = {
-                    "job": jid,
-                    "rank": p.rank_id,
-                    "before": p.max_chains,
-                    "after": p.max_chains - 1,
-                    "target": target_key(p),
-                }
-        ledger = self.pool.status()["search_remaining"]
-        for r in receivers[:16]:
-            if not ledger or time.monotonic() >= self.search_deadline:
-                break
-            for d, donor in donors.items():
-                if donor["target"] not in {target_key(p) for p in self.drafts[r].placements}:
-                    continue
-                pair = [self.drafts[d], self.drafts[r]]
-                probe = Plan(
-                    self.snapshot.tick,
-                    [
-                        PlanAction(
-                            draft.job_id, act, [RankPlanningView(p) for p in draft.placements]
-                        )
-                        for draft, act in zip(
-                            pair, (ActionType.SWAP, ActionType.PLACE), strict=True
-                        )
-                    ],
-                )
-                if not self.resource_map.simulate_plan_resources(probe, self.snapshot).feasible:
-                    continue
-                if (
-                    len(set().union(*(p.request_keys for p in pair)).difference(self.pool.pending))
-                    <= ledger
-                ):
-                    self.evaluate([d, r])
-                    ledger = self.pool.status()["search_remaining"]
-                    break
-        if not donors or not any(r in self.solver.options for r in receivers):
-            return
-        self.optimize(seconds=0.5, finalists=1)
-        best = self.solver.incumbent
-        if not best:
-            return
-        # Price only the proposed release and its receivers. Unrelated repackings
-        # in the destination would otherwise be attributed to this donor.
-        allowed = set(best.choices.values()).union(donors, receivers)
-        forecast = self.optimize(
-            destination=True,
-            seconds=0.5,
-            finalists=1,
-            forbid=sorted(self.solver.options.keys() - allowed),
-        )
-        if not forecast["plans"]:
-            return
-        target = self.solver.destinations[forecast["plans"][0]]
-        releases = {j: r for j, r in target.choices.items() if r in donors and best.choices[j] != r}
-        beneficiaries = [
-            j
-            for j, r in target.choices.items()
-            if r in receivers
-            and self.solver.options[r].gain > self.solver.options[best.choices[j]].gain
-        ]
-        if not releases or not beneficiaries:
-            return
-        first = self.solver.verify({**best.choices, **releases})
-        if first.violations or target.score <= best.score:
-            return
-        now = first.score - best.score
-        later = target.score - first.score
-        self.release_cases.append(
-            {
-                "tick": self.snapshot.tick,
-                "donors": [donors[r] for r in releases.values()],
-                "beneficiaries": beneficiaries,
-                "first_step": first.ref,
-                "destination": target.ref,
-                "current_gain": now,
-                "conditional_next_gain": later,
-                "two_tick_bounds": [now + min(0, later), now + max(0, later)],
-                "status": "contingent_on_observed_release",
-            }
-        )
-        self.trace.add("release_comparison", cases=self.release_cases)
 
     def _record_results(self, drafts, results, predict_only):
         summary: dict[str, dict] = {}
@@ -1343,7 +1196,7 @@ class SearchSession:
             if time.monotonic() >= self.search_deadline:
                 return fallback
             pods = pp * chains
-            if tp < 1 or pp < 1 or sum(n // tp for n in self.transitions.free[key]) < pods:
+            if tp < 1 or pp < 1 or sum(n // tp for n in self.search_free[key]) < pods:
                 continue
             if fallback is not None and sum(n // tp for n in self.seed_free[key]) < pods:
                 continue
@@ -1547,7 +1400,7 @@ class SearchSession:
         if any(r in self.failures for r in refs):
             return next(self.failures[r] for r in refs if r in self.failures)
         if refs and all(r in self.blocked for r in refs):
-            return "blocked by current pod commitments"
+            return "blocked by fixed pod commitments"
         if any(r in self.unfunded and r not in self.blocked for r in refs):
             return "search budget or deadline limited"
         if self.rejections[jid]:
@@ -1707,7 +1560,7 @@ class SearchSession:
                 a.rationale = self._defer_reason(a.job_id)
         proposal.tick_rationale = (
             f"{winner.ref}: verified gain {winner.score - self.solver.base_score:.6f} over KEEP/DEFER; "
-            f"{winner.swaps} swaps; {winner.added_gpus} GPUs of additional overlap."
+            f"{winner.swaps} swaps; {winner.added_gpus} GPUs in new or expanded ranks."
         )
         if winner.ref in self.notes:
             proposal.tick_rationale += " Search note: " + self.notes[winner.ref]
@@ -1780,8 +1633,7 @@ class SearchSession:
                     "swap_limit": self.inputs.slow_state.B_t,
                     "exposure": asdict(self.transitions.limits),
                 },
-                "releases": self.release_cases,
-                "previous_release_observations": self.release_feedback,
+                "commitment_deficits": self.transitions.commitment_deficits,
                 "strategy_credit": dict(self.strategy_credit),
                 "observed_strategy_outcomes": self.strategy_outcomes,
                 "scarcity": self.scarcity,
