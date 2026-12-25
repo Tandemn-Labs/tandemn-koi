@@ -95,26 +95,20 @@ def test_stuck_launch_respects_grace_and_backoff_then_replans_with_no_metrics(
     destination = plan.target["job"][0]
     assert destination.cluster_id == "west" and destination.rank_id != "old"
     assert read_plan(tmp_path, "west")["spec"]["ranks"][0]["rank-id"] == destination.rank_id
-    # A timeout is not a confirmed release or a routing acknowledgement.
-    assert read_plan(tmp_path, "east")["spec"]["ranks"][0]["rank-id"] == "old"
+    assert read_plan(tmp_path, "east")["spec"]["ranks"] == []
     assert not ctx.deploy_acks
     runner._process_receipts(ctx, [{"plan-id": 10, "status": "accepted"}])
-    overlap = world.resource_map
-    observe(overlap, "job", RankPlanningView(destination))
-    for tick in (11, 12):
-        observed = replace(fleet(rm=overlap), tick=tick)
-        # The staged source remains physical occupancy, outside plan_rank membership.
-        del observed.job_intents["job"].ranks["old"]
-        observed.job_intents["job"].ranks[destination.rank_id].placement = destination
-        if tick == 12:
-            runner.confirm_routing("job", 10, {destination.rank_id: 1.0}, drained_rank_ids={"old"})
-        reconcile(runner, observed)
-        agent, _, hold = run(observed)
-        agent.close()
-        assert hold.action_for("job").type == ActionType.KEEP
-        assert hold.target["job"] == (destination,)
-        publish(runner, observed, hold)
-        assert bool(read_plan(tmp_path, "east")["spec"]["ranks"]) == (tick == 11)
+    resources = inventory(("east", "west"), nodes=1)
+    observe(resources, "job", RankPlanningView(destination))
+    observed = replace(fleet(rm=resources), tick=11)
+    observed.job_intents["job"].ranks[destination.rank_id].placement = destination
+    assert reconcile(runner, observed).deployment_reconciliation[0]["status"] == "active"
+    agent, _, hold = run(observed)
+    agent.close()
+    assert hold.action_for("job").type == ActionType.KEEP
+    assert hold.target["job"] == (destination,)
+    publish(runner, observed, hold)
+    assert read_plan(tmp_path, "east")["spec"]["ranks"] == []
 
 
 def test_without_receipts_only_fresh_observations_can_exceed_the_model_warmup(runner):
@@ -187,14 +181,12 @@ def test_confirmed_failure_skips_cold_start_grace_but_never_frees_bound_capacity
     assert plan.target["job"][0].rank_id != "old"
     publish(runner, world, plan)
     assert len(read_plan(tmp_path, "west")["spec"]["ranks"]) == 1
-    source = read_plan(tmp_path, "east")["spec"]["ranks"]
-    assert [r["rank-id"] for r in source] == ["old"]
+    assert read_plan(tmp_path, "east")["spec"]["ranks"] == []
 
 
 def test_after_materialization_a_pod_crash_can_replace_only_the_failed_share(runner):
     healthy = report(8, rm.WORKLOAD_PHASE_RUNNING, sibling=True)
     accepted(runner, healthy)
-    runner.confirm_routing("job", 7, {"healthy": 0.7, "old": 0.3})
     assert reconcile(runner, healthy).deployment_reconciliation[0]["status"] == "active"
     world = report(9, rm.WORKLOAD_PHASE_RUNNING, sibling=True)
     view = world.job_intents["job"]

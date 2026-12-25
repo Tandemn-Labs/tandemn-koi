@@ -3,11 +3,11 @@
 from collections import defaultdict
 
 
-def check_clusters(clusters, placements, expected_ranks, committed_tick):
+def check_clusters(clusters, placements, committed_tick):
     """TDCP expires old reports. Koi checks them against committed intent."""
     expected = defaultdict(set)
-    for key in expected_ranks:
-        expected[placements[key].cluster_id].add(key)
+    for key, placement in placements.items():
+        expected[placement.cluster_id].add(key)
     dead = expected.keys() - {c.cluster.cluster_id for c in clusters}
     holds = {}
     for cluster in clusters:

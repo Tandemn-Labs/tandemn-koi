@@ -166,7 +166,7 @@ class FleetPlan(Plan):
 
 
 def committed_ranks(view):
-    """S0 has already selected the committed target, excluding staged migration sources."""
+    """Return the full S0 target in rank-ID order, including failed ranks."""
     return [r for _, r in sorted(view.ranks.items())]
 
 

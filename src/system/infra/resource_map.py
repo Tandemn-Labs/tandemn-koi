@@ -102,8 +102,6 @@ class JobPlanningView:
     # S0 records why each affected rank needs a replacement, e.g. {"r1": "startup_timeout"}.
     replacement_reason_by_rank: dict[str, str] = field(default_factory=dict)
     held: bool = False
-    # Still operator-owned during cutover, outside the job's target traffic split.
-    migration_sources: dict[str, Placement] = field(default_factory=dict)
 
     @property
     def waiting(self) -> bool:
@@ -339,8 +337,7 @@ class ResourceMapManager:
                 "SELECT job_id, rank_id FROM plan_rank WHERE tick = %s", (committed,)
             )
         }
-        target_jobs = {jid for jid, _ in desired}
-        known_jobs = target_jobs | {jid for jid, _ in reported}
+        known_jobs = {jid for jid, _ in desired | reported}
         jobs = {
             row["job_id"]: JobPlanningView(row, {})
             for row in conn.execute(
@@ -359,20 +356,13 @@ class ResourceMapManager:
             # Bootstrap existing installations before the first full plan_rank commit.
             if committed is None and (key in reported or job["status"] in {"running", "pending"}):
                 desired.add(key)
-            if key in reported or key in desired:
+            if key in desired:
                 placements[key] = _stored_placement(row, job["kind"])
         if desired - placements.keys():
             raise ValueError("committed plan references a missing Koi placement")
         for jid, rid in sorted(desired):
             jobs[jid].ranks[rid] = RankPlanningView(placements[jid, rid])
-        # During cutover a previously registered source may still be present in
-        # the operator spec. Check its shape, but don't add it to the traffic target.
-        expected = desired.copy()
-        for jid, rid in sorted(reported - desired):
-            if jid in target_jobs and (jid, rid) in placements:
-                jobs[jid].migration_sources[rid] = placements[jid, rid]
-                expected.add((jid, rid))
-        return jobs, placements, expected, committed
+        return jobs, placements, committed
 
     def snapshot_resource_state(self, tick: int) -> GlobalPlanningSnapshot:
         """Freeze planning inputs and screen stale clusters before any capacity checks."""
@@ -395,7 +385,7 @@ class ResourceMapManager:
         reported = {(jid, rid) for _, jid, rid in reports}
         with self._pool.connection() as conn, conn.transaction():
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            jobs, placements, expected, committed = self._read_intent(conn, reported)
+            jobs, placements, committed = self._read_intent(conn, reported)
             job_ids = list(jobs)
             model_ids = sorted({view.job["model_id"] for view in jobs.values()})
             model_catalogs = {
@@ -421,9 +411,7 @@ class ResourceMapManager:
                 "WHERE tick >= %s AND tick < %s AND rank_status = 'failed' AND job_id = ANY(%s) ORDER BY tick, job_id, rank_id",
                 (max(0, tick - RANK_FAILURE_HISTORY_TICKS), tick, job_ids),
             ).fetchall()
-        uncertain, dead = check_clusters(
-            resource_map.cluster_resource_maps, placements, expected, committed
-        )
+        uncertain, dead = check_clusters(resource_map.cluster_resource_maps, placements, committed)
         for view in jobs.values():
             view.update_job_and_ranks_from_rm(
                 uncertain_clusters=uncertain, dead_clusters=dead, rank_reports=reports

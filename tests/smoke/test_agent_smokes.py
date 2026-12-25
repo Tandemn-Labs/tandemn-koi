@@ -436,7 +436,6 @@ def test_s6_blocks_failed_planning_but_exports_schema_valid_batch_intent(session
     fsm._submit_plan.assert_not_called()
     del fsm._submit_plan
     fsm.plan_dir = tmp_path
-    fsm._route_confirmations = {}
     batch = snapshot({"queue": {"kind": "batch"}})
     decision = materialize(
         Plan(1, [PlanAction("queue", ActionType.PLACE, [rank(rank_id="unsupported", **LAUNCH)])]),
@@ -1056,7 +1055,6 @@ def test_s5_rejects_modified_projection_reuses_settings_and_repairs_without_new_
     store.get_planning_rows.return_value = []
     runner = TickRunner.__new__(TickRunner)
     runner.plan_dir = tmp_path / "plans"
-    runner._route_confirmations = {}
     runner.plan_validator = Validator()
     runner.agent = KoiAgentHarness(
         MockLLMClient(["invalid response"]),
