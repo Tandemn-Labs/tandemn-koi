@@ -97,13 +97,9 @@ from src.deployment_x import (
     build_deployment_x,
     build_deployment_x_index,
 )
-from src.orchestrator.plan_export import (
-    RouteConfirmation,
-    export_cluster_plans,
-    store_placement_intent,
-)
+from src.orchestrator.plan_export import export_cluster_plans, store_placement_intent
 from src.system.infra.metrics.base import RankKey, RankObservations
-from src.system.infra.resource_map import current_ranks, placement_environment
+from src.system.infra.resource_map import placement_environment
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 log = logging.getLogger("koi.fsm")
@@ -293,7 +289,6 @@ class TickRunner:
         self.agent = agent
         self.plan_validator = plan_validator
         self.plan_dir = Path(plan_dir)
-        self._route_confirmations: dict[str, RouteConfirmation] = {}
         self._pool = pool
         self.candidate_graph = candidate_graph or getattr(
             confidence_service, "candidate_graph", None
@@ -1069,19 +1064,8 @@ class TickRunner:
         if isinstance(plan, FleetPlan):
             if plan.operator_warnings:
                 log.info("tick=%s operator compatibility: %s", plan.tick, plan.operator_warnings)
-            ctx.plan_exports = export_cluster_plans(
-                plan, ctx.cluster_snapshot, self.plan_dir, self._route_confirmations
-            )
+            ctx.plan_exports = export_cluster_plans(plan, ctx.cluster_snapshot, self.plan_dir)
         return None
-
-    def confirm_routing(self, job_id, plan_id, shares, *, drained_rank_ids=()):
-        """Record the global router's actual cutover, never a proposed traffic split."""
-        previous = self._route_confirmations.get(job_id)
-        if previous is not None and previous.plan_id > plan_id:
-            return
-        self._route_confirmations[job_id] = RouteConfirmation(
-            plan_id, dict(shares), frozenset(drained_rank_ids)
-        )
 
     def _process_receipts(self, ctx, acks):
         if not acks or any(ack.get("status") not in _ACCEPTED | _REJECTED for ack in acks):
@@ -1181,7 +1165,6 @@ class TickRunner:
         active_jobs = snapshot.active_jobs() if snapshot is not None else []
         active_ranks: dict[str, set[str]] = defaultdict(set)
         active_shapes: dict[str, dict[str, tuple]] = {}
-        active_shares: dict[str, dict[str, float]] = defaultdict(dict)
         for view in active_jobs:
             jid = view.job["job_id"]
             active_shapes[jid] = {}
@@ -1193,8 +1176,6 @@ class TickRunner:
                 if rank_id:
                     active_ranks[jid].add(str(rank_id))
                     active_shapes[jid][rank_id] = deployment_rank_identity(rank)
-                    if rank.rank_traffic_share is not None:
-                        active_shares[jid][rank_id] = rank.rank_traffic_share
         reconciled = []
         completed = []
         for jid, request in self._deployment_ledger.items():
@@ -1229,8 +1210,6 @@ class TickRunner:
                         attempt,
                         active_ranks.get(jid, set()),
                         active_shapes.get(jid, {}),
-                        active_shares[jid],
-                        getattr(self, "_route_confirmations", {}).get(jid),
                     )
                 ),
                 None,
@@ -1345,15 +1324,6 @@ class TickRunner:
                 for rank in action.ladder
                 if rank.placement.rank_id
             }
-            shares = {r.placement.rank_id: r.placement.rank_traffic_share for r in action.ladder}
-            prior_shares = {}
-            if ctx.cluster_snapshot is not None and action.type == ActionType.SWAP:
-                prior_shares = {
-                    r.placement.rank_id: r.placement.rank_traffic_share
-                    for r in current_ranks(ctx.cluster_snapshot.get_job_detail(action.job_id))
-                    if r.placement.rank_id
-                }
-            retiring = sorted(prior_shares.keys() - current_rank_ids)
             attempt_number = int(previous_record.get("attempts", 0)) + 1
             attempt = {
                 "attempt_number": attempt_number,
@@ -1364,9 +1334,6 @@ class TickRunner:
                 "rank_clusters": {
                     r.placement.rank_id: r.placement.cluster_id for r in action.ladder
                 },
-                "rank_shares": shares,
-                "retiring_rank_ids": retiring,
-                "route_required": bool(retiring) or (len(shares) > 1 and shares != prior_shares),
                 "deployment_identity": deployment_ladder_identity(
                     rank.to_dict() for rank in action.ladder
                 ),
@@ -1451,22 +1418,11 @@ class TickRunner:
         attempt: dict[str, Any],
         observed_rank_ids: set[str],
         observed_shapes: dict[str, tuple],
-        observed_shares: dict[str, float],
-        route: RouteConfirmation | None,
     ) -> bool:
+        """RM can confirm ready executions, not the router's traffic distribution."""
         expected_ids = set(attempt.get("rank_ids") or [])
         expected_shapes = dict(attempt.get("rank_shapes") or {})
         ids_active = bool(expected_ids) and expected_ids <= observed_rank_ids
-        shares = attempt.get("rank_shares", {})
-        retiring = attempt.get("retiring_rank_ids", [])
-        if attempt.get("route_required"):
-            if route is None or not route.matches(attempt["request_tick"], shares):
-                return False
-            active = {rid: value for rid, value in observed_shares.items() if rid not in retiring}
-            if not route.matches(attempt["request_tick"], active):
-                return False
-            if not set(retiring) <= route.drained:
-                return False
         if not expected_shapes:
             return ids_active
         return ids_active and all(

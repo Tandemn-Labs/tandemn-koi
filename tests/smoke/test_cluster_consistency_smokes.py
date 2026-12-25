@@ -147,31 +147,42 @@ def test_all_clusters_behind_republish_committed_intent_including_empty_plan(
     assert not caught_up.uncertain_clusters
 
 
-def test_keep_advances_a_protected_source_until_confirmed_cutover(runner, pool, tmp_path):
+def test_restart_and_old_reports_cannot_restore_a_removed_rank(runner, pool, tmp_path):
     capture = setup_fleet(runner, pool)
+    east_path = tmp_path / "east/plan.yaml"
+    previous = east_path.read_bytes()
     world = capture(2, east=2)
     old = world.job_intents["job"].ranks["east"].placement
     destination = replace(old, cluster_id="west", rank_id="new")
     move = PlanAction("job", ActionType.SWAP, [RankPlanningView(destination)])
     defer = PlanAction("queued", ActionType.DEFER)
-    publish(runner, world, materialize(Plan(2, [move, defer]), world))
-    source_ranks = read_plan(tmp_path, "east")["spec"]["ranks"]
-    assert [r["rank-id"] for r in source_ranks] == ["east"]
-    # No local source file: the reported overlap must not become a second traffic target.
-    (tmp_path / "east/plan.yaml").unlink()
-    for tick, revision in [(3, 2), (4, 2), (5, 4), (6, 4)]:
-        world = capture(
-            tick, east=tick, revision=revision, west_revision=tick - 1, destination=destination
-        )
-        assert ("east" in world.uncertain_clusters) == (revision < tick - 1)
-        keep = materialize(Plan(tick, [PlanAction("job", ActionType.KEEP), defer]), world)
-        assert keep.target["job"] == (destination,)
-        if tick in (4, 5):
-            runner.confirm_routing("job", tick - 1, {"new": 1.0}, drained_rank_ids={"east"})
-        publish(runner, world, keep)
-        source = read_plan(tmp_path, "east")["spec"]
-        assert source["plan-id"] == read_plan(tmp_path, "west")["spec"]["plan-id"] == tick
-        assert source["ranks"] == (source_ranks if tick < 5 else [])
+    plan = materialize(Plan(2, [move, defer]), world)
+    publish(runner, world, plan)
+    with pool.connection() as conn:
+        rows = conn.execute("SELECT job_id, rank_id FROM plan_rank WHERE tick=2").fetchall()
+        assert rows == [{"job_id": "job", "rank_id": "new"}]
+    assert read_plan(tmp_path, "east")["spec"]["ranks"] == []
+    assert read_plan(tmp_path, "west") == plan.cluster_plans["west"]
+
+    # A historical placement with positive bounds is unexpected even at the correct tick.
+    east_path.write_bytes(previous)
+    stub = runner.resource_map._resource_map_stub
+    runner.resource_map = ResourceMapManager(resource_map_stub=stub, pool=pool)
+    world = capture(3, east=3, revision=2, west_revision=2, destination=destination)
+    assert set(world.uncertain_clusters) == {"east"}
+    keep = materialize(Plan(3, [PlanAction("job", ActionType.KEEP), defer]), world)
+    assert keep.target["job"] == (destination,)
+    publish(runner, world, keep)
+    assert read_plan(tmp_path, "east")["spec"] == {"cluster-id": "east", "plan-id": 3, "ranks": []}
+
+    def drain(state):
+        state.min_chains = state.max_chains = 0
+
+    world = capture(4, east=4, revision=3, west_revision=3, destination=destination, change=drain)
+    assert not world.uncertain_clusters
+    assert set(world.job_intents["job"].ranks) == {"new"}
+    east = next(t for t in world.resources_summary().values() if t["cluster_id"] == "east")
+    assert east["total"] - east["free"] == 1
 
 
 def test_repeated_report_stays_schedulable_without_aging_startup(runner, pool):

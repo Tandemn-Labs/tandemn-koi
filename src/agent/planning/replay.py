@@ -66,10 +66,6 @@ def _snapshot(record):
             ranks,
             replacement_reason_by_rank=view.get("replacement_reason_by_rank", {}),
             held=view.get("held", False),
-            migration_sources={
-                rid: Placement.from_dict(p, job_kind=job["kind"])
-                for rid, p in view.get("migration_sources", {}).items()
-            },
         )
     return GlobalPlanningSnapshot(
         record["tick"],

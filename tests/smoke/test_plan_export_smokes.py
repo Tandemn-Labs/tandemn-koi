@@ -261,40 +261,25 @@ def test_never_submitted_proposal_does_not_consume_capacity_in_the_next_export(t
         assert not runner._deployment_ledger
 
 
-def test_migration_holds_source_until_ready_routed_and_drained(tmp_path, runner):
+def test_swap_publishes_exact_target_even_with_previous_source_yaml(tmp_path, runner):
     rm = inventory(("east", "west"))
     observe(rm, "chat", rank(cluster="east", node="p5", rank_id="old"))
     world = fleet({"chat": {}}, rm)
+    keep = PlanAction("chat", ActionType.KEEP)
+    publish(runner, world, materialize(Plan(7, [keep]), world))
+    assert read_plan(tmp_path, "east")["spec"]["ranks"][0]["rank-id"] == "old"
+
+    world = replace(world, tick=8)
     current = world.job_intents["chat"].ranks["old"]
     replacement = replace(current.placement, cluster_id="west", rank_id="new")
     move = PlanAction("chat", ActionType.SWAP, [RankPlanningView(replacement)])
-    decision = materialize(Plan(7, [move]), world)
-    assert decision.cluster_plans["east"]["spec"]["ranks"] == []
+    decision = materialize(Plan(8, [move]), world)
+    expected = deepcopy(decision.cluster_plans)
+    assert expected["east"]["spec"]["ranks"] == []
+    assert [r["rank-id"] for r in expected["west"]["spec"]["ranks"]] == ["new"]
     publish(runner, world, decision)
-    assert read_plan(tmp_path, "east")["spec"]["ranks"][0]["rank-id"] == "old"
-    assert read_plan(tmp_path, "west") == decision.cluster_plans["west"]
-    assert decision.cluster_plans["east"]["spec"]["ranks"] == []
-
-    rm = inventory(("east", "west"))
-    observe(rm, "chat", rank(cluster="west", node="p5", rank_id="new"), chains=0)
-    cold = replace(fleet({"chat": {}}, rm), tick=8)
-    keep = [PlanAction("chat", ActionType.KEEP)]
-    runner.confirm_routing("chat", 7, {"new": 1.0}, drained_rank_ids={"old"})
-    publish(runner, cold, materialize(Plan(8, keep), cold))
-    assert read_plan(tmp_path, "east")["spec"]["ranks"]
-    assert read_plan(tmp_path, "east")["spec"]["plan-id"] == 8
-    rm = inventory(("east", "west"))
-    observe(rm, "chat", rank(cluster="west", node="p5", rank_id="new"))
-    ready = replace(fleet({"chat": {}}, rm), tick=9)
-    runner.confirm_routing("chat", 8, {"new": 1.0})
-    publish(runner, ready, materialize(Plan(9, keep), ready))
-    assert read_plan(tmp_path, "east")["spec"]["ranks"]
-    assert read_plan(tmp_path, "east")["spec"]["plan-id"] == 9
-    runner.confirm_routing("chat", 9, {"new": 1.0}, drained_rank_ids={"old"})
-    final = replace(ready, tick=10)
-    publish(runner, final, materialize(Plan(10, keep), final))
-    assert read_plan(tmp_path, "east")["spec"] == {"cluster-id": "east", "plan-id": 10, "ranks": []}
-    assert read_plan(tmp_path, "west")["spec"]["ranks"][0]["rank-id"] == "new"
+    assert decision.cluster_plans == expected
+    assert {cid: read_plan(tmp_path, cid) for cid in expected} == expected
 
 
 def test_completion_and_idle_plans_advance_but_missing_cluster_is_untouched(tmp_path, runner):
@@ -333,7 +318,7 @@ def test_missing_engine_and_fallback_do_not_publish_destructive_updates(tmp_path
     broken = deepcopy(first)
     broken.cluster_plans["c"]["spec"]["ranks"].clear()
     with pytest.raises(ValueError, match="cluster plans"):
-        export_cluster_plans(broken, world, tmp_path, {})
+        export_cluster_plans(broken, world, tmp_path)
 
 
 def test_partial_receipts_feed_only_the_confirmed_ranks(runner):
@@ -382,7 +367,7 @@ def test_scoped_receipts_for_split_job_do_not_cross_ranks_or_revisions(runner):
     assert runner._observed_swap_rate(TickContext(8)) is None
 
 
-def test_share_only_update_needs_matching_route_and_observed_weights(runner):
+def test_share_only_update_does_not_change_operator_execution(runner):
     world = split_world(1)
     ranks = world.job_intents["chat"].ranks
     shares = {"east": 0.2, "west": 0.8}
@@ -391,12 +376,10 @@ def test_share_only_update_needs_matching_route_and_observed_weights(runner):
         for r, w in shares.items()
     ]
     plan = materialize(Plan(7, [PlanAction("chat", ActionType.SWAP, desired)]), world)
+    keep = materialize(Plan(7, [PlanAction("chat", ActionType.KEEP)]), world)
+    assert plan.target != keep.target
+    assert plan.cluster_plans == keep.cluster_plans
     runner._submit_plan = Mock(return_value=[{"status": "accepted"}])
     publish(runner, world, plan)
     next_tick = TickContext(8, cluster_snapshot=replace(world, tick=8))
-    assert runner._reconcile_deployments(next_tick)[0]["status"] == "deployment_pending"
-    runner.confirm_routing("chat", 7, shares)
-    assert runner._reconcile_deployments(next_tick)[0]["status"] == "deployment_pending"
-    for rid, weight in shares.items():
-        ranks[rid].placement = replace(ranks[rid].placement, rank_traffic_share=weight)
     assert runner._reconcile_deployments(next_tick)[0]["status"] == "active"
