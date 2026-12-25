@@ -144,8 +144,6 @@ class ToolRegistry:
             return solver.incumbent or solver.baseline
         if ref == "baseline":
             return solver.baseline
-        if ref in solver.destinations:
-            return solver.destinations[ref]
         return solver.plans[ref]
 
     def _summary(self, plan):
@@ -157,10 +155,7 @@ class ToolRegistry:
             "choices": {j: r for j, r in plan.choices.items() if j in self.scope},
             "exposure": plan.exposure,
             "violations": plan.violations,
-            "view": "destination" if plan.ref in self.session.solver.destinations else "reachable",
-            "eligible": not plan.violations
-            and plan.ref not in self.session.solver.excluded
-            and plan.ref not in self.session.solver.destinations,
+            "eligible": not plan.violations and plan.ref not in self.session.solver.excluded,
         }
 
     def dispatch(self, name, arguments):
@@ -281,10 +276,7 @@ class ToolRegistry:
                     }
                 )
         elif subject == "resources":
-            rows = [
-                {**r, "key": key, "overlap_free_per_node": s.transitions.free[key]}
-                for key, r in s.transitions.resources.items()
-            ]
+            rows = [{**r, "key": key} for key, r in s.transitions.resources.items()]
         elif subject == "drafts" or subject in s.drafts:
             refs = s.drafts if subject == "drafts" else self._drafts([subject])
             rows = []
@@ -318,10 +310,6 @@ class ToolRegistry:
             rows = [
                 self._summary(p) for p in sorted(s.solver.plans.values(), key=lambda p: p.order)
             ]
-        elif subject == "destinations":
-            rows = [self._summary(p) for p in s.solver.destinations.values()]
-        elif subject == "releases" and self.root:
-            rows = list(s.release_cases)
         elif subject == "hypotheses":
             rows = [h for h in s.hypotheses.values() if h["job_id"] in self.scope]
         else:
@@ -664,8 +652,6 @@ class ToolRegistry:
         _limit(top)
         s = self.session
         base = self._plan(base_plan)
-        if base.ref in s.solver.destinations:
-            raise ValueError("a destination is not a reachable base")
         missing: dict[str, None] = {}
         for edit in assignments:
             for job, ref in self._edit(edit).items():
@@ -699,7 +685,7 @@ class ToolRegistry:
             "failed_options": failures,
         }
 
-    def optimize_cluster(self, force=None, forbid=None, reserves=None, seconds=2, view="reachable"):
+    def optimize_cluster(self, force=None, forbid=None, reserves=None, seconds=2):
         """Solve a restricted menu. Force maps jobs to options; forbid lists options; reserves maps target keys to GPUs."""
         force = dict(self._edit(force or {}))
         if not self.root:
@@ -709,14 +695,11 @@ class ToolRegistry:
                 self._jobs([self.session.solver.options[ref].action.job_id])
         if not 0 < seconds <= 10:
             raise ValueError("seconds must be in (0, 10]")
-        if view not in {"reachable", "destination"}:
-            raise ValueError("view must be reachable or destination")
         return self.session.optimize(
             seconds=seconds,
             force=force,
             forbid=forbid or [],
             reserves=reserves,
-            destination=view == "destination",
         )
 
     def explore_neighborhood(self, jobs, base_plan="best", strategies=None, allowance=12):

@@ -376,7 +376,7 @@ def test_ready_loss_accumulates_across_changes_and_ignores_reserved_chains():
     assert "unknown" in unknown.change(changes[0]).violations[0]
 
 
-def test_no_phantom_release_even_when_destination_packs(session_factory):
+def test_receiver_needs_a_selected_shrink_in_the_same_assignment(session_factory):
     rm = resource_map(width=4, count=1)
     observe(rm, "giver", rank(maximum=4, rank_id="old"))
     snap = snapshot({"giver": {}, "receiver": {}}, rm=rm)
@@ -389,9 +389,11 @@ def test_no_phantom_release_even_when_destination_packs(session_factory):
     assert session.validator.val_plan(
         solver.proposal(choices), snap, session.inputs.slow_state
     ).feasible
-    assert any("unconfirmed releases" in v for v in solver.verify(choices).violations)
-    assert not session.optimize(force=choices)["plans"]
-    assert solver.incumbent == solver.baseline
+    assert not solver.verify(choices).violations
+    assert session.optimize(force=choices)["plans"]
+    assert not session.optimize(force={"giver": solver.base["giver"], "receiver": place})["plans"]
+    checked, _ = solver.score_batch([choices], solver.baseline.ref, session.search_deadline)
+    assert checked[0].choices == choices and not checked[0].violations
 
 
 def pending_launch(width):
@@ -419,14 +421,21 @@ def test_unbound_rank_with_no_pods_blocks_new_allocation(session_factory):
     assert plan.action_for("new").type == ActionType.DEFER
     ref = session.propose("new", [{"target": TARGET}], "agent")[0]
     session.evaluate([ref])
-    assert not session.optimize(destination=True, force={"new": ref})["plans"]
+    assert not session.optimize(force={"new": ref})["plans"]
 
 
-def test_s6_blocks_failed_planning_but_exports_schema_valid_batch_intent(session_factory, tmp_path):
+def test_existing_capacity_deficit_allows_keep_but_no_new_admission(session_factory):
     snap = pending_launch(width=1)
     session = session_factory(snap)
-    assert session.decision() is None
-    assert session.solver.baseline.violations
+    session.advance(["new"], 3)
+    plan = session.decision()
+    assert plan.action_for("inflight").type == ActionType.KEEP
+    assert plan.action_for("new").type == ActionType.DEFER
+    assert plan.diagnostics["commitment_deficits"]
+
+
+def test_s6_blocks_failed_planning_but_exports_schema_valid_batch_intent(tmp_path):
+    snap = pending_launch(width=1)
     fsm = TickRunner.__new__(TickRunner)
     fsm.trace = None
     fsm._submit_plan = Mock(side_effect=AssertionError("submission should not be called"))

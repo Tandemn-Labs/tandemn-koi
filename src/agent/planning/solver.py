@@ -3,7 +3,7 @@
 import math
 import time
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -12,8 +12,7 @@ from src.agent.planning.decision import complete_target
 from src.agent.planning.scoring import score_plan
 from src.agent.planning.session import fingerprint
 from src.agent.planning.transitions import Change
-from src.core.models import ActionType, Plan, PlanAction
-from src.system.infra.resource_map import current_ranks
+from src.core.models import ActionType, Plan, PlanAction, target_key
 
 
 @dataclass(frozen=True)
@@ -65,7 +64,6 @@ class FleetSolver:
         self.by_identity: dict[str, Option] = {}
         self.menu: dict[str, list[str]] = {j: [] for j in self.jobs}
         self.plans: dict[str, Assignment] = {}
-        self.destinations: dict[str, Assignment] = {}
         self.by_choices: dict[tuple, str] = {}
         self.excluded: set[str] = set()
         self.incumbent: Assignment | None = None
@@ -114,37 +112,27 @@ class FleetSolver:
     def proposal(self, choices) -> Plan:
         return Plan(self.snapshot.tick, [self.options[choices[jid]].action for jid in self.jobs])
 
-    def verify(self, choices: dict[str, str], *, destination=False) -> Assignment:
+    def verify(self, choices: dict[str, str]) -> Assignment:
         choices = {j: self.options[r].ref if r in self.options else r for j, r in choices.items()}
         if set(choices) != set(self.jobs) or any(choices[j] not in self.menu[j] for j in self.jobs):
             raise ValueError("assignment must use one evaluated option per job")
         key = tuple(choices[j] for j in self.jobs)
-        if not destination and key in self.by_choices:
+        if key in self.by_choices:
             return self.plans[self.by_choices[key]]
         options = [self.options[r] for r in key]
         plan = self.proposal(choices)
         # C5 below checks the destination, including TDCP's pending reservations.
-        exposure: dict[str, float] = {}
-        violations: list[str] = []
-        if not destination:
-            exposure, violations = self.transitions.verify(o.change for o in options)
+        exposure, violations = self.transitions.verify(o.change for o in options)
         try:
             complete_target(plan, self.snapshot)
         except ValueError as exc:
             violations.append(str(exc))
-        policy = self.inputs.slow_state
-        if destination:
-            policy = replace(policy, B_t=len(self.jobs))
         result = self.validator.val_plan(
-            plan=plan, cluster_snapshot=self.snapshot, slow_state=policy
+            plan=plan, cluster_snapshot=self.snapshot, slow_state=self.inputs.slow_state
         )
         if not result.feasible:
             violations.extend(result.violations or ["validator rejected assignment"])
-        ref = (
-            f"{self.snapshot.tick}:future{len(self.destinations)}"
-            if destination
-            else f"{self.snapshot.tick}:p{len(self.plans)}"
-        )
+        ref = f"{self.snapshot.tick}:p{len(self.plans)}"
         assignment = Assignment(
             ref,
             dict(zip(self.jobs, key, strict=True)),
@@ -155,9 +143,6 @@ class FleetSolver:
             violations,
             tuple(o.identity for o in options),
         )
-        if destination:
-            self.destinations[ref] = assignment
-            return assignment
         self.by_choices[key] = ref
         self.plans[ref] = assignment
         if not violations and (self.incumbent is None or assignment.order < self.incumbent.order):
@@ -177,15 +162,10 @@ class FleetSolver:
         if not self.incumbent:
             return
         choices = {**self.incumbent.choices, **(fixed or {})}
-        pods: dict[str, list[int]] = defaultdict(list)
-        for ref in choices.values():
-            for key, widths in self.options[ref].change.pods.items():
-                pods[key].extend(widths)
-        free = dict(self.transitions.free)
-        try:
-            free.update(self.resource_map.pack_pods(pods, free))
-        except ValueError:
+        inventory = self.resource_map.simulate_plan_resources(self.proposal(choices), self.snapshot)
+        if not inventory.feasible:
             return
+        free = inventory.remaining
         candidates = [self.options[r] for r in refs if r in self.options]
         for option in sorted(candidates, key=lambda o: (-o.gain, o.identity)):
             jid = option.action.job_id
@@ -215,9 +195,10 @@ class FleetSolver:
             [sum(sum(w) for w in o.change.pods.values()) for o in self.options.values()]
         )
         constraints = []
-        for target in {t for o in self.options.values() for t in o.change.pods}:
-            free = self.transitions.free[target]
-            widths = [o.change.pods.get(target, ()) for o in self.options.values()]
+        free_by_target, demands = self._destination_inventory(self.options.values())
+        for target in {t for pods in demands.values() for t in pods}:
+            free = free_by_target[target]
+            widths = [demands[o.ref].get(target, ()) for o in self.options.values()]
             for k in {1, *(w for row in widths for w in row)}:
                 needs = np.array([sum(w // k for w in row) for row in widths])
                 constraints.append((needs, sum(n // k for n in free)))
@@ -279,24 +260,35 @@ class FleetSolver:
         return checked, scored
 
     def _destination_inventory(self, options):
-        """Only remove movable jobs in the counterfactual. Keep all external commitments."""
-        movable = {o.action.job_id for o in options if o.action.type == ActionType.SWAP}
-        inventory = self.resource_map.planning_capacity(self.snapshot, released=movable)
-        if not inventory.feasible:
-            raise ValueError(inventory.violations[0]["message"])
+        """Charge each movable job's full KEEP or SWAP exactly once. C5 checks actual nodes."""
+        movable = {
+            o.action.job_id
+            for o in options
+            if o.action.type == ActionType.SWAP and not o.change.violations
+        }
+        if not movable:
+            return self.transitions.free, {o.ref: o.change.pods for o in options}
+        inventory = self.resource_map.planning_capacity(
+            self.snapshot, replacements={jid: {} for jid in movable}
+        )
+        deficits = {target_key(tuple(v["target"])) for v in self.transitions.commitment_deficits}
         demands = {}
         for o in options:
             jid = o.action.job_id
             if jid not in movable:
                 demands[o.ref] = o.change.pods
                 continue
-            ranks = o.action.ladder or current_ranks(self.snapshot.job_intents[jid])
-            demands[o.ref] = self.resource_map.pod_demands(r.placement for r in ranks)
+            ranks = o.action.ladder or self.snapshot.job_intents[jid].ranks.values()
+            # An existing shortage must not make KEEP infeasible for the whole fleet.
+            demands[o.ref] = self.resource_map.pod_demands(
+                r.placement
+                for r in ranks
+                if o.action.type != ActionType.KEEP
+                or (r.resource_state is not None and target_key(r.placement) not in deficits)
+            )
         return inventory.remaining, demands
 
-    def solve(
-        self, deadline, *, force=None, forbid=(), reserves=None, finalists=2, destination=False
-    ):
+    def solve(self, deadline, *, force=None, forbid=(), reserves=None, finalists=2):
         """One binary per option, one equality per job. Cut failed packings and retry."""
         if time.monotonic() >= deadline:
             return {"status": "deadline", "plans": []}
@@ -326,11 +318,7 @@ class FleetSolver:
         if not options:
             return {"status": "empty", "plans": [self.baseline.ref]}
         indexes = {o.ref: i for i, o in enumerate(options)}
-        if destination:
-            free_by_target, demands = self._destination_inventory(options)
-        else:
-            free_by_target = self.transitions.free
-            demands = {o.ref: o.change.pods for o in options}
+        free_by_target, demands = self._destination_inventory(options)
         by_job: dict[str, dict] = defaultdict(dict)
         by_target: dict[str, dict] = defaultdict(dict)
         by_group: dict[str, dict] = defaultdict(dict)
@@ -341,10 +329,9 @@ class FleetSolver:
                 swaps[i] = 1
             for target, widths in demands[option.ref].items():
                 by_target[target][i] = widths
-            if not destination:
-                for group, loss in option.change.lost.items():
-                    if loss > 0:
-                        by_group[group][i] = loss
+            for group, loss in option.change.lost.items():
+                if loss > 0:
+                    by_group[group][i] = loss
         rows = []
         cols = []
         values = []
@@ -361,8 +348,7 @@ class FleetSolver:
         for jobs in by_job.values():
             constraint(jobs, 1, 1)
         peak_column = len(options)
-        if not destination:
-            constraint(swaps, self.inputs.slow_state.B_t)
+        constraint(swaps, self.inputs.slow_state.B_t)
         for group, coefficients in by_group.items():
             constraint(coefficients, self.transitions.allowance(group))
             constraint({**coefficients, peak_column: -self.transitions.capacity[group]}, 0)
@@ -383,9 +369,8 @@ class FleetSolver:
             if all(ref in indexes for ref in choices.values()):
                 constraint({indexes[r]: 1 for r in choices.values()}, len(choices) - 1)
 
-        if not destination:
-            for ref in sorted(self.excluded):
-                cut(self.plans[ref].choices)
+        for ref in sorted(self.excluded):
+            cut(self.plans[ref].choices)
         found: list[str] = []
         rejected: list[str] = []
         bound = None
@@ -442,19 +427,17 @@ class FleetSolver:
             }
             if len(choices) != len(self.jobs):
                 break
-            proposal = self.verify(choices, destination=destination)
+            proposal = self.verify(choices)
             cut(choices)
             if proposal.violations or proposal.ref in self.excluded:
                 rejected.append(proposal.ref)
             else:
                 found.append(proposal.ref)
                 status = "verified" if result.success else "time_limited"
-        archive = self.destinations if destination else self.plans
-        found.sort(key=lambda r: archive[r].order)
+        found.sort(key=lambda r: self.plans[r].order)
         return {
             "status": status,
             "plans": found,
             "rejected": rejected,
             "menu_upper_bound": bound,
-            "view": "destination" if destination else "reachable",
         }

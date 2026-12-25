@@ -409,7 +409,7 @@ def test_stress_veto_preserves_the_best_remaining_score_and_replays_from_sorted_
             replay_selection(s.inputs, s.transitions, s.validator, events, s.revision)
 
 
-def test_destination_release_cannot_be_spent_or_double_sold():
+def test_fleet_can_reassign_released_capacity_without_double_selling_it():
     rm = inventory(nodes=1)
     observe(rm, "donor", rank(node="p5", maximum=8, rank_id="d"), chains=1, bound=1)
     world = fleet(
@@ -422,11 +422,9 @@ def test_destination_release_cannot_be_spent_or_double_sold():
     )
     world.job_intents["donor"].ranks["d"].planning.predicted_y = {TPS: 4000}
     _, _, plan = run(world)
-    assert plan.action_for("donor").type == ActionType.KEEP
-    assert set(plan.deferred) == {"first", "second"}
-    case = plan.diagnostics["releases"][0]
-    assert case["beneficiaries"] == ["first"]
-    assert case["current_gain"] < 0 < case["conditional_next_gain"]
+    assert plan.action_for("donor").type == ActionType.SWAP
+    assert plan.action_for("first").type == ActionType.PLACE
+    assert sum(p.total_gpus() for ranks in plan.target.values() for p in ranks) <= 8
 
 
 def test_scoped_programmatic_investigation_and_read_only_generated_strategy():
