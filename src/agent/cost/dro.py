@@ -85,8 +85,7 @@ class DRO:
                     approximation tight for near-symmetric distributions.
         Usage:      Surrogate-stack post-process: after compose_prediction
                     returns y_hat, this attaches per-objective uncertainty
-                    bands. Consumed by Validator.check_C3 (SLO chance) and
-                    SwitchCost.c_risk.
+                    bands for planning and finalist comparisons.
         Inputs:
             pred_y           : objective -> y_hat_j  (point prediction from surrogate)
             residual_history : optional override (objective -> np.ndarray).
@@ -362,7 +361,7 @@ class DRO:
                         Pr_DRO[g > 0] <= Pr_{P_hat_t}[g > 0] + epsilon * Lip(g) / sigma
                     Plus aggregate "_any_violated" via the union bound:
                         min(1, sum_j p_j)
-        Usage:      Agent scoring and SwitchCost risk computation. MVP does
+        Usage:      Agent scoring. MVP does
                     not use DRO as a hard validator gate. Caller passes per-objective SLO
                     thresholds and gets back DRO-bounded violation probs.
         Inputs:
