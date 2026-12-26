@@ -58,9 +58,7 @@ DRO_TARGET_COVERAGE = 0.90  # dro_target_coverage, range [0.85, 0.95]
 ETA_EPSILON_DRO = 0.05  # eta_epsilon_DRO, range [0.02, 0.10]
 
 # SwitchCost
-TAU_AB_HOURS = 1 / 12  # tau_ab, canary test duration = 5 min, range [3 min, 15 min]
 KILL_COST_DEFAULT = 0.02  # kill_cost_default ($), range [$0.01, $0.10]
-LAMBDA_RISK = 50.0  # lambda_risk ($), range [$10, $200]
 
 # SlowLoop
 ETA_W = 0.10  # eta_w, Tchebycheff weights EMA, range [0.05, 0.20]

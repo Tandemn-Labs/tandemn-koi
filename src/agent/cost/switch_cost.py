@@ -19,6 +19,17 @@ class SwitchCostBundle:
         return {"c_coldstart": self.c_coldstart, "c_kill": self.c_kill, "total": self.total}
 
 
+# TODO (hetarth): In the next version we need switching cost to be more apt.
+# right now it is very NAIVE. We need it to also account for
+# - Storage bandwidth.
+# - Model caching.
+# - GPU count.
+# - TP and PP topology.
+# - Network transfers.
+# - Actual initialization duration.
+# or whatever is apt for cold start situations.
+
+
 def compute_delta_L_plus(old: RankPlanningView | None, new: Placement) -> int:
     """Dynamo starts new ranks at their minimum. A higher ceiling only reserves space."""
     if old is None:
