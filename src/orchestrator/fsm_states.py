@@ -385,7 +385,9 @@ class TickRunner:
     # ------------------------------------------------------------------
     # S0 - S6
     # ------------------------------------------------------------------
-
+    # TODO (hetarth) - revisit this memory ledger in downstream updates.
+    # it does not make sense to have anything deployment / system critical in
+    # a cached state for restart survivability.
     def S0(self, ctx: TickContext) -> FSMState:
         """Assign the telemetry window and freeze the snapshot for all later states."""
         if self._pool is not None:
@@ -396,10 +398,22 @@ class TickRunner:
         ctx.cluster_snapshot = self.resource_map.snapshot_resource_state(ctx.tick)
         for job_id, job in ctx.cluster_snapshot.job_intents.items():
             for rank_id, entry in job.ranks.items():
-                if entry.resource_state is None:
+                if job.held or entry.resource_state is None:
                     continue
                 cached = self._prediction_ledger.get((job_id, rank_id))
-                if cached and (cached.planning.prediction_lineage or {}).get(
+                if cached is None or cached.placement != entry.placement:
+                    continue
+                runtime = entry.resource_state.runtime
+                if any(
+                    actual and expected and actual != expected
+                    for actual, expected in (
+                        (runtime.engine, entry.placement.engine_name),
+                        (runtime.engine_version, entry.placement.engine_version),
+                        (runtime.framework, entry.placement.inference_framework),
+                    )
+                ):
+                    continue
+                if (cached.planning.prediction_lineage or {}).get(
                     "x_features"
                 ) == build_deployment_x(
                     assemble_deployment_x(
@@ -1038,7 +1052,7 @@ class TickRunner:
         return FSMState.S6_DEPLOY
 
     def S6(self, ctx: TickContext) -> FSMState:
-        """Publishing YAML creates no deployment or learning feedback."""
+        """Keep forecasts with committed intent. Only observations establish execution."""
         plan = ctx.validated_plan
         if not ctx.planning_failure and plan is not None:
             if isinstance(plan, FleetPlan) and plan.operator_blockers:
@@ -1048,6 +1062,7 @@ class TickRunner:
                     raise ValueError("cannot publish a plan from a different tick")
                 if isinstance(plan, FleetPlan) and getattr(self, "_pool", None):
                     store_placement_intent(self._pool, plan)
+                    self._record_prediction_ledger(ctx)
                 acks = self._submit_plan(plan, ctx=ctx)
                 if acks is not None:
                     self._process_receipts(ctx, acks)
@@ -1075,9 +1090,9 @@ class TickRunner:
             return
         attempts = self._record_deployment_requests(ctx)
         accepted = self._record_deployment_acks(attempts, ctx.deploy_acks, ctx.tick)
+        self._record_prediction_ledger(ctx, accepted)
         if not accepted and any(ack["status"] in _REJECTED for ack in ctx.deploy_acks):
             raise RuntimeError("plan submission rejected")
-        self._record_prediction_ledger(ctx, accepted)
         confirmed = {
             jid
             for jid, _ in attempts
@@ -1170,7 +1185,10 @@ class TickRunner:
             active_shapes[jid] = {}
             for entry in view.active_ranks():
                 rank = entry.placement
-                if ready_chains(entry) < rank.min_chains:
+                if (
+                    entry.resource_state.status.phase != resource_map_pb2.WORKLOAD_PHASE_RUNNING
+                    or ready_chains(entry) < rank.min_chains
+                ):
                     continue
                 rank_id = rank.rank_id
                 if rank_id:
@@ -1430,12 +1448,27 @@ class TickRunner:
             for rank_id in expected_ids
         )
 
-    def _record_prediction_ledger(self, ctx: TickContext, accepted: set[RankKey]) -> None:
+    def _record_prediction_ledger(
+        self, ctx: TickContext, accepted: set[RankKey] | None = None
+    ) -> None:
+        """Retain KEEP forecasts across delayed reports; forget superseded or rejected ranks."""
+        if isinstance(ctx.validated_plan, FleetPlan):
+            target = ctx.validated_plan.target
+            self._prediction_ledger = {
+                (jid, p.rank_id): self._prediction_ledger[jid, p.rank_id]
+                for jid, ranks in target.items()
+                for p in ranks
+                if p.rank_id and (jid, p.rank_id) in self._prediction_ledger
+            }
         for action in getattr(ctx.validated_plan, "actions", []) or []:
             for rank in action.ladder or []:
-                if (action.job_id, rank.placement.rank_id) not in accepted:
+                if not rank.placement.rank_id:
                     continue
-                self._prediction_ledger[(action.job_id, rank.placement.rank_id)] = RankPlanningView(
+                key = action.job_id, rank.placement.rank_id
+                if accepted is not None and key not in accepted:
+                    self._prediction_ledger.pop(key, None)
+                    continue
+                self._prediction_ledger[key] = RankPlanningView(
                     placement=copy.deepcopy(rank.placement),
                     planning=copy.deepcopy(
                         replace(
