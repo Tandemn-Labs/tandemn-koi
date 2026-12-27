@@ -8,12 +8,12 @@ import math
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from src.agent.cost.switch_cost import ChainEntry, compute_switch_cost
+from src.agent.cost.switch_cost import compute_switch_cost
 from src.agent.exploration import eig
 from src.agent.prediction.tchebycheff import compute_tchebycheff
 from src.config.hyperparameters import GAMMA_SLO, SIZING_HEADROOM_FACTOR
-from src.core.models import ActionType, target_key
-from src.system.infra.resource_map import current_ranks, placement_environment
+from src.core.models import ActionType
+from src.system.infra.resource_map import placement_environment
 
 TPS = "throughput_token_per_sec"
 LATENCY = ("p99_ttft_ms", "p99_tpot_ms")
@@ -36,13 +36,14 @@ def priority(job: dict) -> float:
 @dataclass(frozen=True)
 class Demand:
     offered: float
+    protected: float
     sizing: float
     basis: str
     deadline_seconds: float | None = None
 
 
 def demand(job: dict) -> Demand:
-    """Separate useful work from the reserve requested for sizing."""
+    """Separate expected work, transition demand and long-term sizing reserve."""
     seconds = None
     if job["kind"] == "batch":
         # TODO: use remaining_tokens and remaining_seconds together once the batch
@@ -51,6 +52,7 @@ def demand(job: dict) -> Demand:
         if seconds <= 0:
             raise ValueError("batch deadline duration must be positive")
         offered = float(job.get("total_token_budget") or 0) / seconds
+        protected = offered
         basis = "static_batch"
     else:
         length = float(job.get("osl_token_avg") or 0)
@@ -68,10 +70,15 @@ def demand(job: dict) -> Demand:
             )
             basis = "concurrency_at_slo"
         offered = rate * length
+        # A declared peak is a window-independent proxy. Backlogged output is a demand floor.
+        protected = offered * max(1.0, float(job.get("peak_to_mean_ratio") or 1))
+        observed = (job.get("health") or {}).get("observed") or {}
+        if (observed.get("depth_req_q") or 0) > 0:
+            protected = max(protected, float(observed.get(TPS) or 0))
     sizing = offered * SIZING_HEADROOM_FACTOR
-    if not (0 < offered <= sizing < math.inf):
+    if not (0 < offered <= sizing < math.inf and offered <= protected < math.inf):
         raise ValueError("missing positive demand or invalid sizing headroom")
-    return Demand(offered, sizing, basis, seconds)
+    return Demand(offered, protected, sizing, basis, seconds)
 
 
 def thresholds(job):
@@ -129,6 +136,7 @@ def account_service(job, placements, ys, weights, *, load_factor=1.0, horizon=30
     return {
         "basis": required.basis,
         "offered_tps": offered,
+        "protected_tps": required.protected,
         "sizing_tps": required.sizing,
         "achieved_tps": min(sized, required.sizing),
         "useful_tps": min(usable, offered),
@@ -196,18 +204,6 @@ def _runtime_config(p, snapshot):
     }
 
 
-def _chains(ranks, snapshot):
-    return [
-        ChainEntry(
-            f"{r.placement.rank_id}:{r.placement.execution_key()}",
-            _runtime_config(r.placement, snapshot),
-            target_key(r.placement),
-            r.placement.max_chains,
-        )
-        for r in ranks
-    ]
-
-
 def _information(inputs, ranks):
     registry = inputs.mechanism_registry
     adapted = [
@@ -215,7 +211,6 @@ def _information(inputs, ranks):
             mechanism_id=r.planning.mechanism_id,
             config=_runtime_config(r.placement, inputs.cluster_snapshot),
             n_replicas=r.placement.max_chains,
-            is_canary=False,
             env=placement_environment(r.placement, inputs.cluster_snapshot),
         )
         for r in ranks
@@ -241,7 +236,7 @@ def _capped(value):
     return BONUS_CAP * value / (value + BONUS_CAP) if value > 0 else 0.0
 
 
-def sigma_terms(inputs, action, service):
+def sigma_terms(inputs, action, service, change):
     """One-job sigma delta against KEEP/DEFER, computed without querying any live service."""
     snapshot = inputs.cluster_snapshot
     jid = action.job_id
@@ -257,15 +252,11 @@ def sigma_terms(inputs, action, service):
         y[TPS] = action.achieved_tps
     j = _objective(y, reference, weights)
     information = _information(inputs, action.ladder)
-    prior = current_ranks(view)
+    catalog = snapshot.model_catalogs[job["model_id"]]
     switch = compute_switch_cost(
-        _chains(prior, snapshot),
-        _chains(action.ladder, snapshot),
-        inputs.dro,
-        settings.epsilon_dro,
-        pricing_map=inputs.pricing_map,
-        slo_thresholds=slo,
-        pred_y_new=y,
+        view.ranks,
+        action.ladder,
+        model_size_gb=catalog.get("model_size_gb"),
     )
     risk = float(inputs.dro.dro_chance_constraint(y, slo, settings.epsilon_dro)["_any_violated"])
     cost_ref = settings.z_star_t.get("cost_per_token") or 1e-8
@@ -288,24 +279,37 @@ def sigma_terms(inputs, action, service):
             for k in axes
         )
     )
-    # The old c_risk reuses the steady-state breach probability already charged
-    # by gamma. Keep the original number for replay but charge the risk once.
-    switching = (switch.c_parallel + switch.c_coldstart + switch.c_kill) if prior else 0.0
-    model = (
-        j
-        + max(0.0, bonus - cost)
-        + settings.beta_t * information
-        - GAMMA_SLO * risk
-        - settings.lambda_swit * switching
-    )
+    # Initial admission has a launch cost, but no churn penalty against KEEP.
+    switching = switch.total if action.type == ActionType.SWAP else 0.0
+    steady = j + max(0.0, bonus - cost) + settings.beta_t * information - GAMMA_SLO * risk
+    model = steady - settings.lambda_swit * switching
     keep = _keep(view, reference, weights, penalty) if action.type == ActionType.SWAP else 0.0
     recovery = 0.0
     if not view.replacement_reason_by_rank:
         recovery = penalty * {"critical": 1.0, "degraded": 0.5}.get(
             action.rehabilitation_status, 0.0
         )
-    sigma = model + recovery
-    legacy_sigma = sigma - (settings.lambda_swit * switch.c_risk if prior else 0.0)
+    horizon = service["horizon_seconds"]
+    lost_tps = change.lost_tps
+    delay = 0.0
+    if switch.c_coldstart:
+        warmup = catalog.get("min_chain_warmup_time")
+        if warmup and math.isfinite(warmup) and warmup > 0:
+            delay = min(horizon, warmup)
+        elif lost_tps or change.headroom_risk_tps:
+            delay = horizon
+    # Without a new launch there is no predicted readiness event to end a shortfall.
+    window = delay if switch.c_coldstart else horizon
+    lost_seconds = window * lost_tps / service["protected_tps"]
+    headroom_seconds = window * change.headroom_risk_tps / service["protected_tps"]
+    disruption = penalty * (lost_seconds + headroom_seconds) / horizon
+    # Discount only the upside of a voluntary switch, never its one-time costs.
+    # Recovery must still be worth starting when a failed job takes a full tick to load.
+    delayed_gain = 0.0
+    if action.type == ActionType.SWAP and not view.replacement_reason_by_rank:
+        upside = max(0.0, steady + recovery - keep)
+        delayed_gain = upside * delay / horizon
+    sigma = model + recovery - disruption - delayed_gain
     avoided = penalty * action.served_fraction if action.type == ActionType.PLACE else 0.0
     if action.queue_state == "unstable":
         sigma = -avoided + IDLE_GAIN
@@ -317,6 +321,12 @@ def sigma_terms(inputs, action, service):
         "eig": information,
         "switch_cost_total": switching,
         "switch_components": switch.as_dict(),
+        "warmup_seconds": delay,
+        "lost_service_tps": lost_tps,
+        "lost_service_seconds": lost_seconds,
+        "headroom_risk_seconds": headroom_seconds,
+        "disruption_penalty": disruption,
+        "delayed_gain": delayed_gain,
         "pr_slo_dro": risk,
         "cost_penalty": cost,
         "opt_bonus": bonus,
@@ -325,7 +335,6 @@ def sigma_terms(inputs, action, service):
         "keep_baseline_sigma": keep,
         "swap_gain_over_keep": sigma - keep,
         "model_sigma": model,
-        "legacy_sigma": legacy_sigma,
         "sigma": sigma,
         "avoided_defer": avoided,
         "gain": gain,

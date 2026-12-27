@@ -1,4 +1,4 @@
-"""Rollout policy: lifecycle gates, recovery and simultaneous serving-capacity loss."""
+"""Rollout policy: lifecycle gates, recovery and simultaneous useful service loss."""
 
 import json
 import math
@@ -16,6 +16,14 @@ from src.core.models import (
 from src.system.infra.resource_map import ResourceMapManager, current_ranks
 from src.validation import throughput_met
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2 as rm
+
+# TODO (hetarth) - this is a huge TODO
+# Revisit disruption and exposure calculations once the global
+# router's failover semantics are defined. Currently, Koi assumes that
+# traffic assigned to an unavailable rank cannot automatically be
+# redistributed to other ready ranks, even if they have spare capacity.
+# If redistribution is guaranteed, calculate incremental service loss
+# against aggregate retained capacity and offered demand instead.
 
 
 @dataclass(frozen=True)
@@ -37,6 +45,13 @@ class Change:
     lost: dict[str, float] = field(default_factory=lambda: defaultdict(float))
     violations: list[str] = field(default_factory=list)
     readiness: dict = field(default_factory=dict)
+    before_tps: float = 0.0
+    retained_tps: float = 0.0
+    headroom_risk_tps: float = 0.0
+
+    @property
+    def lost_tps(self) -> float:
+        return max(0.0, self.before_tps - self.retained_tps)
 
 
 def recovery_error(job, action):
@@ -91,9 +106,10 @@ def _ready_chain(chain, stages):
 
 
 def ready_chains(rank) -> int:
-    """Never count a reservation or a partially started chain as serving."""
+    """Each chain is unique. If a partially running rank starts we should be able to
+    truthfully report the running chains."""
     state = rank.resource_state
-    if state is None or state.status.phase != rm.WORKLOAD_PHASE_RUNNING:
+    if state is None:
         return 0
     return sum(_ready_chain(c, rank.placement.pipeline_parallelism) for c in state.chains)
 
@@ -101,9 +117,7 @@ def ready_chains(rank) -> int:
 def unready_reason(rank) -> str | None:
     """Require affirmative RM evidence. A single serving chain rules out blind replacement."""
     state = rank.resource_state
-    if state is None or any(
-        _ready_chain(c, rank.placement.pipeline_parallelism) for c in state.chains
-    ):
+    if state is None or ready_chains(rank):
         return None
     if state.status.phase == rm.WORKLOAD_PHASE_FAILED:
         return "rank_failed"
@@ -153,13 +167,23 @@ class TransitionModel:
         self.commitment_deficits = inventory.violations
         self.resources = snapshot.resources_summary(remaining=self.free)
         self.unavailable: set[str] = set()
-        self.capacity: dict[str, float] = defaultdict(float)
+        self.useful_service: dict[str, float] = defaultdict(float)
+        self.workloads: dict[str, tuple[float, float]] = {}
         self.ranks: dict = {}
         for view in snapshot.active_jobs():
             job = view.job
             jid = job["job_id"]
             if view.held:
                 continue
+            try:
+                protected = demand(job).protected
+            except ValueError:
+                # TODO (hetarth) - - Concurrency-only workload without sufficient
+                # latency objectives also scores as 0. Figure out if this is right behavior.
+                protected = 0.0
+            # Compare requests/s across online jobs with different output lengths, TPS for batch.
+            unit = float(job.get("osl_token_avg") or 0) if job["kind"] == "online" else 1.0
+            self.workloads[jid] = protected, unit
             for rank in current_ranks(view):
                 p = rank.placement
                 if target_key(p) not in self.free:
@@ -168,14 +192,16 @@ class TransitionModel:
                 ready = ready_chains(rank)
                 # The per-rank launch estimate is already aggregated over max_chains.
                 # Idle observed throughput is not an estimate of serving capacity.
+                # TODO (hetarth): document this as it represents adding the band's lower bound
                 lineage = rank.planning.prediction_lineage or {}
                 rate = (lineage.get("decision_y") or rank.planning.predicted_y or {}).get(TPS)
-                unit = job.get("osl_token_avg") if job["kind"] == "online" else 1
-                per_chain = 0.0
-                if rate and unit and float(rate) > 0 and float(unit) > 0:
-                    per_chain = float(rate) / (p.max_chains * float(unit))
-                    if not math.isfinite(per_chain):
-                        per_chain = 0.0
+                per_chain = float(rate or 0) / p.max_chains
+                if not 0 < per_chain < math.inf:
+                    per_chain = 0.0
+                band = (lineage.get("decision_dro_band") or {}).get(TPS) or {}
+                lower = max(0.0, float(band.get("lower", rate) or 0) / p.max_chains)
+                assigned = protected * (p.rank_traffic_share or 0.0)
+                before = min(ready * per_chain, assigned)
                 # TODO: add a service_id group when the service registry supplies
                 # a shared identity. Today's "service" limit covers a priority class.
                 groups = {
@@ -186,16 +212,17 @@ class TransitionModel:
                 zone = getattr(snapshot.get_node_type(*p.target), "zone", None)
                 if zone:
                     groups.add(self._group("domain", job["kind"], p.cluster_id, zone))
-                self.ranks[jid, p.rank_id] = (ready, per_chain, groups)
-                for group in groups:
-                    self.capacity[group] += ready * per_chain
+                self.ranks[jid, p.rank_id] = (ready, per_chain, min(lower, per_chain), groups)
+                if before:
+                    for group in groups:
+                        self.useful_service[group] += before / unit
 
     @staticmethod
     def _group(name, *parts):
         return name + ":" + json.dumps(parts, separators=(",", ":"))
 
     def allowance(self, group: str) -> float:
-        return self.capacity[group] * getattr(self.limits, group.split(":", 1)[0])
+        return self.useful_service[group] * getattr(self.limits, group.split(":", 1)[0])
 
     def change_blocker(self, jid):
         """Lifecycle checks that can rule out a move before buying any forecasts."""
@@ -205,6 +232,14 @@ class TransitionModel:
             return f"{jid}: uncertain cluster requires KEEP"
         if jid in self.unavailable:
             return f"{jid}: committed target absent from the snapshot"
+        # A FAILED rank cannot be retained by the planner. Protect its surviving chains.
+        if any(
+            r.resource_state is not None
+            and r.resource_state.status.phase == rm.WORKLOAD_PHASE_FAILED
+            and ready_chains(r)
+            for r in view.ranks.values()
+        ):
+            return f"{jid}: partially failed rank still has serving chains"
         if job.get("deployment_status") == "deployment_pending":
             return f"{jid}: another deployment is in flight"
         if (
@@ -243,35 +278,6 @@ class TransitionModel:
             return 0
         bound = after.min_chains if after.min_chains < old.min_chains else after.max_chains
         return min(ready, bound)
-
-    def _uncovered_transfer(self, job, current, proposed) -> float:
-        """Fraction of rerouted traffic without a ready receiver at the new load."""
-        increases = uncovered = 0.0
-        # Online per-chain capacity is in requests/s; batch is already in tokens/s.
-        unit = job.get("osl_token_avg") if job["kind"] == "online" else 1
-        for rid, placement in proposed.items():
-            before = current[rid].placement if rid in current else None
-            old_share = (before.rank_traffic_share or 0) if before else 0
-            new_share = placement.rank_traffic_share or 0
-            increase = new_share - old_share
-            if increase <= 0:
-                continue
-            increases += increase
-            if before is None:
-                # A new rank is a destination, not evidence of available service.
-                uncovered += increase
-                continue
-            ready, per_chain, _ = self.ranks[job["job_id"], rid]
-            retained = self._retained_chains(before, placement, ready)
-            try:
-                capacity_share = retained * per_chain * float(unit or 0) / demand(job).offered
-            except ValueError:
-                capacity_share = 0.0
-            # Count only the new shortfall, not an existing deficit, against this change.
-            uncovered += min(increase, max(0.0, new_share - capacity_share))
-        # Apply the uncovered fraction once, on the ranks traffic leaves, so
-        # the loss is charged to their original service and failure domains.
-        return uncovered / increases if increases else 0.0
 
     def change(self, action: PlanAction) -> Change:
         """Estimate service lost while the replacement starts."""
@@ -317,39 +323,74 @@ class TransitionModel:
                 delta.violations.append(f"{jid}: proactive change misses a declared latency target")
             if job["kind"] == "batch" and action.target_tps and not action.meets_target:
                 delta.violations.append(f"{jid}: cannot establish batch deadline coverage")
-            uncovered = self._uncovered_transfer(job, current, proposed)
+            protected, unit = self.workloads.get(jid, (0.0, 1.0))
+            shortfalls = []
+            transfers = []
+            lower_before = lower_kept = 0.0
             for rid, old in current.items():
                 if old.resource_state is None:
                     delta.violations.append(f"{jid}/{rid}: no observation for committed rank")
                     continue
-                ready, per_chain, groups = self.ranks[jid, rid]
+                ready, per_chain, lower, groups = self.ranks[jid, rid]
                 after = proposed.get(rid)
-                if after and after.max_chains < old.placement.max_chains:
-                    if job["kind"] == "online" and (job.get("peak_to_mean_ratio") or 1) >= 3:
-                        delta.violations.append(f"{jid}/{rid}: preserve burst headroom")
-                    if action.target_tps and not action.meets_target:
-                        delta.violations.append(f"{jid}/{rid}: shrink would miss service objective")
+                if (
+                    after
+                    and after.max_chains < old.placement.max_chains
+                    and action.target_tps
+                    and not action.meets_target
+                ):
+                    delta.violations.append(f"{jid}/{rid}: shrink would miss service objective")
                 if after is None and not ready and rid not in view.replacement_reason_by_rank:
                     delta.violations.append(f"{jid}/{rid}: readiness unknown or in flight")
                 retained = self._retained_chains(old.placement, after, ready)
-                lost = ready - retained
-                if after and old.placement.rank_traffic_share and after.rank_traffic_share:
-                    divert = max(0, 1 - after.rank_traffic_share / old.placement.rank_traffic_share)
-                    lost = max(lost, divert * ready * uncovered)
+                old_share = old.placement.rank_traffic_share or 0.0
+                new_share = (after.rank_traffic_share or 0.0) if after else 0.0
+                if (
+                    ready
+                    and (retained < ready or new_share != old_share)
+                    and not (per_chain and protected and old_share)
+                ):
+                    delta.violations.append(f"{jid}/{rid}: serving capacity at risk is unknown")
+                # Only explicit traffic assignments to already ready chains can preserve service.
+                assigned = protected * old_share
+                during = protected * new_share
+                before = min(ready * per_chain, assigned)
+                kept = min(retained * per_chain, during)
+                delta.before_tps += before
+                delta.retained_tps += kept
+                lower_before += min(ready * lower, assigned)
+                lower_kept += min(retained * lower, during)
+                if min(before, during) > kept:
+                    shortfalls.append((min(before, during) - kept, groups))
+                if before > during:
+                    transfers.append((before - during, groups))
                 delta.readiness[rid] = {
                     "before": ready,
-                    "retained": ready - lost,
-                    "capacity_per_chain": per_chain,
+                    "retained": retained,
+                    "capacity_per_chain": per_chain / unit if unit else 0.0,
                     "basis": "launch_estimate" if per_chain else "unknown",
+                    "before_tps": before,
+                    "retained_tps": kept,
+                    "headroom_tps": max(0.0, retained * per_chain - during),
                 }
-                if not lost:
+            # Credit ready receivers against transfers first, not an unrelated local shortfall.
+            remaining = delta.lost_tps
+            for sources in (shortfalls, transfers):
+                if not sources or remaining <= 0:
                     continue
-                if not per_chain:
-                    delta.violations.append(f"{jid}/{rid}: serving capacity at risk is unknown")
-                for group in groups:
-                    delta.lost[group] += lost * per_chain
-            # TODO: enforce min_ready_chains when rollout policy declares a job-wide
-            # floor. A rank's autoscaling min_chains is not that guarantee.
+                total = math.fsum(amount for amount, _ in sources)
+                fraction = min(1.0, remaining / total)
+                for amount, groups in sources:
+                    for group in groups:
+                        delta.lost[group] += amount * fraction / unit
+                remaining -= total
+            delta.headroom_risk_tps = max(0.0, lower_before - lower_kept - delta.lost_tps)
+            if (
+                job["kind"] == "online"
+                and any(r["before"] for r in delta.readiness.values())
+                and not any(r["retained"] for r in delta.readiness.values())
+            ):
+                delta.violations.append(f"{jid}: swap would remove all ready online chains")
         return delta
 
     def verify(self, changes) -> tuple[dict[str, float], list[str]]:
@@ -363,7 +404,7 @@ class TransitionModel:
         exposure = {}
         for group, loss in lost.items():
             if loss > 0:
-                exposure[group] = loss / self.capacity[group]
+                exposure[group] = loss / self.useful_service[group]
                 if loss > self.allowance(group) + 1e-9:
                     errors.append(
                         f"simultaneous exposure {group}={exposure[group]:.2%} exceeds cap"

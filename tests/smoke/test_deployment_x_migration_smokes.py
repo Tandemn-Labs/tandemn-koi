@@ -215,13 +215,15 @@ def test_scoring_and_stamping_preserve_allocated_shares(frozen_inputs, session_f
         )
 
 
-@pytest.mark.parametrize("change", [None, "share", "workload", "hardware", "launch"])
+@pytest.mark.parametrize(
+    "change", [None, "share", "workload", "hardware", "launch", "runtime", "held"]
+)
 def test_s0_reuses_predictions_only_for_matching_exported_inputs(frozen_inputs, change):
     proposed = rank(rank_id="committed", rank_traffic_share=0.4)
     proposed.placement = materialize_placement(
         snapshot=frozen_inputs, job_id="job", placement=proposed.placement
     )
-    proposed.resource_state = Mock()
+    proposed.resource_state = resource_map_pb2.RankState(rank_id="committed")
     cached = deepcopy(proposed)
     cached.planning.predicted_y = {"throughput_token_per_sec": 100.0}
     cached.planning.prediction_lineage = {
@@ -240,6 +242,10 @@ def test_s0_reuses_predictions_only_for_matching_exported_inputs(frozen_inputs, 
         ] = 40960
     elif change == "launch":
         proposed.placement = replace(proposed.placement, max_num_seq=17)
+    elif change == "runtime":
+        proposed.resource_state.runtime.engine = "sglang"
+    elif change == "held":
+        frozen_inputs.job_intents["job"].held = True
     committed = deepcopy(proposed.placement)
     runner = TickRunner.__new__(TickRunner)
     runner._pool = None

@@ -616,6 +616,45 @@ def test_offered_work_and_headroom_have_different_denominators():
         assert opt.terms["J"] < 0
 
 
+def test_peak_exposure_and_incremental_headroom_risk_survive_challenge_and_s5():
+    rm = inventory()
+    observe(rm, "job", rank(node="p5", rank_id="old", maximum=5), chains=5, bound=5)
+    health = {"status": "healthy", "observed": {TPS: 800, "depth_req_q": 1}}
+    world = fleet(
+        {"job": {"request_arrival_rate": 6, "peak_to_mean_ratio": 1.25, "health": health}}, rm
+    )
+    world.model_catalogs["model"]["min_chain_warmup_time"] = 60
+    world.job_intents["job"].ranks["old"].planning.prediction_lineage = {
+        "decision_y": {TPS: 1000},
+        "decision_dro_band": {TPS: {"lower": 875}},
+    }
+    agent, state, _ = harness(world)
+    with menu(world) as session:
+        agent.session = session
+        ref, _ = session.propose(
+            "job", [{"retain": "old", "max_chains": 4, "share": 0.95}, spec(2, share=0.05)], "agent"
+        )
+        session.evaluate([ref])
+        plan = session.solver.verify({"job": ref})
+        assert not plan.violations
+        # The new rank's 40 TPS cannot use the old rank's spare capacity. At the lower
+        # bound 700 TPS remain, so only the additional 60 TPS are headroom risk.
+        terms = session.solver.options[ref].terms
+        assert terms["lost_service_tps"] == pytest.approx(40)
+        assert terms["lost_service_seconds"] == pytest.approx(3)
+        assert terms["headroom_risk_seconds"] == pytest.approx(4.5)
+        assert terms["disruption_penalty"] == pytest.approx(
+            session.inputs.penalty("job") * 7.5 / 300
+        )
+        session.challenge()
+        shadow = session.shadow["plans"][plan.ref]
+        assert shadow["lost_service_seconds"] == terms["lost_service_seconds"]
+        assert shadow["headroom_risk_seconds"] == terms["headroom_risk_seconds"]
+        decision = session.decision()
+        assert decision.exposure['job:["online","job"]'] == pytest.approx(0.05)
+        assert not agent.validate_decision(decision, world, state)
+
+
 @pytest.mark.parametrize(
     "intent",
     [

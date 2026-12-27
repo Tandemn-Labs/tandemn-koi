@@ -25,7 +25,7 @@ from src.agent.planning.scoring import (
     sigma_terms,
 )
 from src.agent.planning.session import fingerprint
-from src.agent.planning.transitions import TransitionModel, recovery_placement_error
+from src.agent.planning.transitions import Change, TransitionModel, recovery_placement_error
 from src.agent.prediction.analytic_v import target_memory_fit
 from src.agent.prediction.backends.aic import AICBackend
 from src.agent.prediction.calibration import EVIDENCE_SCAN_LIMIT
@@ -142,7 +142,6 @@ class ScoringInputs:
     confidence_service: ConfidenceService
     dro: Any
     priorities: dict[str, float]
-    pricing_map: dict
     horizon: float = 300
 
     @property
@@ -175,7 +174,6 @@ class ScoringInputs:
                     self.slow_loop.typical_ranges,
                     self.slow_loop.w_by_mode,
                     self.priorities,
-                    self.pricing_map,
                     self.horizon,
                     self.evidence_store.cutoff,
                     self.dro.residual_snapshot(),
@@ -184,7 +182,7 @@ class ScoringInputs:
         }
 
     @classmethod
-    def freeze(cls, snapshot, settings, store, registry, services, resources, cutoff, horizon=300):
+    def freeze(cls, snapshot, settings, store, registry, services, cutoff, horizon=300):
         slow = services["slow_loop"]
         # The live registry may own a PostgreSQL connection pool. Pin only the
         # graph and records, never its persistence methods or open connections.
@@ -202,13 +200,6 @@ class ScoringInputs:
             confidence,
             deepcopy(services["dro"]),
             {j: priority(snapshot.job_intents[j].job) for j in snapshot.get_canonical_job_states()},
-            {
-                key: {
-                    "by_instance_type": {info["instance_type"]: float(info["price_per_node_hour"])}
-                }
-                for key, info in resources.items()
-                if info["price_per_node_hour"]
-            },
             horizon,
         )
 
@@ -860,8 +851,8 @@ class ForecastPool:
 
 
 def score_option(
-    inputs: ScoringInputs, draft: Draft, forecasts: list[Forecast]
-) -> tuple[PlanAction, dict]:
+    inputs: ScoringInputs, draft: Draft, forecasts: list[Forecast], transitions: TransitionModel
+) -> tuple[PlanAction, dict, Change]:
     """Price assigned-load service once, then reuse it in every whole-fleet assignment."""
     jid = draft.job_id
     snapshot = inputs.cluster_snapshot
@@ -1014,7 +1005,8 @@ def score_option(
     )
     if queue_state == "unstable":
         action.service_class = "idle_capacity_fallback"
-    terms = sigma_terms(inputs, action, service)
+    change = transitions.change(action)
+    terms = sigma_terms(inputs, action, service, change)
     if not placing:
         action.keep_baseline_sigma = terms["keep_baseline_sigma"]
         action.swap_gain_over_keep = terms["swap_gain_over_keep"]
@@ -1023,4 +1015,4 @@ def score_option(
         rank.planning.prediction_lineage.update(
             service_class=action.service_class, prediction_assessment=deepcopy(assessment)
         )
-    return action, terms
+    return action, terms, change
