@@ -34,7 +34,7 @@ def test_prediction_uses_snapshot_allocation_price_hardware_and_catalog(session_
     assert config["gpu_mem_gb"] == 80
     assert config["model_params_b"] == 70
     key = target_key(tuple(TARGET))
-    assert session.inputs.pricing_map[key]["by_instance_type"]["p5"] == 55.04
+    assert session.transitions.resources[key]["price_per_node_hour"] == "55.04"
     simulation = ResourceMapManager().simulate_plan_resources(session.decision(), session.snapshot)
     assert simulation.feasible
     assert sum(simulation.remaining[key]) == 16

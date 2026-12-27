@@ -82,10 +82,10 @@ class FleetSolver:
             )
             ref = f"{self.snapshot.tick}:b{len(self.options)}"
             self.base[jid] = ref
-            self.add(ref, action, {"gain": 0.0})
+            self.add(ref, action, {"gain": 0.0}, Change())
         self.baseline = self.verify(self.base)
 
-    def add(self, ref: str, action: PlanAction, terms: dict):
+    def add(self, ref: str, action: PlanAction, terms: dict, change: Change):
         if ref not in self.options:
             identity = fingerprint(
                 [
@@ -99,7 +99,6 @@ class FleetSolver:
             if identity in self.by_identity:
                 self.options[ref] = self.by_identity[identity]
                 return
-            change = self.transitions.change(action)
             if (
                 action.queue_state == "unstable"
                 and self.validator.partial_online_admission_mode == "off"
@@ -205,7 +204,7 @@ class FleetSolver:
         risks = {
             g: np.array([o.change.lost.get(g, 0.0) for o in self.options.values()])
             for g in {g for o in self.options.values() for g in o.change.lost}
-            if self.transitions.capacity[g] > 0
+            if self.transitions.useful_service[g] > 0
         }
         base_row = np.array([index[base[j]] for j in self.jobs], dtype=np.int32)
         block_size = max(1, 250_000 // max(1, len(columns)))
@@ -231,7 +230,7 @@ class FleetSolver:
             for group, losses in risks.items():
                 amount = losses[matrix].sum(axis=1)
                 valid &= amount <= self.transitions.allowance(group) + 1e-9
-                peak = np.maximum(peak, amount / self.transitions.capacity[group])
+                peak = np.maximum(peak, amount / self.transitions.useful_service[group])
             footprints = costs[matrix].sum(axis=1)
             scored += len(block)
             if rejected_sample is None and not valid.all():
@@ -351,7 +350,7 @@ class FleetSolver:
         constraint(swaps, self.inputs.slow_state.B_t)
         for group, coefficients in by_group.items():
             constraint(coefficients, self.transitions.allowance(group))
-            constraint({**coefficients, peak_column: -self.transitions.capacity[group]}, 0)
+            constraint({**coefficients, peak_column: -self.transitions.useful_service[group]}, 0)
         for target in sorted(by_target.keys() | reserves.keys()):
             requests = by_target[target]
             free = free_by_target[target]

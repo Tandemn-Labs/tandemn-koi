@@ -341,13 +341,18 @@ def test_unsupported_adapter_and_unresolved_launch_are_distinct():
     assert not manifests and "engine-version" in issues[0]
 
 
-def test_ready_loss_accumulates_across_changes_and_ignores_reserved_chains():
+def test_service_loss_accumulates_without_dilution_by_idle_or_reserved_chains():
     rm = resource_map()
     for jid in ("a", "b"):
         observe(rm, jid, rank(maximum=4, rank_id="r"), chains=2, bound=2)
-    snap = snapshot({"a": {}, "b": {}}, rm=rm)
+    observe(rm, "idle", rank(rank_id="r"))
+    snap = snapshot(
+        {"a": {"request_arrival_rate": 5}, "b": {"request_arrival_rate": 4}, "idle": {}}, rm=rm
+    )
+    snap.job_intents["idle"].ranks["r"].planning.predicted_y = {TPS: 10000}
     changes = []
-    for view in snap.active_jobs():
+    for jid in ("a", "b"):
+        view = snap.job_intents[jid]
         current = view.ranks["r"]
         current.planning.predicted_y = {TPS: 800}
         changes.append(
@@ -362,14 +367,15 @@ def test_ready_loss_accumulates_across_changes_and_ignores_reserved_chains():
     exposure, errors = model.verify(deltas[:1])
     assert errors == []
     assert exposure['job:["online","a"]'] == 0.5
-    assert exposure['domain:["online","c"]'] == 0.25
-    assert exposure['service:["online","STANDARD"]'] == 0.25
+    # Useful rates are 4, 4 and 1 req/s. A's existing 1 req/s deficit isn't a SWAP loss.
+    assert exposure['domain:["online","c"]'] == pytest.approx(2 / 9)
+    assert exposure['service:["online","STANDARD"]'] == pytest.approx(2 / 9)
     # A synthetic readiness floor or extra service group would block this safe change.
     snap.job_intents["a"].job.update(min_ready_chains=2, service_id="unpublished")
     injected = TransitionModel(snap, model.limits)
     assert injected.verify([injected.change(changes[0])]) == (exposure, errors)
     exposure, errors = model.verify(deltas)
-    assert exposure['domain:["online","c"]'] == 0.5
+    assert exposure['domain:["online","c"]'] == pytest.approx(4 / 9)
     assert any("service:" in e for e in errors) and any("domain:" in e for e in errors)
     snap.job_intents["a"].ranks["r"].planning.predicted_y = None
     unknown = TransitionModel(snap, TransitionLimits())
@@ -1265,10 +1271,11 @@ def test_search_runner_crosses_real_evidence_and_policy_transactions(
 
 
 @pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="Requires local PostgreSQL")
+@pytest.mark.parametrize("receipt", [False, True])
 def test_confirmed_deployment_updates_confidence_and_guides_a_new_job_after_restart(
-    migration_database, monkeypatch, tmp_path
+    migration_database, monkeypatch, tmp_path, receipt
 ):
-    """Exercise S4 -> test-only operator receipt -> S0-S3 -> fresh runner -> S4."""
+    """Exercise S6 -> matching RM -> S2 learning, with and without a transport receipt."""
     rm = resource_map()
     cluster = rm.cluster_resource_maps[0]
     node = cluster.capacity_pools[0].node_types[0]
@@ -1331,10 +1338,13 @@ def test_confirmed_deployment_updates_confidence_and_guides_a_new_job_after_rest
                 "TP and utilization",
             )
         )
-        monkeypatch.setattr(first, "_submit_plan", Mock(return_value=[{"status": "accepted"}]))
+        if receipt:
+            monkeypatch.setattr(first, "_submit_plan", Mock(return_value=[{"status": "accepted"}]))
         placed = first.run_tick(1)
         assert placed.error is None, placed.error
-        assert placed.deploy_acks and not placed.evidence_rows
+        assert bool(placed.deploy_acks) == receipt and not placed.evidence_rows
+        if not receipt:
+            assert placed.plan_exports and not first._deployment_ledger
         assert first.confidence_service.get_mechanism_alpha_beta(mid) == (1, 1)
         p = placed.validated_plan.target["source"][0]
         assert p.tensor_parallelism == 2
@@ -1354,7 +1364,8 @@ def test_confirmed_deployment_updates_confidence_and_guides_a_new_job_after_rest
             return {("source", p.rank_id): RankObservations(v=v, y=y, timestamps=timestamps)}
 
         monkeypatch.setattr(first.telemetry, "collect_telemetry", collect)
-        monkeypatch.setattr(first, "_submit_plan", Mock(return_value=None))
+        if receipt:
+            monkeypatch.setattr(first, "_submit_plan", Mock(return_value=None))
         observed = first.run_tick(2)
         assert observed.error is None, observed.error
         row = store.get_rows_for_job("source")[0]

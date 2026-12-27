@@ -29,6 +29,12 @@ class SwitchCostBundle:
 # - Actual initialization duration.
 # or whatever is apt for cold start situations.
 
+# TODO (hetarth): This model of switch cost will break when we move on to
+# adding on-demand/spot as that economic model is pay per use. There
+# parallely running machines CAN incur costs even during teardown.
+# have to model those accurately. Defer for a long time rn the focus is
+# purely on reserved.
+
 
 def compute_delta_L_plus(old: RankPlanningView | None, new: Placement) -> int:
     """Dynamo starts new ranks at their minimum. A higher ceiling only reserves space."""

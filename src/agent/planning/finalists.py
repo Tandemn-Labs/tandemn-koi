@@ -185,35 +185,6 @@ def _information_credit(session, option, view, tests):
             tests[key] = max(tests.get(key, 0), uncertainty * exposure)
 
 
-def _transition(view, option, scenarios, horizon):
-    """One overlap interval ending at the captured readiness estimate, then steady service."""
-    if option.action.type not in {ActionType.SWAP, ActionType.PLACE}:
-        return 0.0, 0.0
-    warmups = [
-        (r.planning.prediction_lineage["x_features"].get("min_chain_warmup_time") or 0)
-        for r in option.action.ladder
-    ]
-    delay = min(horizon, max(warmups, default=0))
-    readiness = option.change.readiness
-    if readiness:
-        ready = sum(r["before"] * r["capacity_per_chain"] for r in readiness.values())
-        kept = sum(r["retained"] * r["capacity_per_chain"] for r in readiness.values())
-        if ready > kept and not delay:
-            delay = horizon
-        unit = float(view.job.get("osl_token_avg") or 0) if view.job["kind"] == "online" else 1.0
-        retained = min(1, kept * unit / demand(view.job).offered)
-    else:
-        retained = 0.0
-    lost_seconds = (
-        delay * sum(max(0, row["q"] - retained) for row in scenarios.values()) / len(scenarios)
-    )
-    components = option.terms["switch_components"]
-    dollars = components["c_coldstart"]
-    if option.action.type == ActionType.SWAP:
-        dollars += components["c_kill"] + components["c_parallel"]
-    return lost_seconds, dollars
-
-
 def compare_finalists(session, plans):
     if not plans:
         return {"status": "no_valid_target", "plans": {}}
@@ -246,7 +217,7 @@ def compare_finalists(session, plans):
         missing = {}
         unknown = []
         job_scores = {}
-        lost = spend = 0.0
+        lost = headroom = spend = 0.0
         for jid, ref in p.choices.items():
             option = solver.options[ref]
             view = session.snapshot.get_job_detail(jid)
@@ -262,9 +233,10 @@ def compare_finalists(session, plans):
                 quality[key] += weights[jid] * row["q"]
                 output[key] += row["useful_tps"]
             job_scores[jid] = {k: v["q"] for k, v in scenarios.items()}
-            seconds, dollars = _transition(view, option, scenarios, inputs.horizon)
-            lost += weights[jid] * seconds
-            spend += dollars
+            if option.action.type in {ActionType.SWAP, ActionType.PLACE}:
+                lost += weights[jid] * option.terms["lost_service_seconds"]
+                headroom += weights[jid] * option.terms["headroom_risk_seconds"]
+                spend += option.terms["switch_components"]["total"]
             _information_credit(session, option, view, tests)
         mean = math.fsum(quality.values()) / len(quality)
         incremental = (pricing[p.ref] - pricing[solver.baseline.ref]) if priced else None
@@ -274,7 +246,9 @@ def compare_finalists(session, plans):
             "spend": max(0, incremental or 0) / bound,
         }
         risk = max(0, mean - min(quality.values()))
-        switching = lost / inputs.horizon + spend / max(1, bound * inputs.horizon / 3600)
+        switching = (lost + headroom) / inputs.horizon + spend / max(
+            1, bound * inputs.horizon / 3600
+        )
         summary = fleet_value(
             gaps,
             WEIGHTS,
@@ -294,6 +268,7 @@ def compare_finalists(session, plans):
             gaps=gaps,
             incremental_hourly=incremental,
             lost_service_seconds=lost,
+            headroom_risk_seconds=headroom,
             extra_transition_dollars=spend,
             contrasts=len(tests),
         )
@@ -343,6 +318,7 @@ def service_dominates(rival, leader, shadow):
         return False
     if (
         a["lost_service_seconds"] > b["lost_service_seconds"]
+        or a["headroom_risk_seconds"] > b["headroom_risk_seconds"]
         or a["extra_transition_dollars"] > b["extra_transition_dollars"]
     ):
         return False

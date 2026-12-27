@@ -41,7 +41,9 @@ def test_gpu_leftover_tiebreak_never_overrides_higher_gain(session_factory):
 
 
 @pytest.mark.parametrize("chains,burst", [(4, 1.0), (1, 3.0)])
-def test_reclaim_does_not_offer_live_or_burst_headroom(session_factory, chains, burst):
+def test_reclaim_can_release_surplus_when_remaining_chains_cover_peak(
+    session_factory, chains, burst
+):
     rm = resource_map(width=4, count=1)
     observe(rm, "donor", rank(maximum=4, rank_id="old"), chains=chains, bound=chains)
     snap = snapshot(
@@ -56,8 +58,9 @@ def test_reclaim_does_not_offer_live_or_burst_headroom(session_factory, chains, 
     receiver, _ = session.propose("waiting", [{"target": TARGET}], "global")
     shrink, _ = session.propose("donor", [{"retain": "old", "max_chains": 3}], "local")
     session.evaluate([receiver, shrink])
-    assert not session.optimize(force={"donor": shrink, "waiting": receiver})["plans"]
-    assert session.decision().action_for("donor").type == ActionType.KEEP
+    assert session.optimize(force={"donor": shrink, "waiting": receiver})["plans"]
+    assert not session.decision().exposure
+    assert session.decision().action_for("waiting").type == ActionType.PLACE
 
 
 def test_reclaim_with_service_loss_cannot_displace_a_reachable_admission(session_factory):

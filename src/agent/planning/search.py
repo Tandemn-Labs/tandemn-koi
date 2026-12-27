@@ -38,6 +38,7 @@ from src.core.models import ActionType, target_key
 from src.system.infra.resource_map import current_ranks
 from src.validation import Validator
 
+SCORE_POLICY = "sigma_routed_v3"
 STRATEGIES = (
     "evidence",
     "global",
@@ -108,7 +109,6 @@ class SearchSession:
             store,
             registry,
             services,
-            self.transitions.resources,
             config.get("evidence_cutoff") or time.time(),
             max(1, config.get("tick_interval_sec", 300)),
         )
@@ -187,7 +187,6 @@ class SearchSession:
                     {
                         "snapshot": snapshot,
                         "settings": self.inputs.slow_state,
-                        "pricing_map": self.inputs.pricing_map,
                         "graph": self.inputs.graph_tables(),
                         "evidence": self.inputs.evidence_store.rows,
                         "residuals": self.inputs.dro.residual_snapshot(),
@@ -199,7 +198,7 @@ class SearchSession:
         s = self.inputs.slow_state
         return {
             "tick": s.tick,
-            "score": "sigma_routed_v2",
+            "score": SCORE_POLICY,
             "beta_t": s.beta_t,
             "lambda_swit": s.lambda_swit,
             "B_t": s.B_t,
@@ -217,7 +216,7 @@ class SearchSession:
             "horizon": self.inputs.horizon,
             "telemetry_window": self.telemetry_window,
             "partial_online_admission": self.admission_mode,
-            "score_version": "sigma-routed-v2",
+            "score_version": SCORE_POLICY.replace("_", "-"),
             "scenario_set": ["mean", "peak", "minimum", "multiturn", "dro"],
             "engine_support": sorted(self.engine_support),
             "direct": self.direct,
@@ -1090,7 +1089,9 @@ class SearchSession:
                     check_engine_support(
                         self.snapshot, drafts[ref], result, self.engine_support, self.direct
                     )
-                    action, terms = score_option(self.inputs, drafts[ref], result)
+                    action, terms, change = score_option(
+                        self.inputs, drafts[ref], result, self.transitions
+                    )
                     self.evidence_refs.setdefault(ref, []).extend(
                         {"key": r.key, "role": "related_evidence"}
                         for r in self.knowledge.cases(
@@ -1098,7 +1099,7 @@ class SearchSession:
                             drafts[ref].features[0],
                         )[:4]
                     )
-                    self.solver.add(ref, action, terms)
+                    self.solver.add(ref, action, terms, change)
                     canonical = self.solver.options[ref].ref
                     if canonical != ref:
                         self.sources[canonical].update(self.sources[ref])
@@ -1125,6 +1126,15 @@ class SearchSession:
                 "queue": option.action.queue_state,
                 "errors": option.change.violations,
             }
+            if option.action.type == ActionType.SWAP:
+                change = option.change
+                summary[ref]["transition"] = {
+                    "protected_tps": option.terms["service"]["protected_tps"],
+                    "before_tps": change.before_tps,
+                    "retained_tps": change.retained_tps,
+                    "headroom_tps": sum(r["headroom_tps"] for r in change.readiness.values()),
+                    "exposure": change.lost_tps / change.before_tps if change.before_tps else 0.0,
+                }
         self.trace.add("batch_evaluated", results=summary, budget=self.pool.status())
         return summary
 
@@ -1387,7 +1397,9 @@ class SearchSession:
         check_engine_support(
             self.snapshot, self.drafts[ref], self.probes[ref], self.engine_support, self.direct
         )
-        rescored, terms = score_option(self.inputs, self.drafts[ref], self.probes[ref])
+        rescored, terms, _ = score_option(
+            self.inputs, self.drafts[ref], self.probes[ref], self.transitions
+        )
         return rescored == action and terms == self.solver.options[ref].terms
 
     def _defer_reason(self, jid):
@@ -1565,7 +1577,7 @@ class SearchSession:
         if winner.ref in self.notes:
             proposal.tick_rationale += " Search note: " + self.notes[winner.ref]
         score = {
-            "policy": "sigma_routed_v2",
+            "policy": SCORE_POLICY,
             "ref": winner.ref,
             "choices": winner.choices,
             "aggregate_sigma": winner.score,

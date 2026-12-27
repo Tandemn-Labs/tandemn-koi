@@ -126,7 +126,6 @@ def replay_trace(events):
         ConfidenceService(graph, registry),
         dro,
         policy["priorities"],
-        data["pricing_map"],
         policy["horizon"],
     )
     model = TransitionModel(snapshot, TransitionLimits(**policy["exposure_limits"]))
@@ -167,12 +166,12 @@ def _reprice(session, record, event):
         ):
             raise ValueError(f"forecast context mismatch: {ref}")
     check_engine_support(snapshot, draft, forecasts, session.engine_support, session.direct)
-    action, terms = score_option(session.inputs, draft, forecasts)
+    action, terms, change = score_option(session.inputs, draft, forecasts, session.transitions)
     if fingerprint(terms) != fingerprint(event["terms"]):
         raise ValueError(f"option score mismatch: {ref}")
     session.drafts[ref] = draft
     session.probes[ref] = forecasts
-    session.solver.add(ref, action, terms)
+    session.solver.add(ref, action, terms, change)
 
 
 def _check_selection(session, seal, challenge):

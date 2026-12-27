@@ -93,7 +93,7 @@ def test_same_shape_different_retained_rank_keeps_exposure_and_shares_forecasts(
     world = fleet(rm=rm)
     for r in world.job_intents["job"].ranks.values():
         r.placement = replace(r.placement, rank_traffic_share=0.5)
-        r.planning.predicted_y = {TPS: 2000}
+        r.planning.predicted_y = {TPS: 50}
     with menu(world) as session:
         tools = ToolRegistry(session)
         result = tools.generate_variants(
@@ -137,7 +137,12 @@ def test_existing_receiver_requires_ready_capacity_for_increased_share(ready, ca
         if ready and capacity >= 90:
             assert not checked.violations and not checked.exposure
         else:
-            assert checked.exposure['job:["online","chat"]'] > 0.1
+            lost = 40 if ready else 80
+            assert checked.exposure['job:["online","chat"]'] == pytest.approx(
+                lost / (100 if ready else 90)
+            )
+            assert checked.exposure['domain:["online","east"]'] == pytest.approx(lost / 90)
+            assert 'domain:["online","west"]' not in checked.exposure
             assert any("exposure" in v for v in checked.violations)
             assert not session.optimize(force={"chat": ref})["plans"]
 

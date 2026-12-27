@@ -3,9 +3,10 @@ from dataclasses import replace
 import pytest
 from planner_fixtures import TARGET, PointPredictor, session_factory
 from resource_fixtures import observe, rank, resource_map, snapshot
+from src.agent.planning.scoring import TPS
 from src.agent.planning.transitions import TransitionLimits, TransitionModel
 from src.agent.tools.agent_tools import ToolRegistry
-from src.core.models import Plan, PlanAction, RankPlanningView, target_key
+from src.core.models import ActionType, Plan, PlanAction, RankPlanningView, target_key
 from src.deployment_x import assemble_deployment_x, build_deployment_x
 from src.system.infra.resource_map import ResourceMapManager
 from src.validation import Validator
@@ -131,6 +132,71 @@ def test_prediction_uses_placement_and_frozen_facts_without_double_dp():
     assert x["price_per_hour"] == 2
 
 
+@pytest.mark.parametrize(
+    "ready,offered,peak,retained,exposure",
+    [
+        (10, 700, 700, 8, 0),
+        (10, 850, 850, 8, 50 / 850),
+        (10, 950, 950, 8, 150 / 950),
+        (10, 1000, 1000, 5, 0.5),
+        (10, 700, 700, 0, 1),
+        (8, 1000, 1000, 8, 0),
+        (10, 700, 900, 8, 100 / 900),
+    ],
+)
+def test_swap_exposure_tracks_incremental_service_in_solve_and_batch(
+    session_factory, ready, offered, peak, retained, exposure
+):
+    rm = resource_map(count=4)
+    observe(rm, "job", rank(rank_id="old", maximum=10), chains=ready, bound=ready)
+    job = {"request_arrival_rate": offered / 100, "peak_to_mean_ratio": peak / offered}
+    snap = snapshot({"job": job}, rm=rm)
+    snap.job_intents["job"].ranks["old"].planning.predicted_y = {TPS: 1000}
+    session = session_factory(snap, PointPredictor(2000))
+    # A single retained rank can use all its ready chains without cross-rank failover.
+    edit = {"retain": "old", "max_chains": retained} if retained else {"target": TARGET, "tp": 2}
+    ref, _ = session.propose("job", [edit], "agent")
+    transition = session.evaluate([ref])[ref]["transition"]
+    assert transition["protected_tps"] == pytest.approx(peak)
+    assert transition["headroom_tps"] == pytest.approx(max(0, retained * 100 - peak))
+    assert transition["exposure"] == pytest.approx(exposure)
+    choices = {"job": ref}
+    plan = session.solver.verify(choices)
+    for group in ('job:["online","job"]', 'service:["online","STANDARD"]', 'domain:["online","c"]'):
+        assert plan.exposure.get(group, 0) == pytest.approx(exposure)
+    eligible = exposure <= 0.1
+    assert (not plan.violations) == eligible
+    assert bool(session.optimize(force=choices)["plans"]) == eligible
+    batch, _ = session.solver.score_batch([choices], None, session.search_deadline)
+    assert any(not row.violations for row in batch) == eligible
+
+
+def test_successful_transfer_does_not_dilute_another_domains_local_loss():
+    rm = resource_map(clusters=("east", "west"))
+    observe(rm, "job", rank(cluster="east", rank_id="local", maximum=2), chains=2, bound=2)
+    for rid in ("send", "receive"):
+        observe(rm, "job", rank(cluster="west", rank_id=rid))
+    snap = snapshot({"job": {"request_arrival_rate": 10}}, rm=rm)
+    ladder = []
+    for rid, share, new_share, capacity in (
+        ("local", 0.2, 0.2, 200),
+        ("send", 0.4, 0.3, 400),
+        ("receive", 0.4, 0.5, 500),
+    ):
+        old = snap.job_intents["job"].ranks[rid]
+        old.placement = replace(old.placement, rank_traffic_share=share)
+        old.planning.predicted_y = {TPS: capacity}
+        placement = replace(old.placement, rank_traffic_share=new_share, max_chains=1)
+        ladder.append(RankPlanningView(placement))
+    model = TransitionModel(snap, TransitionLimits())
+    change = model.change(PlanAction("job", ActionType.SWAP, ladder))
+    exposure, errors = model.verify([change])
+    assert exposure['job:["online","job"]'] == pytest.approx(0.1)
+    assert exposure['domain:["online","east"]'] == pytest.approx(0.5)
+    assert 'domain:["online","west"]' not in exposure
+    assert errors and all("east" in e for e in errors)
+
+
 def test_full_node_swap_fits_but_still_needs_service_exposure_approval():
     rm = resource_map(count=1)
     observe(rm, "job", rank(tp=4, maximum=2, rank_id="old"))
@@ -147,6 +213,9 @@ def test_full_node_swap_fits_but_still_needs_service_exposure_approval():
     exposure, errors = model.verify([model.change(replacement)])
     assert exposure['job:["online","job"]'] == 1
     assert any("exposure" in error for error in errors)
+    relaxed = TransitionModel(snap, TransitionLimits(job=1, service=1, domain=1))
+    _, errors = relaxed.verify([relaxed.change(replacement)])
+    assert any("remove all ready online chains" in error for error in errors)
 
 
 def test_search_can_replace_a_failed_execution_on_a_full_node(session_factory):
@@ -161,6 +230,7 @@ def test_search_can_replace_a_failed_execution_on_a_full_node(session_factory):
     assert ref not in session.blocked
     session.evaluate([ref])
     assert session.optimize(force={"job": ref})["plans"]
+    assert session.solver.options[ref].terms["disruption_penalty"] == 0
     assert session.transitions.free[target_key(tuple(TARGET))] == [0]
 
 
