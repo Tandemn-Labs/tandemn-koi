@@ -1,0 +1,17 @@
+model_id,model_params_b,model_size_gb,num_hidden_layers,hidden_size,num_attn_heads,num_kv_heads,attn_heads_per_kv_head,intermediate_size,max_pos_embeddings,vocab_size,is_moe,num_routed_experts,num_active_experts,weight_dtype,weight_quantization_method,weight_quantization_bits,sliding_window_size,min_chain_warmup_time
+BAAI/bge-reranker-v2-m3,0.567755777,2.271023108,24,1024,16,,,4096,8194,250002,False,0,0,float16,,16,,10.0
+Qwen/Qwen2.5-72B-Instruct,72.706,145.412407296,80,8192,64,8,8,29568,32768,152064,False,0,0,bfloat16,,16,131072,10.0
+Qwen/Qwen2.5-7B-Instruct,7.615616512,15.231233024,28,3584,28,4,7,18944,32768,152064,False,0,0,bfloat16,,16,131072,10.0
+Qwen/Qwen2.5-Coder-32B-Instruct,32.763876352,65.527752704,64,5120,40,8,5,27648,32768,152064,False,0,0,float16,,16,131072,10.0
+Qwen/Qwen3-0.6B,0.751632384,1.503264768,28,1024,16,8,2,3072,40960,151936,False,0,0,bfloat16,,16,0,10.0
+Qwen/Qwen3-30B-A3B-Thinking-2507,30.5,61.0,48,2048,32,4,8,6144,262144,151936,True,128,8,bfloat16,,16,,10.0
+Qwen/Qwen3-4B,4.022468096,8.044936192,36,2560,32,8,4,9728,40960,151936,False,0,0,bfloat16,,16,0,10.0
+Qwen/Qwen3-Next-80B-A3B-Thinking,81.32486272,162.64972544,48,2048,16,2,8,5120,262144,151936,True,512,10,bfloat16,,16,,10.0
+deepseek-ai/DeepSeek-V3,684.531386,688.575311792,61,7168,128,128,1,18432,163840,129280,True,256,8,bfloat16,fp8,8,,10.0
+intfloat/multilingual-e5-large,0.559890946,2.239566312,24,1024,16,,,4096,514,250002,False,0,0,float16,,16,,10.0
+meta-llama/Llama-3.2-1B-Instruct,1.2358144,2.4716288,16,2048,32,8,4,8192,131072,128256,False,0,0,float16,,16,,10.0
+meta-llama/Llama-3.3-70B-Instruct,70.553706496,141.107412992,80,8192,64,8,8,28672,131072,128256,False,0,0,bfloat16,,16,,10.0
+microsoft/phi-4,14.6595072,29.3190144,40,5120,40,10,4,17920,16384,100352,False,0,0,float16,,16,,10.0
+mistralai/Mixtral-8x7B-Instruct-v0.1,46.702792704,93.405585408,32,4096,32,8,4,14336,32768,32000,True,8,2,float16,,16,,10.0
+moonshotai/Kimi-K2-Instruct,1026.408235864,1028.922915008,61,7168,64,64,1,18432,131072,163840,True,384,8,bfloat16,fp8,8,,10.0
+zai-org/GLM-4.5-Air,110.468824832,220.9376736,46,4096,96,8,12,10944,131072,151552,True,128,8,bfloat16,,16,,10.0

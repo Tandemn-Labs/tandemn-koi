@@ -1,0 +1,54 @@
+{
+  "regions": [
+    {
+      "region": "us-central1",
+      "instance_types": [
+        {"instance_type": "a2-highgpu-8g", "accelerators": [{
+          "kind": "gpu", "name": "A100", "canonical_gpu_name": "A100-40GB", "memory_mib_each": 40960,
+          "gpu_bandwidth_gbps": 1555, "gpu_tflops_fp16": 312, "cuda_compute_capability": "8.0",
+          "gpu_generation": "Ampere", "nvlink_bandwidth_gbps": 600, "pcie_bandwidth_gbps": 64, "gpu_watts": 400
+        }]},
+        {"instance_type": "a2-ultragpu-8g", "accelerators": [{
+          "kind": "gpu", "name": "A100", "canonical_gpu_name": "A100-80GB", "memory_mib_each": 81920,
+          "gpu_bandwidth_gbps": 2039, "gpu_tflops_fp16": 312, "cuda_compute_capability": "8.0",
+          "gpu_generation": "Ampere", "nvlink_bandwidth_gbps": 600, "pcie_bandwidth_gbps": 64, "gpu_watts": 400
+        }]},
+        {"instance_type": "a3-highgpu-8g", "accelerators": [{
+          "kind": "gpu", "name": "H100", "memory_mib_each": 81920,
+          "gpu_bandwidth_gbps": 3350, "gpu_tflops_fp16": 989.5, "cuda_compute_capability": "9.0",
+          "gpu_generation": "Hopper", "nvlink_bandwidth_gbps": 900, "pcie_bandwidth_gbps": 128, "gpu_watts": 700
+        }]},
+        {"instance_type": "a3-ultragpu-8g", "accelerators": [{
+          "kind": "gpu", "name": "H200", "memory_mib_each": 144384,
+          "gpu_bandwidth_gbps": 4800, "gpu_tflops_fp16": 989.5, "cuda_compute_capability": "9.0",
+          "gpu_generation": "Hopper", "nvlink_bandwidth_gbps": 900, "pcie_bandwidth_gbps": 128, "gpu_watts": 700
+        }]},
+        {"instance_type": "a4-highgpu-8g", "accelerators": [{
+          "kind": "gpu", "name": "B200", "memory_mib_each": 196608,
+          "gpu_tflops_fp16": 2250, "cuda_compute_capability": "10.0", "gpu_generation": "Blackwell",
+          "nvlink_bandwidth_gbps": 1800
+        }]},
+        {"instance_type": "g2-standard-4", "accelerators": [{
+          "kind": "gpu", "name": "L4", "memory_mib_each": 24576,
+          "gpu_bandwidth_gbps": 300, "gpu_tflops_fp16": 121, "cuda_compute_capability": "8.9",
+          "gpu_generation": "Ada Lovelace", "nvlink_bandwidth_gbps": 0, "pcie_bandwidth_gbps": 64, "gpu_watts": 72
+        }]}
+      ]
+    },
+    {
+      "region": "asia-east1",
+      "instance_types": [
+        {"instance_type": "a3-highgpu-8g", "accelerators": [{
+          "kind": "gpu", "name": "H100", "memory_mib_each": 81920,
+          "gpu_bandwidth_gbps": 3350, "gpu_tflops_fp16": 989.5, "cuda_compute_capability": "9.0",
+          "gpu_generation": "Hopper", "nvlink_bandwidth_gbps": 900, "pcie_bandwidth_gbps": 128, "gpu_watts": 700
+        }]},
+        {"instance_type": "g2-standard-4", "accelerators": [{
+          "kind": "gpu", "name": "L4", "memory_mib_each": 24576,
+          "gpu_bandwidth_gbps": 300, "gpu_tflops_fp16": 121, "cuda_compute_capability": "8.9",
+          "gpu_generation": "Ada Lovelace", "nvlink_bandwidth_gbps": 0, "pcie_bandwidth_gbps": 64, "gpu_watts": 72
+        }]}
+      ]
+    }
+  ]
+}

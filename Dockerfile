@@ -20,6 +20,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 COPY src/ ./src/
 COPY db/ ./db/
+COPY examples/catalogs/ ./examples/catalogs/
 
 RUN groupadd --system --gid 10001 koi \
     && useradd --system --uid 10001 --gid koi --create-home --home-dir /home/koi koi \

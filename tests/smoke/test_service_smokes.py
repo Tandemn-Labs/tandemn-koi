@@ -230,6 +230,17 @@ class ServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ServiceStartupTests(unittest.TestCase):
+    def test_seed_requires_a_database_url_and_no_runner_arguments(self):
+        with (
+            patch.dict(service.os.environ, {}, clear=True),
+            patch.object(service, "seed_catalogs") as seed,
+        ):
+            with self.assertRaisesRegex(SystemExit, "DATABASE_URL is required"):
+                service.main(["--seed-catalogs"])
+            with self.assertRaisesRegex(SystemExit, "must be used on its own"):
+                service.main(["--seed-catalogs", "--ticks", "1"])
+        seed.assert_not_called()
+
     def test_starts_service_without_running_database_migrations(self):
         service_coroutine = object()
         with (
