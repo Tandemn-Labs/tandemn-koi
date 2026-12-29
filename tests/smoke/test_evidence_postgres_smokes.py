@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from psycopg.errors import CheckViolation, UniqueViolation
 from src.agent.bootstrap.initialization import init_causal_graph
 from src.agent.core.evidence_service import EvidenceService
@@ -21,6 +22,7 @@ from src.agent.validation.quadrants import Quadrant
 from src.core.models import Edge, EvidenceMetric, EvidenceRow, Plan
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
 from src.orchestrator.runner import next_tick
+from src.system.api.app import app
 from src.system.db.postgres import postgres_pool
 from test_migration_smokes import migration_database
 
@@ -50,6 +52,75 @@ def pool(migration_database):
                 "SELECT n, now() - interval '5 minutes', now() FROM generate_series(1, 5) AS n"
             )
         yield pool
+
+
+def test_job_detail_and_history_after_rank_move(pool, monkeypatch):
+    with pool.connection() as conn, conn.transaction():
+        conn.execute(
+            "UPDATE jobs SET is_session_affinity = false, multi_turn_ratio = 0, "
+            "extra_args = ARRAY['--custom-option'], misc_kubernetes_labels = ARRAY['team=research'] "
+            "WHERE job_id = 'job'"
+        )
+        conn.execute(
+            """
+            INSERT INTO placement (job_id, rank_id, cluster_id, pool_id, node_type_id,
+                                   tensor_parallelism, pipeline_parallelism,
+                                   min_chains, max_chains, rank_traffic_share, max_model_len)
+            VALUES ('job', 'A', 'east', 'default', 'gpu', 1, 1, 1, 1, 1, 4096),
+                   ('job', 'B', 'west', 'default', 'gpu', 1, 1, 1, 1, 1, 8192)
+            """
+        )
+        conn.execute("INSERT INTO plan_rank (tick, job_id, rank_id) VALUES (1, 'job', 'A')")
+        conn.execute("UPDATE plans SET status = 'committed' WHERE tick = 1")
+
+    observed = EvidenceRow(
+        2,
+        "job",
+        "A",
+        ENV,
+        "running",
+        "running",
+        v_predicted={"kv_cache_util": 0.5},
+        y_observed={METRIC: EvidenceMetric([90], [10])},
+    )
+    EvidenceService(pool).write_tick([observed, replace(observed, job_id="other")])
+    monkeypatch.setattr(app.state, "pool", pool, raising=False)
+    client = TestClient(app)
+    assert client.get("/jobs").json() == {"jobs": [{"job_id": "job"}, {"job_id": "other"}]}
+    detail = client.get("/job/job").json()
+    assert detail["spec"]["job_intent"] == {"is_session_affinity": False, "multi_turn_ratio": 0}
+    assert detail["spec"]["kubernetes_labels"] == {"team": "research"}
+    assert detail["spec"]["engine_config"] == {"extra_args": ["--custom-option"]}
+    (rank,) = detail["placements"]
+    assert rank["rank_id"] == "A"
+    assert rank["max_model_len"] == 4096
+    assert "v_predicted" not in rank
+    assert detail["latest_evidence"] == {
+        "A": {"tick": 2, "x_snapshot": {}, "v_predicted": {"kv_cache_util": 0.5}}
+    }
+    assert client.get("/job/job/plans/2").status_code == 404
+
+    with pool.connection() as conn, conn.transaction():
+        conn.execute("INSERT INTO plan_rank (tick, job_id, rank_id) VALUES (2, 'job', 'B')")
+        conn.execute(
+            "UPDATE plans SET status = 'committed', tick_rationale = 'Move west' WHERE tick = 2"
+        )
+
+    detail = client.get("/job/job").json()
+    (rank,) = detail["placements"]
+    assert (rank["rank_id"], rank["cluster_id"]) == ("B", "west")
+    assert detail["latest_evidence"] == {}
+    history = client.get("/job/job/plans/2").json()
+    assert history["planned_rank_ids"] == ["B"]
+    assert history["tick_rationale"] == "Move west"
+    (evidence,) = history["evidence"]
+    assert (evidence["tick"], evidence["job_id"], evidence["rank_id"]) == (2, "job", "A")
+    assert evidence["y_observed"][METRIC]["values"] == [90]
+    assert "rank_rationale" not in evidence
+
+    with pool.connection() as conn:
+        conn.execute("UPDATE plans SET status = 'committed' WHERE tick = 3")
+    assert client.get("/job/job").json()["placements"] == []
 
 
 def test_read_filters_and_duplicate_batch_rollback(pool):

@@ -1,7 +1,9 @@
 import re
-from typing import Annotated, Literal, Self
+from datetime import datetime
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from src.core.models import Placement
 
 
 class RequestModel(BaseModel):
@@ -104,6 +106,23 @@ class JobSpec(RequestModel):
     job_intent: JobIntent = Field(default_factory=JobIntent)
     engine_config: JobEngineArguments | None = None
     kubernetes_labels: dict[str, str] = Field(default_factory=dict)
+
+    @classmethod
+    def from_row(cls, row: dict) -> Self:
+        """Leave missing intent fields unset so callers can distinguish them from defaults."""
+        intent = {
+            name: row[name] for name in JobIntent.model_fields if row.get(name) not in (None, "NA")
+        }
+        labels = row.get("misc_kubernetes_labels") or []
+        extra_args = row.get("extra_args")
+        return cls(
+            model_id=row["model_id"],
+            job_intent=JobIntent.model_validate(intent),
+            engine_config=(
+                JobEngineArguments(extra_args=extra_args) if extra_args is not None else None
+            ),
+            kubernetes_labels=dict(label.split("=", 1) for label in labels if "=" in label),
+        )
 
 
 class JobSubmission(RequestModel):
@@ -228,3 +247,22 @@ class JobSubmissionRequest(RequestModel):
 class JobSubmissionResponse(RequestModel):
     job_id: str
     status: Literal["queued"] = "queued"
+
+
+class JobDetail(BaseModel):
+    job_id: str
+    kind: Literal["online", "batch"]
+    status: Literal["queued", "pending", "running", "finished", "failed"]
+    spec: JobSpec
+    placements: list[Placement]
+    latest_evidence: dict[str, dict[str, Any]]
+
+
+class JobPlanHistory(BaseModel):
+    job_id: str
+    tick: int
+    telemetry_start: datetime
+    telemetry_end: datetime
+    tick_rationale: str | None
+    planned_rank_ids: list[str]
+    evidence: list[dict[str, Any]]

@@ -180,6 +180,9 @@ class EvidenceService:
             where += sql.SQL(" AND (v_observed IS NOT NULL OR y_observed IS NOT NULL)")
         return self._rows(where, (job_id,), limit=limit)
 
+    def get_rows_for_job_at_tick(self, job_id: str, tick: int) -> list[EvidenceRow]:
+        return self._rows(sql.SQL("job_id = %s AND tick = %s"), (job_id, tick))
+
     def get_recent_outcome_rows(self, limit: int) -> list[EvidenceRow]:
         return self._rows(sql.SQL("y_observed IS NOT NULL"), (), limit=limit)
 
