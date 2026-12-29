@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -12,6 +13,9 @@ from uuid import uuid4
 import psycopg
 import pytest
 from psycopg import sql
+from src.agent.planning.decision import engine_args
+from src.core.models import Placement
+from src.deployment_x import hardware_gpu_memory_gb, materialize_launch_config
 from src.orchestrator.fsm_states import FSMState, TickContext, TickRunner
 from src.orchestrator.runner import next_tick
 from src.system.db.postgres import postgres_pool
@@ -34,6 +38,52 @@ def migration_database():
             yield urlunsplit(parsed._replace(path=f"/{name}"))
         finally:
             conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+def test_seed_example_catalogs_is_opt_in_and_preserves_existing_rows(migration_database):
+    env = {**os.environ, "DATABASE_URL": migration_database}
+    cli = [sys.executable, "-m", "src.service"]
+    subprocess.run([*cli, "--migrate"], env=env, check=True, timeout=60)
+    model = "Qwen/Qwen2.5-7B-Instruct"
+
+    with postgres_pool(migration_database) as pool, pool.connection() as conn:
+        assert not conn.execute("SELECT 1 FROM model_architecture").fetchone()
+        subprocess.run([*cli, "--seed-catalogs"], env=env, check=True, timeout=60)
+        assert conn.execute("SELECT count(*) AS n FROM model_architecture").fetchone() == {"n": 16}
+        engines = conn.execute("SELECT * FROM job_engine_defaults").fetchall()
+        assert len(engines) == 14
+        for row in engines:
+            for gpu in ("H100", "L4"):
+                config = materialize_launch_config(row, gpu)
+                assert config["engine_version"] == "0.33.0"
+                args = engine_args(Placement("demo", "default", "node", 1, 1, 1, **config))
+                assert args["max-num-seqs"] == ("1024" if gpu == "H100" else "256")
+                assert args["max-num-batched-tokens"] == ("8192" if gpu == "H100" else "2048")
+                assert args["kv-cache-dtype"] == "auto"
+
+        hardware = {
+            s["cloud_name"]: s["catalog"] for s in conn.execute("SELECT * FROM hardware_catalog")
+        }
+        assert hardware.keys() == {"aws", "gcp"}
+        assert hardware_gpu_memory_gb(hardware, "aws", "us-east-1", "p5.48xlarge", "H100") == 80
+        assert hardware_gpu_memory_gb(hardware, "gcp", "us-central1", "g2-standard-4", "L4") == 24
+
+        conn.execute(
+            "UPDATE model_architecture SET hidden_size = 123 WHERE model_id = %s", (model,)
+        )
+        conn.execute(
+            "UPDATE job_engine_defaults SET max_model_len = 123 WHERE model_id = %s", (model,)
+        )
+        conn.execute("UPDATE hardware_catalog SET catalog = '{}' WHERE cloud_name = 'aws'")
+        subprocess.run([*cli, "--seed-catalogs"], env=env, check=True, timeout=60)
+        assert conn.execute(
+            "SELECT hidden_size, max_model_len FROM model_architecture JOIN job_engine_defaults "
+            "USING (model_id) WHERE model_id = %s",
+            (model,),
+        ).fetchone() == {"hidden_size": 123, "max_model_len": 123}
+        assert conn.execute(
+            "SELECT catalog FROM hardware_catalog WHERE cloud_name = 'aws'"
+        ).fetchone() == {"catalog": {}}
 
 
 def test_concurrent_and_repeated_migrations(migration_database):

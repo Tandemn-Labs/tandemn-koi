@@ -24,6 +24,7 @@ htmlcov/
 logs/
 /plans/
 *.csv
+!/examples/catalogs/*.csv
 data/
 
 # Build
