@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from tandemn.resourcemap.v1alpha1 import resource_map_pb2
 
 from src.core.models import PLACEMENT_LAUNCH_FIELDS, Placement
-from src.system.api.schemas import JobEngineArguments, JobIntent, JobSpec, JobSubmission
+from src.system.api.schemas import JobSpec, JobSubmission
 from src.system.infra.resource_map import _MARKETS, GlobalPlanningSnapshot
 
 type XValue = str | int | float | bool
@@ -91,47 +91,7 @@ def assemble_deployment_x(
 ) -> DeploymentX:
     """Select captured inputs without resolving settings or evaluating a deployment."""
     record = snapshot.get_job_detail(job_id).job
-    intent = JobIntent.model_validate(
-        _without_missing_values(
-            {
-                "target_p99_ttft_ms": record.get("target_p99_ttft_ms"),
-                "target_p99_tpot_ms": record.get("target_p99_tpot_ms"),
-                "deadline_hrs": record.get("deadline_hrs"),
-                "isl_token_avg": record.get("isl_token_avg"),
-                "isl_token_min": record.get("isl_token_min"),
-                "isl_token_max": record.get("isl_token_max"),
-                "isl_distribution_type": record.get("isl_distribution_type"),
-                "osl_token_avg": record.get("osl_token_avg"),
-                "osl_token_min": record.get("osl_token_min"),
-                "osl_token_max": record.get("osl_token_max"),
-                "osl_distribution_type": record.get("osl_distribution_type"),
-                "request_arrival_rate": record.get("request_arrival_rate"),
-                "max_concurrent_streaming": record.get("max_concurrent_streaming"),
-                "request_arrival_pattern": record.get("request_arrival_pattern"),
-                "peak_to_mean_ratio": record.get("peak_to_mean_ratio"),
-                "workload_prefix_concentration": record.get("workload_prefix_concentration"),
-                "multi_turn_ratio": record.get("multi_turn_ratio"),
-                "shared_prefix_length_avg": record.get("shared_prefix_length_avg"),
-                "is_session_affinity": record.get("is_session_affinity"),
-                "total_token_budget": record.get("total_token_budget"),
-                "priority_class": record.get("priority_class"),
-                "scheduling_policy": record.get("scheduling_policy"),
-                "router_policy": record.get("router_policy"),
-            }
-        )
-    )
-    job = JobSubmission(
-        kind=record["kind"],
-        spec=JobSpec(
-            model_id=record["model_id"],
-            job_intent=intent,
-            engine_config=(
-                JobEngineArguments(extra_args=record["extra_args"])
-                if record.get("extra_args") is not None
-                else None
-            ),
-        ),
-    )
+    job = JobSubmission(kind=record["kind"], spec=JobSpec.from_row(record))
     cluster = snapshot.get_cluster(placement.cluster_id)
     node = snapshot.get_node_type(*placement.target)
     if placement.tensor_parallelism > node.accelerators_per_node:

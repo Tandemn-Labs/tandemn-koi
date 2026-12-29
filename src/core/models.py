@@ -359,6 +359,13 @@ class Placement:
             raise ValueError("placement min_chains must not exceed max_chains")
 
     @classmethod
+    def from_row(cls, row: dict, *, job_kind: str) -> "Placement":
+        """Read stored intent without including database-only columns."""
+        values = {f.name: row[f.name] for f in fields(cls) if f.name in row}
+        values["role"] = row["role"] or "aggregate"
+        return cls.from_dict(values, job_kind=job_kind)
+
+    @classmethod
     def from_dict(cls, raw: dict, *, job_kind: str | None = None) -> "Placement":
         """Resolve chain bounds using the authoritative job kind."""
         if job_kind is not None and job_kind not in ("online", "batch"):

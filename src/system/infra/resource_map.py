@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from copy import deepcopy
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -86,13 +86,6 @@ def _node_type(resource_map, target: Target):
                         if node.id == target[2]:
                             return node
     raise KeyError(target)
-
-
-def _stored_placement(row, job_kind) -> Placement:
-    """Keep the requested bounds intact until the S0 consistency check."""
-    values = {f.name: row[f.name] for f in fields(Placement) if f.name in row}
-    values["role"] = row["role"] or "aggregate"
-    return Placement.from_dict(values, job_kind=job_kind)
 
 
 @dataclass
@@ -384,7 +377,7 @@ class ResourceMapManager:
             if committed is None and (key in reported or job["status"] in {"running", "pending"}):
                 desired.add(key)
             if key in desired:
-                placements[key] = _stored_placement(row, job["kind"])
+                placements[key] = Placement.from_row(row, job_kind=job["kind"])
         if desired - placements.keys():
             raise ValueError("committed plan references a missing Koi placement")
         for jid, rid in sorted(desired):
