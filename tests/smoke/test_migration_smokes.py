@@ -40,16 +40,14 @@ def migration_database():
             conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
 
 
-def test_seed_example_catalogs_is_opt_in_and_preserves_existing_rows(migration_database):
+def test_migration_seeds_default_catalogs_once(migration_database):
     env = {**os.environ, "DATABASE_URL": migration_database}
-    cli = [sys.executable, "-m", "src.service"]
-    subprocess.run([*cli, "--migrate"], env=env, check=True, timeout=60)
+    command = [sys.executable, "-m", "src.service", "--migrate"]
+    subprocess.run(command, env=env, check=True, timeout=60)
     model = "Qwen/Qwen2.5-7B-Instruct"
 
     with postgres_pool(migration_database) as pool, pool.connection() as conn:
-        assert not conn.execute("SELECT 1 FROM model_architecture").fetchone()
-        subprocess.run([*cli, "--seed-catalogs"], env=env, check=True, timeout=60)
-        assert conn.execute("SELECT count(*) AS n FROM model_architecture").fetchone() == {"n": 16}
+        assert conn.execute("SELECT count(*) AS n FROM model_architecture").fetchone() == {"n": 14}
         engines = conn.execute("SELECT * FROM job_engine_defaults").fetchall()
         assert len(engines) == 14
         for row in engines:
@@ -68,22 +66,24 @@ def test_seed_example_catalogs_is_opt_in_and_preserves_existing_rows(migration_d
         assert hardware_gpu_memory_gb(hardware, "aws", "us-east-1", "p5.48xlarge", "H100") == 80
         assert hardware_gpu_memory_gb(hardware, "gcp", "us-central1", "g2-standard-4", "L4") == 24
 
-        conn.execute(
-            "UPDATE model_architecture SET hidden_size = 123 WHERE model_id = %s", (model,)
-        )
-        conn.execute(
-            "UPDATE job_engine_defaults SET max_model_len = 123 WHERE model_id = %s", (model,)
-        )
-        conn.execute("UPDATE hardware_catalog SET catalog = '{}' WHERE cloud_name = 'aws'")
-        subprocess.run([*cli, "--seed-catalogs"], env=env, check=True, timeout=60)
+        with conn.transaction():
+            conn.execute(
+                "UPDATE model_architecture SET hidden_size = 123 WHERE model_id = %s", (model,)
+            )
+            conn.execute(
+                "UPDATE job_engine_defaults SET max_model_len = 123 WHERE model_id = %s", (model,)
+            )
+            conn.execute("UPDATE hardware_catalog SET catalog = '{}' WHERE cloud_name = 'aws'")
+            conn.execute("DELETE FROM hardware_catalog WHERE cloud_name = 'gcp'")
+        subprocess.run(command, env=env, check=True, timeout=60)
         assert conn.execute(
             "SELECT hidden_size, max_model_len FROM model_architecture JOIN job_engine_defaults "
             "USING (model_id) WHERE model_id = %s",
             (model,),
         ).fetchone() == {"hidden_size": 123, "max_model_len": 123}
-        assert conn.execute(
-            "SELECT catalog FROM hardware_catalog WHERE cloud_name = 'aws'"
-        ).fetchone() == {"catalog": {}}
+        assert conn.execute("SELECT cloud_name, catalog FROM hardware_catalog").fetchall() == [
+            {"cloud_name": "aws", "catalog": {}}
+        ]
 
 
 def test_concurrent_and_repeated_migrations(migration_database):
@@ -136,8 +136,11 @@ def test_concurrent_and_repeated_migrations(migration_database):
         assert next_tick(pool, None) == 2
 
     with psycopg.connect(migration_database) as conn:
-        assert conn.execute("SELECT version FROM schema_migrations").fetchall() == [
-            ("20261109000000",)
+        assert conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [
+            ("20261109000000",),
+            ("20261109000001",),
         ]
         assert conn.execute(
             """

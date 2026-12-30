@@ -720,6 +720,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                     "INSERT INTO job_engine_defaults (model_id, engine_name, max_num_seq) VALUES (%s, %s, %s)",
                     ("model", engine, Jsonb([{"gpu_type": "H100", "value": 128}])),
                 )
+            conn.execute("DELETE FROM hardware_catalog")
             conn.execute(
                 "INSERT INTO hardware_catalog (cloud_name, catalog) VALUES (%s, %s)",
                 ("aws", Jsonb({"marker": "original"})),
@@ -829,7 +830,7 @@ class GlobalPlanningSnapshotPostgresTests(unittest.TestCase):
                 "queued",
             )
             conn.execute(
-                "UPDATE job_engine_defaults SET max_num_seq = %s",
+                "UPDATE job_engine_defaults SET max_num_seq = %s WHERE model_id = 'model'",
                 (Jsonb([{"gpu_type": "H100", "value": 256}]),),
             )
 

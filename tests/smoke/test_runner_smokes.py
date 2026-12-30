@@ -6,7 +6,10 @@ import tempfile
 import time
 import types
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from itertools import pairwise
+from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import DEFAULT, Mock, patch
 
@@ -428,95 +431,74 @@ class RunnerSmokeTests(unittest.TestCase):
         self.assertAlmostEqual(sum(call.args[0] for call in sleep.call_args_list), 0.25)
         self.assertTrue(all(call.args[0] <= 0.1 for call in sleep.call_args_list))
 
-    def test_run_ticks_all_trace_persists_llm_calls_and_agent_events(self):
-        """All trace mode persists LLM calls and agent events."""
+    def test_trace_never_enables_llm_logging(self):
+        """Replay is independent of the opt-in model transcript."""
         agent = _Agent()
+        agent.trace.events = [
+            {"kind": "search_opened"},
+            {"kind": "tool_call", "error": "secret"},
+            {"kind": "repl_exec", "code": "secret"},
+        ]
         llm = _LLM()
+        llm.calls = [{"response": "secret"}, {"error": "secret"}]
+        for trace in ("no-llm", "errors", "all"):
+            with self.subTest(trace=trace), redirect_stdout(StringIO()) as stdout:
+                logger = DebugLogger(None, trace=trace)
+                logger.write_llm_event("llm_call", tick=1, response="secret")
+                logger.persist_runner_tick(_Context(1), agent, llm)
+                self.assertNotIn("secret", stdout.getvalue())
+                events = [json.loads(line) for line in stdout.getvalue().splitlines()]
+                expected = ["tick_summary", "agent_summary"]
+                if trace == "all":
+                    expected.append("agent_trace")
+                    self.assertEqual(events[-1]["payload"]["events"], [{"kind": "search_opened"}])
+                self.assertEqual([event["kind"] for event in events], expected)
+
+    def test_logging_defaults_and_invalid_values(self):
+        with patch.dict(runner.os.environ, {}, clear=True):
+            args = runner.parse_args([])
+            self.assertEqual(args.log_output, "file")
+            self.assertFalse(args.log_llm)
+            for key in ("KOI_LOG_OUTPUT", "KOI_LOG_LLM"):
+                with patch.dict(runner.os.environ, {key: "invalid"}), self.assertRaises(SystemExit):
+                    runner.parse_args([])
+
+    def test_main_routes_events_and_process_logs(self):
+        agent = _Agent()
 
         def run_tick(tick):
-            agent.trace.events.append({"kind": "repl_exec", "tick": tick})
-            llm.calls.append({"elapsed_sec": 0.1, "messages": [], "response": "ok"})
+            agent.log_llm("llm_call", tick=tick, response="secret")
             return _Context(tick)
 
-        with tempfile.TemporaryDirectory() as log_dir:
-            debug_logger = DebugLogger(log_dir, trace="all", run_id="test-run")
-            code = runner.run_ticks(
-                pool=self.pool,
-                agent=agent,
-                llm=llm,
-                requested_tick=None,
-                ticks=1,
-                run_tick_fn=run_tick,
-                debug_logger=debug_logger,
-            )
-            events = [
-                json.loads(line) for line in debug_logger.events_path.read_text().splitlines()
-            ]
-
-        self.assertEqual(code, 0)
-        self.assertEqual(agent.trace.events, [])
-        self.assertEqual(llm.calls, [])
-        self.assertEqual(
-            [event["kind"] for event in events],
-            ["tick_summary", "llm_summary", "agent_summary", "llm_calls", "agent_trace"],
-        )
-        self.assertEqual(events[3]["payload"]["calls"][0]["response"], "ok")
-        self.assertEqual(events[4]["payload"]["events"][0]["kind"], "repl_exec")
-
-    def test_run_ticks_no_llm_trace_omits_llm_output(self):
-        """No-LLM trace mode retains decision metadata without transcripts."""
-        agent = _Agent()
-        llm = _LLM()
-
-        def run_tick(tick):
-            agent.trace.events.append({"kind": "repl_exec", "tick": tick})
-            llm.calls.append({"elapsed_sec": 0.1, "messages": [], "response": "secret"})
-            return _Context(tick)
-
-        with tempfile.TemporaryDirectory() as log_dir:
-            debug_logger = DebugLogger(log_dir, trace="no-llm", run_id="no-llm-test")
-            runner.run_ticks(
-                pool=self.pool,
-                agent=agent,
-                llm=llm,
-                requested_tick=None,
-                ticks=1,
-                run_tick_fn=run_tick,
-                debug_logger=debug_logger,
-            )
-            events = [
-                json.loads(line) for line in debug_logger.events_path.read_text().splitlines()
-            ]
-
-        self.assertEqual(
-            [event["kind"] for event in events], ["tick_summary", "llm_summary", "agent_summary"]
-        )
-        self.assertNotIn("responses", events[1]["payload"])
-
-    def test_errors_trace_writes_failed_llm_metadata_only(self):
-        """Error trace mode excludes prompts and responses from failed calls."""
-        llm = types.SimpleNamespace(
-            calls=[
-                {
-                    "call_index": 0,
-                    "elapsed_sec": 0.1,
-                    "error": "RuntimeError('boom')",
-                }
-            ]
-        )
-
-        with tempfile.TemporaryDirectory() as log_dir:
-            debug_logger = DebugLogger(log_dir, trace="errors", run_id="errors-test")
-            debug_logger.persist_runner_tick(_Context(1), _Agent(), llm)
-            events = [
-                json.loads(line) for line in debug_logger.events_path.read_text().splitlines()
-            ]
-
-        self.assertEqual(
-            [event["kind"] for event in events],
-            ["tick_summary", "llm_summary", "agent_summary", "llm_errors"],
-        )
-        self.assertEqual(events[3]["payload"]["calls"][0]["error"], "RuntimeError('boom')")
+        for mode in ("file", "stdout"):
+            with (
+                self.subTest(mode=mode),
+                tempfile.TemporaryDirectory() as root,
+                patch.dict(runner.os.environ, KOI_LOG_OUTPUT=mode, KOI_LOG_LLM="true"),
+                redirect_stdout(StringIO()) as stdout,
+                redirect_stderr(StringIO()) as stderr,
+            ):
+                log_dir = Path(root) / "logs"
+                code = runner.main(
+                    ["--log-dir", str(log_dir), "--run-id", "test"],
+                    build_runner_fn=Mock(return_value=(object(), object(), agent, _LLM())),
+                    run_tick_fn=run_tick,
+                )
+                self.assertEqual(code, 0)
+                self.assertIn("starting koi tick", stderr.getvalue())
+                self.assertNotIn("secret", stderr.getvalue())
+                kinds = [json.loads(line)["kind"] for line in stdout.getvalue().splitlines()]
+                if mode == "file":
+                    self.assertEqual(kinds, ["llm_call", "llm_summary"])
+                    process = (log_dir / "test/runner.log").read_text()
+                    events = (log_dir / "test/events.jsonl").read_text()
+                    self.assertIn("starting koi tick", process)
+                    self.assertIn("tick_summary", events)
+                    self.assertNotIn("secret", process + events)
+                else:
+                    self.assertFalse(log_dir.exists())
+                    self.assertEqual(kinds[:2], ["run_manifest", "llm_call"])
+                    self.assertEqual(kinds[2:], ["tick_summary", "llm_summary", "agent_summary"])
 
     def test_surrogate_logging_respects_trace_detail(self):
         trace = {
