@@ -237,9 +237,9 @@ class ServiceStartupTests(unittest.TestCase):
             patch.object(service.os, "execvp") as execvp,
         ):
             with self.assertRaisesRegex(SystemExit, "DATABASE_URL is required"):
-                service.main(["--migrate"])
+                service.main(["migrate"])
             with self.assertRaisesRegex(SystemExit, "must be used on its own"):
-                service.main(["--migrate", "--ticks", "1"])
+                service.main(["migrate", "--ticks", "1"])
         execvp.assert_not_called()
 
     def test_starts_service_without_running_database_migrations(self):

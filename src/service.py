@@ -173,11 +173,11 @@ async def run_service(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Apply migrations or start the service."""
     args = sys.argv[1:] if argv is None else argv
-    if "--migrate" in args:
-        if args != ["--migrate"]:
-            raise SystemExit("--migrate must be used on its own")
+    if args and args[0] == "migrate":
+        if len(args) != 1:
+            raise SystemExit("migrate must be used on its own")
         if not os.environ.get("DATABASE_URL"):
-            raise SystemExit("DATABASE_URL is required for --migrate")
+            raise SystemExit("DATABASE_URL is required for migrate")
         migrations = Path(__file__).resolve().parents[1] / "db" / "migrations"
         os.execvp(
             "dbmate",

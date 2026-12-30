@@ -19,14 +19,14 @@ Set `DATABASE_URL` to a dedicated test database. From a Koi checkout with
 `dbmate` on `PATH`:
 
 ```bash
-.venv/bin/python -m src.service --migrate
+.venv/bin/python -m src.service migrate
 ```
 
 From the image, using a Docker network that can reach PostgreSQL:
 
 ```bash
 docker build -t koi:local .
-docker run --rm --network "$KOI_NETWORK" -e DATABASE_URL koi:local --migrate
+docker run --rm --network "$KOI_NETWORK" -e DATABASE_URL koi:local migrate
 ```
 
 ## Changing the defaults

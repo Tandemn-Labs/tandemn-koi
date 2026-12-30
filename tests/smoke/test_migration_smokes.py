@@ -42,7 +42,7 @@ def migration_database():
 
 def test_migration_seeds_default_catalogs_once(migration_database):
     env = {**os.environ, "DATABASE_URL": migration_database}
-    command = [sys.executable, "-m", "src.service", "--migrate"]
+    command = [sys.executable, "-m", "src.service", "migrate"]
     subprocess.run(command, env=env, check=True, timeout=60)
     model = "Qwen/Qwen2.5-7B-Instruct"
 

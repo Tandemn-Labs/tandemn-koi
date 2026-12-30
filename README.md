@@ -144,7 +144,7 @@ Run the migration to create the schema and load the bundled
 
 ```bash
 # Set DATABASE_URL to the target PostgreSQL database first.
-.venv/bin/python -m src.service --migrate
+.venv/bin/python -m src.service migrate
 ```
 
 Run the planning loop from this repo root:
