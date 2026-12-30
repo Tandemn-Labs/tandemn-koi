@@ -38,15 +38,12 @@ Example, Gemma 3 27B served locally by vLLM:
         config={"k_p": 3, "k_max": 4},
     )
 
-Use stdout_limit to bound each tool-result preview in the transcript.
+Use stdout_limit to bound tool results sent back to the model, not the logs.
 """
 
-import logging
 import time
 from threading import Lock
 from typing import Any, cast
-
-log = logging.getLogger("koi.llm_clients")
 
 
 class OpenAICompatClient:
@@ -160,23 +157,15 @@ class OpenAICompatClient:
 class RecordingLLMClient:
     """Wrap an LLM client and retain request/response transcripts."""
 
-    def __init__(
-        self,
-        inner,
-        *,
-        live: bool = False,
-        print_messages: bool = False,
-        log_string_limit: int = 1200,
-    ):
+    def __init__(self, inner):
         """Create a recording wrapper around an object exposing ``complete``."""
         self.inner = inner
-        self.live = bool(live)
-        self.print_messages = bool(print_messages)
-        self.log_string_limit = int(log_string_limit)
         self.calls: list[dict[str, Any]] = []
         self._record_lock = Lock()
 
-    def complete(self, messages: list[dict[str, str]], *, deadline: float | None = None) -> str:
+    def complete(
+        self, messages: list[dict[str, str]], *, deadline: float | None = None, log_llm=None
+    ) -> str:
         """Run one completion, record it, and return the assistant text."""
         # Reserve the transcript slot before network I/O. A late reply updates only
         # its original record, even after the runner has cleared the tick buffer.
@@ -185,17 +174,6 @@ class RecordingLLMClient:
             call: dict[str, Any] = {"call_index": call_index}
             self.calls.append(call)
         copied_messages = [dict(message) for message in messages]
-        if self.live:
-            log.info("LLM call %d started", call_index)
-            if self.print_messages:
-                for message in copied_messages:
-                    log.info(
-                        "LLM call %d [%s]\n%s",
-                        call_index,
-                        message.get("role", "unknown"),
-                        self._compact(message.get("content", "")),
-                    )
-
         started = time.monotonic()
         try:
             if isinstance(self.inner, OpenAICompatClient):
@@ -208,19 +186,15 @@ class RecordingLLMClient:
         except Exception as exc:
             elapsed = round(time.monotonic() - started, 3)
             call.update(elapsed_sec=elapsed, error=repr(exc))
+            if log_llm:
+                log_llm("llm_call", messages=copied_messages, **call)
             raise
 
         elapsed = round(time.monotonic() - started, 3)
         call.update(elapsed_sec=elapsed, messages=copied_messages, response=response)
-        if self.live:
-            log.info("LLM response %d (%.3fs)\n%s", call_index, elapsed, self._compact(response))
+        if log_llm:
+            log_llm("llm_call", **call)
         return response
-
-    def _compact(self, text: str) -> str:
-        """Return a bounded text preview for live logs."""
-        if self.log_string_limit <= 0 or len(text) <= self.log_string_limit:
-            return text
-        return text[: self.log_string_limit] + f"\n... [truncated at {self.log_string_limit} chars]"
 
 
 class MockLLMClient:

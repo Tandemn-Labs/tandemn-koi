@@ -121,9 +121,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--wall-clock-sec", type=float, default=240.0)
     parser.add_argument("--stdout-limit", type=int, default=10000)
     parser.add_argument("--error-limit", type=int, default=30)
-    parser.add_argument("--live-agent", action="store_true")
-    parser.add_argument("--print-llm", action="store_true")
-    parser.add_argument("--log-string-limit", type=int, default=1200)
     parser.add_argument("--log-level", default=os.getenv("KOI_LOG_LEVEL", "INFO"))
     parser.add_argument("--log-dir", default=os.getenv("KOI_LOG_DIR", "logs/koi"))
     parser.add_argument(
@@ -159,6 +156,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--rust-log", default=os.getenv("RUST_LOG", "warn"))
     args = parser.parse_args(argv)
+    args.log_output = os.getenv("KOI_LOG_OUTPUT", "file")
+    if args.log_output not in ("file", "stdout"):
+        parser.error("KOI_LOG_OUTPUT must be file or stdout")
+    log_llm = os.getenv("KOI_LOG_LLM", "false").lower()
+    if log_llm not in ("true", "false"):
+        parser.error("KOI_LOG_LLM must be true or false")
+    args.log_llm = log_llm == "true"
     if args.partial_online_admission not in PARTIAL_ONLINE_ADMISSION_MODES:
         parser.error(
             "--partial-online-admission must be one of: "
@@ -226,6 +230,8 @@ def resolve_llm_settings(
 
 def configure_logging(level: str, log_file=None) -> logging.FileHandler | None:
     """Configure process logging for the runner."""
+    # SDK debug logs include request bodies and bypass the transcript policy.
+    logging.getLogger("openai").setLevel(logging.WARNING)
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     file_handler = logging.FileHandler(log_file, encoding="utf-8") if log_file is not None else None
     if file_handler is not None:
@@ -294,24 +300,18 @@ def build_runner(args: argparse.Namespace, *, pool, resource_map_stub):
         peer_mode=args.surrogate_peer_mode,
         lower_quantile=args.surrogate_lower_quantile,
     )
-    llm = (
-        RecordingLLMClient(
-            OpenAICompatClient(
-                base_url=args.openai_base_url,
-                model=args.openai_model,
-                api_key=args.api_key,
-                temperature=args.temperature,
-                max_tokens=args.max_tokens,
-                timeout_sec=args.timeout_sec,
-                token_limit_param=token_limit_param,
-            ),
-            live=args.live_agent,
-            print_messages=args.print_llm,
-            log_string_limit=args.log_string_limit,
+    llm = None
+    if use_llm:
+        client = OpenAICompatClient(
+            base_url=args.openai_base_url,
+            model=args.openai_model,
+            api_key=args.api_key,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            timeout_sec=args.timeout_sec,
+            token_limit_param=token_limit_param,
         )
-        if use_llm
-        else None
-    )
+        llm = RecordingLLMClient(client) if args.log_llm else client
     agent = KoiAgentHarness(
         llm_client=llm,
         specialist_llm_client=llm,
@@ -514,9 +514,14 @@ def main(
         raise SystemExit("DATABASE_URL is required")
     if not args.resource_map_address:
         raise SystemExit("KOI_RESOURCE_MAP_ADDRESS or --resource-map-address is required")
-    debug_logger = DebugLogger(args.log_dir, trace=args.trace, run_id=args.run_id)
+    debug_logger = DebugLogger(
+        args.log_dir if args.log_output == "file" else None,
+        trace=args.trace,
+        run_id=args.run_id,
+        log_llm=args.log_llm,
+    )
     file_handler = configure_logging(args.log_level, debug_logger.runner_log_path)
-    log.info("debug logs: %s", debug_logger.run_dir)
+    log.info("debug logs: %s", debug_logger.run_dir or "stdout")
     shutdown_requested = False
 
     def request_shutdown(_signum, _frame) -> None:
@@ -539,6 +544,8 @@ def main(
             # Bound the RPC without making the frozen Resource Map service manage the channel.
             stub.GetCurrGlobalRM = partial(stub.GetCurrGlobalRM, timeout=10.0)
             runner, _, agent, llm = build_runner_fn(args, pool=pool, resource_map_stub=stub)
+            if args.log_llm:
+                agent.log_llm = debug_logger.write_llm_event
             if hasattr(runner, "should_stop"):
                 runner.should_stop = should_stop
             emit_run_manifest(debug_logger, args)
