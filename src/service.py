@@ -14,7 +14,6 @@ from pathlib import Path
 import uvicorn
 
 from src.system.api.app import app
-from src.system.db.seed_catalogs import seed_catalogs
 
 log = logging.getLogger("koi.service")
 
@@ -172,7 +171,7 @@ async def run_service(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Apply migrations, seed example catalogs, or start the service."""
+    """Apply migrations or start the service."""
     args = sys.argv[1:] if argv is None else argv
     if "--migrate" in args:
         if args != ["--migrate"]:
@@ -198,14 +197,6 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    if "--seed-catalogs" in args:
-        if args != ["--seed-catalogs"]:
-            raise SystemExit("--seed-catalogs must be used on its own")
-        database_url = os.environ.get("DATABASE_URL")
-        if not database_url:
-            raise SystemExit("DATABASE_URL is required for --seed-catalogs")
-        seed_catalogs(database_url)
-        return 0
     return asyncio.run(run_service(args))
 
 

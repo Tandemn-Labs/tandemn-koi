@@ -928,7 +928,7 @@ def test_reused_prediction_processes_repin_the_cutoff_and_workload_on_every_tick
         agent.close()
 
 
-def test_agent_joins_multi_job_specialist_and_ignores_model_supplied_scores():
+def test_agent_joins_multi_job_specialist_and_ignores_model_supplied_scores(capsys):
     snap = snapshot({"a": {}, "b": {}})
     root = MockLLMClient(
         [
@@ -968,10 +968,17 @@ def test_agent_joins_multi_job_specialist_and_ignores_model_supplied_scores():
     )
     predictor = SurrogateComposer(primary=IsolatedBackend(), peer_mode="off")
     harness = KoiAgentHarness(
-        root, child, tool_dependencies=services(predictor), config={"surrogate_call_budget": 8}
+        RecordingLLMClient(root),
+        RecordingLLMClient(child),
+        tool_dependencies=services(predictor),
+        config={"surrogate_call_budget": 8},
     )
+    harness.log_llm = DebugLogger(None, log_llm=True).write_llm_event
     settings = SlowState(tick=1, w_t={TPS: 1.0})
     result = harness.run_agent_loop(snap, settings, None, bound_registry(), 1)
+    logs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    branches = {e["payload"]["branch"] for e in logs if e["kind"] == "llm_call"}
+    assert branches == {"root0", "child1"}
     assert isinstance(result, FleetPlan) and result.score["aggregate_sigma"] == 0
     assert result.budget["misses"] <= 8
     assert all(result.target.values())
@@ -979,6 +986,35 @@ def test_agent_joins_multi_job_specialist_and_ignores_model_supplied_scores():
     assert any(e["name"] == "score_cluster_plans" and e["status"] == "ok" for e in events)
     assert any(e["name"] == "finish" and e["status"] == "error" for e in events)
     assert harness.validate_decision(result, snap, settings) == []
+
+
+def test_llm_logs_keep_full_repl_and_tool_results_without_expanding_model_input(capsys):
+    text = "x" * 12_000 + "end"
+    code = f'inspect(subject="jobs", fields=["job_id"])\n"{text}"'
+    response = f"```repl\n{code}\n```"
+    invalid = {"tool": "inspect", "args": {"subject": text}}
+    model = MockLLMClient([response, json.dumps({"calls": [invalid]})])
+    agent = KoiAgentHarness(
+        RecordingLLMClient(model),
+        tool_dependencies=services(),
+        config={"surrogate_call_budget": 4, "k_max": 2},
+    )
+    agent.log_llm = DebugLogger(None, log_llm=True).write_llm_event
+    agent.run_agent_loop(snapshot(), SlowState(tick=1), None, bound_registry(), 1)
+
+    output = capsys.readouterr()
+    events = [json.loads(line) for line in output.out.splitlines()]
+    assert all(e["tick"] == 1 and e["payload"]["branch"] == "root0" for e in events)
+    first, tool, repl, second, failed = [e["payload"] for e in events]
+    assert first["messages"] == model.calls[0]
+    assert first["response"] == response
+    assert tool["arguments"] == {"subject": "jobs", "fields": ["job_id"]}
+    assert tool["result"]["data"]["items"] == [{"job_id": "job"}]
+    assert repl["code"] == code and repl["result"] == text
+    assert second["messages"] == model.calls[1]
+    assert json.loads(model.calls[1][-1]["content"])["truncated"] is True
+    assert text in failed["result"]["error"]
+    assert text not in output.err
 
 
 def test_late_model_reply_cannot_enter_next_ticks_transcript():
@@ -1023,7 +1059,7 @@ def test_live_client_obeys_the_search_window_and_records_only_provider_reported_
     assert not agent.validate_decision(plan, world, state)
     assert 0 < request.with_options.call_args.kwargs["timeout"] <= 10 * 195 / 240
     assert request.with_options.call_args.kwargs["max_retries"] == 0
-    summary = DebugLogger._llm_summary(client, include_responses=False)
+    summary = DebugLogger._llm_summary(client)
     assert summary["reported_tokens"]["total_tokens"] == 330
     with pytest.raises(TimeoutError):
         client.complete([], deadline=time.monotonic() - 1)

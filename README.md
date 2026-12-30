@@ -139,13 +139,12 @@ src/
 
 ## Running Koi
 
-For a demo or test database, migrate and then optionally load the bundled
-[example catalogs](examples/catalogs/README.md). Koi does not seed them on startup.
+Run the migration to create the schema and load the bundled
+[default catalogs](examples/catalogs/README.md). Koi does not reseed on startup.
 
 ```bash
 # Set DATABASE_URL to the target PostgreSQL database first.
 .venv/bin/python -m src.service --migrate
-.venv/bin/python -m src.service --seed-catalogs
 ```
 
 Run the planning loop from this repo root:
