@@ -24,9 +24,10 @@ COPY examples/catalogs/ ./examples/catalogs/
 
 RUN groupadd --system --gid 10001 koi \
     && useradd --system --uid 10001 --gid koi --create-home --home-dir /home/koi koi \
-    && install -d --owner=koi --group=koi logs/koi plans
+    && install -d --owner=koi --group=koi plans
 
 ENV PATH="/app/koi/.venv/bin:$PATH"
+ENV KOI_LOG_OUTPUT=stdout KOI_LOG_DIR=/home/koi/logs/koi
 
 USER koi
 

@@ -115,6 +115,7 @@ class ToolRegistry:
         self.root = jobs is None
         self.scope = frozenset(session.solver.jobs if jobs is None else jobs)
         self.delegate = delegate
+        self.log_llm = None
         self.finished = False
         self.names = ROOT_TOOLS if self.root else SPECIALIST_TOOLS
 
@@ -181,7 +182,7 @@ class ToolRegistry:
             AttributeError,
             SyntaxError,
         ) as exc:
-            output = {"status": "error", "error": f"{type(exc).__name__}: {exc}"[:400]}
+            output = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
         output.update(
             tick=s.snapshot.tick,
             budget=s.pool.status(),
@@ -189,6 +190,13 @@ class ToolRegistry:
             revision=s.revision["policy"],
             warnings=[],
         )
+        if self.log_llm:
+            self.log_llm("llm_tool", name=name, arguments=arguments, result=output)
+        if output["status"] == "error":
+            # TODO (hetarth):
+            # 400 char limit error to the planner, not stdout
+            # re-visit if needed
+            output["error"] = output["error"][:400]
         s.trace.add(
             "tool_call",
             name=name,

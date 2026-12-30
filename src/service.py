@@ -96,6 +96,7 @@ async def run_service(argv: list[str]) -> int:
             port=HTTP_PORT,
             workers=1,
             reload=False,
+            log_config=None,  # Use the supervisor's stderr handler for HTTP access logs too.
             timeout_graceful_shutdown=HTTP_SHUTDOWN_TIMEOUT_SEC,
         )
     )

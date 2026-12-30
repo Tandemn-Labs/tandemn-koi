@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sys
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -37,58 +39,54 @@ _COMPACT_LIMITS = {
 
 
 class DebugLogger:
-    """Write runner debug events to a per-run JSONL file."""
+    """Write JSONL events to a per-run file, or stdout when no directory is supplied."""
 
-    def __init__(self, log_dir: str | Path, trace: str = "no-llm", run_id: str | None = None):
-        """Create the run log directory and event paths."""
+    def __init__(
+        self,
+        log_dir: str | Path | None,
+        trace: str = "no-llm",
+        run_id: str | None = None,
+        *,
+        log_llm: bool = False,
+    ):
         if trace not in {"no-llm", "errors", "all"}:
             raise ValueError("trace must be 'no-llm', 'errors', or 'all'")
         self.trace = trace
+        self.log_llm = log_llm
         self.run_id = run_id or self._default_run_id()
-        self.run_dir = Path(log_dir) / self.run_id
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.runner_log_path = self.run_dir / "runner.log"
-        self.events_path = self.run_dir / "events.jsonl"
+        self._stdout = logging.Logger("koi.events", level=logging.INFO)
+        self._stdout.addHandler(logging.StreamHandler(sys.stdout))
+        self.run_dir = Path(log_dir) / self.run_id if log_dir is not None else None
+        self.runner_log_path = self.run_dir / "runner.log" if self.run_dir else None
+        self.events_path = self.run_dir / "events.jsonl" if self.run_dir else None
+        if self.run_dir:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
 
     def persist_runner_tick(self, ctx: Any, agent: Any, llm: Any) -> None:
-        """Persist one tick's runner, agent, and LLM debug records."""
+        """Persist tick summaries and optional replay data, never model transcripts."""
         self.write_event("tick_summary", self._tick_summary(ctx), tick=getattr(ctx, "tick", None))
-        self.write_event(
-            "llm_summary",
-            self._llm_summary(llm, include_responses=self.trace == "all"),
-            tick=getattr(ctx, "tick", None),
-        )
+        if self.log_llm and llm is not None:
+            self.write_event("llm_summary", self._llm_summary(llm), tick=ctx.tick, stdout=True)
         self.write_event(
             "agent_summary", self._agent_summary(agent), tick=getattr(ctx, "tick", None)
         )
-        if self.trace == "errors":
-            errors = [
-                {
-                    "call_index": call.get("call_index"),
-                    "elapsed_sec": call.get("elapsed_sec"),
-                    "error": call["error"],
-                }
-                for call in getattr(llm, "calls", []) or []
-                if call.get("error")
-            ]
-            if errors:
-                self.write_event("llm_errors", {"calls": errors}, tick=getattr(ctx, "tick", None))
         if self.trace == "all":
             decision = getattr(ctx, "validated_plan", None)
             if isinstance(decision, FleetPlan):
                 # The compact state preview may truncate ranks. Preserve the complete handoff.
                 self.write_event("fleet_target", decision.to_dict(), tick=decision.tick)
-            self.write_event(
-                "llm_calls",
-                {"calls": list(getattr(llm, "calls", []) or [])},
-                tick=getattr(ctx, "tick", None),
-            )
             trace = getattr(agent, "trace", None)
-            self.write_event(
-                "agent_trace",
-                {"events": list(getattr(trace, "events", []) or [])},
-                tick=getattr(ctx, "tick", None),
-            )
+            # TODO (hetarth): improve the logging in the next version of koi
+            # currently we won't support these cases:
+            # Failed REPL execution as a complete event
+            # Original Context after compaction
+            # and below functions
+            # Tool errors, analysis programs and proposed hypotheses can contain raw model text.
+            model_events = {"tool_call", "repl_exec", "analysis_created", "contrast_queued"}
+            events = [
+                event for event in getattr(trace, "events", []) if event["kind"] not in model_events
+            ]
+            self.write_event("agent_trace", {"events": events}, tick=ctx.tick)
 
     def persist_state(self, state: Any, ctx: Any) -> None:
         """Persist one compact FSM state snapshot."""
@@ -107,8 +105,15 @@ class DebugLogger:
         kind = "surrogate_prediction_failed" if failed else "surrogate_prediction"
         self.write_event(kind, payload, tick=tick)
 
-    def write_event(self, kind: str, payload: dict[str, Any], tick: int | None = None) -> None:
-        """Append one structured event to ``events.jsonl``."""
+    def write_llm_event(self, kind: str, *, tick: int, **payload: Any) -> None:
+        """Keep transcripts on stdout even when planning diagnostics go to disk."""
+        if self.log_llm:
+            self.write_event(kind, payload, tick, stdout=True)
+
+    def write_event(
+        self, kind: str, payload: dict[str, Any], tick: int | None = None, *, stdout: bool = False
+    ) -> None:
+        """Write one complete JSON record per line."""
         record = {
             "ts": datetime.now(UTC).isoformat(),
             "run_id": self.run_id,
@@ -116,8 +121,12 @@ class DebugLogger:
             "kind": kind,
             "payload": payload,
         }
-        with self.events_path.open("a", encoding="utf-8") as file:
-            file.write(json.dumps(record, default=_json_default, sort_keys=True) + "\n")
+        line = json.dumps(record, default=_json_default)
+        if stdout or self.events_path is None:
+            self._stdout.info(line)
+        else:
+            with self.events_path.open("a", encoding="utf-8") as file:
+                file.write(line + "\n")
 
     @staticmethod
     def _default_run_id() -> str:
@@ -151,8 +160,8 @@ class DebugLogger:
         return summary
 
     @staticmethod
-    def _llm_summary(llm: Any, *, include_responses: bool) -> dict[str, Any]:
-        """Return LLM call metadata without leaking responses unless requested."""
+    def _llm_summary(llm: Any) -> dict[str, Any]:
+        """Return per-tick LLM timing and token counts."""
         calls = list(getattr(llm, "calls", []) or [])
         summary: dict[str, Any] = {
             "call_count": len(calls),
@@ -166,8 +175,6 @@ class DebugLogger:
                 for name in ("prompt_tokens", "completion_tokens", "total_tokens")
             }
             summary["calls_with_usage"] = len(usage)
-        if include_responses:
-            summary["responses"] = [_preview(call.get("response", "")) for call in calls]
         return summary
 
     @staticmethod

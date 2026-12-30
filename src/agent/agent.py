@@ -6,6 +6,7 @@ import math
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import partial
 
 from src.agent.llm_clients import OpenAICompatClient, RecordingLLMClient
 from src.agent.planning.decision import FleetPlan, complete_target, project_cluster_plans
@@ -89,6 +90,8 @@ class Investigation:
             local = self.workspace.copy()
             program = Workspace(local, self.tools.session.search_deadline, self.tools.dispatch)
             value = program.run(text)
+            if self.tools.log_llm:
+                self.tools.log_llm("llm_repl", code=text, result=value)
             if len(json.dumps(local, default=str)) > 4_000_000:
                 raise ValueError("workspace limit")
             self.workspace = local
@@ -176,6 +179,7 @@ class KoiAgentHarness:
             resource_map=resource_map,
         )
         self.trace = AgentTrace()
+        self.log_llm = None
         self.session: SearchSession | None = None
         self._feedback: list[str] | None = None
         self._playbook: dict = {}
@@ -363,16 +367,19 @@ class KoiAgentHarness:
                 )
             branch.messages.append({"role": "user", "content": payload})
             client = self.llm if branch.tools.root else self.specialist
-            options = (
-                {"deadline": s.search_deadline}
-                if isinstance(client, (RecordingLLMClient, OpenAICompatClient))
-                else {}
-            )
+            options = {}
+            if isinstance(client, (RecordingLLMClient, OpenAICompatClient)):
+                options["deadline"] = s.search_deadline
+            if isinstance(client, RecordingLLMClient):
+                options["log_llm"] = branch.tools.log_llm
             future = executor.submit(client.complete, list(branch.messages), **options)
             pending[future] = branch
 
         def start(ref, question, scope, allowance):
             tools = ToolRegistry(s, jobs=scope, delegate=delegate if scope is None else None)
+            if self.log_llm:
+                # Replies can arrive after the next tick has started.
+                tools.log_llm = partial(self.log_llm, tick=s.snapshot.tick, branch=ref)
             catalog = [tools.describe(n) for n in tools.names]
             prompt = _PROTOCOL + "\nBrief: " + question + "\nTools: " + json.dumps(catalog)
             branch = Investigation(ref, tools, allowance, [{"role": "system", "content": prompt}])
@@ -424,6 +431,8 @@ class KoiAgentHarness:
                         else:
                             branch.errors = 0
                     except Exception as exc:
+                        if branch.tools.log_llm and future.exception() is None:
+                            branch.tools.log_llm("llm_turn_error", error=repr(exc))
                         outputs = [{"status": "error", "error": str(exc)[:300]}]
                         branch.errors += 1
                     s.trace.add(
