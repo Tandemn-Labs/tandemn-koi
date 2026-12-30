@@ -2722,14 +2722,14 @@ wheels = [
 
 [[package]]
 name = "tandemn-resource-map"
-version = "0.0.1"
+version = "0.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/60/3f1267711b181b0d736ddb5088261a832c11d99385b755d6b6766af69e23/tandemn_resource_map-0.0.1-py3-none-any.whl", hash = "sha256:6d15d0411a114d843ed04eb13a55a1d2c9506d515bd522b4401e72705e936086", size = 14054, upload-time = "2026-12-21T10:33:50.982Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/93/142635d09cd235edf9d75acf7c224b3e60a67c44caedda9de578c7a3deee/tandemn_resource_map-0.0.3-py3-none-any.whl", hash = "sha256:33024c5cb1f80de2bf0601c751d2e9a2839ec779c46e6e5ba8355aabad54961f", size = 14081, upload-time = "2026-12-30T23:53:21.337Z" },
 ]
 
 [[package]]
@@ -3104,7 +3104,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "scipy", specifier = ">=1.11.0" },
     { name = "sqlalchemy", specifier = ">=2.0" },
-    { name = "tandemn-resource-map", specifier = "==0.0.1" },
+    { name = "tandemn-resource-map", specifier = "==0.0.3" },
     { name = "uvicorn", specifier = ">=0.32" },
 ]
 

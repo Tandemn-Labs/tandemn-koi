@@ -17,7 +17,7 @@ dependencies = [
     "pyyaml>=6.0",
     "scipy>=1.11.0",
     "sqlalchemy>=2.0",
-    "tandemn-resource-map==0.0.1",
+    "tandemn-resource-map==0.0.3",
     "uvicorn>=0.32",
 ]
 
