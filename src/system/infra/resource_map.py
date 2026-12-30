@@ -72,7 +72,7 @@ def placement_environment(placement: Placement, snapshot) -> EnvLabel:
         _MARKETS[node.availability_model],
         cluster.provider,
         cluster.region,
-        node.zone,
+        "unknown",  # TODO (hetarth): zone will be made available in the sooner releases.
         node.accelerator_model,
     )
 

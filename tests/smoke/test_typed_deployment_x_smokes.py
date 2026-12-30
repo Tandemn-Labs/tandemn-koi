@@ -126,6 +126,7 @@ class TypedDeploymentXSmokeTests(unittest.TestCase):
 
     def test_proposed_and_observed_ranks_export_identical_facts(self):
         proposed_features = self.export()
+        self.assertNotIn("zone", proposed_features)
         rm = resource_map()
         proposed = rank(tp=4, pp=2, maximum=3, rank_id="observed", rank_traffic_share=0.4)
         observe(rm, "job", proposed, chains=1)
@@ -255,7 +256,6 @@ class TypedDeploymentXSmokeTests(unittest.TestCase):
         cluster.cluster.provider = ""
         cluster.cluster.region = ""
         node = cluster.capacity_pools[0].node_types[0]
-        node.zone = ""
         node.price_per_node_hour = ""
         node.availability_model = resource_map_pb2.AVAILABILITY_MODEL_UNSPECIFIED
         node.intra_node_interconnect = ""

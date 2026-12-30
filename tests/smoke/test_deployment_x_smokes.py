@@ -39,7 +39,7 @@ from src.orchestrator.fsm_states import TickContext, TickRunner
 from src.system.infra.metrics.base import RankObservations
 
 ENV = "reserved|aws|us-east-2|use2-az3|H100"
-ENV_LABEL = tuple(ENV.split("|"))
+ENV_LABEL = ("reserved", "aws", "us-east-2", "unknown", "H100")
 START = datetime(2026, 11, 19, tzinfo=UTC)
 END = START + timedelta(minutes=5)
 
@@ -222,7 +222,6 @@ def _snapshot():
                 "market": "reserved",
                 "cloud": "aws",
                 "region": "us-east-2",
-                "zone": "use2-az3",
                 "gpu_type": "H100",
                 "total": 16,
                 "free": 0,

@@ -188,6 +188,13 @@ def test_concurrent_and_repeated_migrations(migration_database):
             ORDER BY ordinal_position
             """
         ).fetchall() == [("cluster_id", "text"), ("pool_id", "text"), ("node_type_id", "text")]
+        assert not conn.execute(
+            """
+            SELECT column_name FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'placement'
+              AND column_name IN ('market', 'cloud', 'region', 'zone', 'accelerator_type')
+            """
+        ).fetchall()
         assert conn.execute(
             """
             SELECT data_type, is_nullable, column_default FROM information_schema.columns

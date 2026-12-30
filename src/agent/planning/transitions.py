@@ -209,9 +209,6 @@ class TransitionModel:
                     self._group("service", job["kind"], job.get("priority_class") or "STANDARD"),
                     self._group("domain", job["kind"], p.cluster_id),
                 }
-                zone = getattr(snapshot.get_node_type(*p.target), "zone", None)
-                if zone:
-                    groups.add(self._group("domain", job["kind"], p.cluster_id, zone))
                 self.ranks[jid, p.rank_id] = (ready, per_chain, min(lower, per_chain), groups)
                 if before:
                     for group in groups:

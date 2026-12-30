@@ -205,7 +205,6 @@ def build_deployment_x(x: DeploymentX) -> XFeatures:
         "weight_quantization_bits": model.weight_quantization_bits,
         "cloud": x.cluster.provider or None,
         "region": x.cluster.region or None,
-        "zone": node.zone or None,
         "market": (
             _MARKETS[node.availability_model]
             if node.availability_model != resource_map_pb2.AVAILABILITY_MODEL_UNSPECIFIED

@@ -59,7 +59,6 @@ def resource_map(*, clusters=("c",), width=8, count=2):
             accelerators_per_node=width,
             total_count=count,
             price_per_node_hour="2",
-            zone="z",
             availability_model=resource_map_pb2.AVAILABILITY_MODEL_RESERVED,
             intra_node_interconnect="NVLink",
         )
@@ -287,7 +286,6 @@ def planning_snapshot(
                 accelerator_model=info.get("gpu_type", parts[-1] if len(parts) == 5 else "H100"),
                 accelerators_per_node=width,
                 total_count=count,
-                zone=parts[3] if len(parts) == 5 else "z",
                 intra_node_interconnect=spec.get("fabric_type", "NVLink"),
                 price_per_node_hour=str(spec.get("price_per_instance_hour", 2)),
                 availability_model=resource_map_pb2.AVAILABILITY_MODEL_RESERVED,
