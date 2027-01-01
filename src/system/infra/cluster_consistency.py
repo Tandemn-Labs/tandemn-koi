@@ -25,10 +25,17 @@ def _mismatch(cluster, placements, expected, committed_tick):
         return (
             f"operator saw plan {cluster.current_tick}, latest committed plan is {committed_tick}"
         )
+
     # TODO (hetarth): this logic seems a bit redundant - we can trim it
     # we trust the operator to report a lot of stuff properly. The biggest check should be'
     # current_tick > committed_tick or no RM is present. Rest is OK!
     # this will lead to even more simplification of check_clusters - consider moving to RM.py
+
+    # TODO (hetarth): TDCP/RM/Operator feedback during plan rejection.
+    #  Otherwise Koi can get blind for the ByteDance case.
+    #  Without explicit feedback a rejected plan and a delayed plan would look the same.
+    #  Plan ACKing is missing in the RM from the operators. That needs to be added.
+
     cid = cluster.cluster.cluster_id
     seen = set()
     for job in cluster.jobs:
