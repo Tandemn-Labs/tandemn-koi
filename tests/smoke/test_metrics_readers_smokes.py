@@ -23,7 +23,12 @@ def _payload(values=None):
         "status": "success",
         "data": {
             "resultType": "matrix",
-            "result": [{"metric": {"job_id": "job_1", "rank_id": "rank_1"}, "values": values}],
+            "result": [
+                {
+                    "metric": {"tandemn_job_id": "job_1", "tandemn_rank_id": "rank_1"},
+                    "values": values,
+                }
+            ],
         },
     }
 
@@ -43,7 +48,7 @@ class PrometheusReaderSmokeTests(unittest.TestCase):
             opener=opener,
         )
         opener.assert_not_called()
-        query = 'sum by (job_id, rank_id) (vllm:num_requests_waiting{job_id="job_1"})'
+        query = 'sum by (tandemn_job_id, tandemn_rank_id) (vllm:num_requests_waiting{tandemn_job_id="job_1"})'
 
         result = reader.query_range(query, start=START, end=END, step_seconds=10)
 
@@ -68,7 +73,7 @@ class PrometheusReaderSmokeTests(unittest.TestCase):
         payload = _payload()
         payload["data"]["result"].append(
             {
-                "metric": {"job_id": "job_1", "rank_id": "rank_2"},
+                "metric": {"tandemn_job_id": "job_1", "tandemn_rank_id": "rank_2"},
                 "values": [[START.timestamp(), "10"], [END.timestamp(), "30"]],
             }
         )
@@ -77,7 +82,7 @@ class PrometheusReaderSmokeTests(unittest.TestCase):
         result = reader.query_range("rank_query", start=START, end=END)
 
         self.assertEqual(
-            [series.labels["rank_id"] for series in result.series], ["rank_1", "rank_2"]
+            [series.labels["tandemn_rank_id"] for series in result.series], ["rank_1", "rank_2"]
         )
         self.assertEqual(result.series[0].values.dtype, np.dtype(np.float64))
         self.assertEqual(result.series[0].timestamps.dtype, np.dtype(np.float64))
@@ -253,7 +258,7 @@ class PrometheusReaderSmokeTests(unittest.TestCase):
 
     def test_invalid_labels_messages_and_raw_histograms_are_rejected(self):
         for changes in (
-            {"metric": {"job_id": 123}},
+            {"metric": {"tandemn_job_id": 123}},
             {"values": "not-a-list"},
             {"histograms": [[START.timestamp(), {"count": "1"}]]},
         ):

@@ -23,7 +23,7 @@ def rank_key(job="job_1", rank="rank_1"):
 
 def series(values, job="job_1", rank="rank_1", timestamps=TIMES, **labels):
     return TimeSeries(
-        {"job_id": job, "rank_id": rank, **labels},
+        {"tandemn_job_id": job, "tandemn_rank_id": rank, **labels},
         np.asarray(timestamps, dtype=float),
         np.asarray(values, dtype=float),
     )
@@ -38,7 +38,9 @@ class FakeReader:
     def query_range(self, query, *, start, end, step_seconds):
         self.calls.append((query, start, end, step_seconds))
         for name, item in self.queries.items():
-            selector = 'cluster_id="cluster_1",job_id="job_1",rank_id="rank_1"'
+            selector = (
+                'tandemn_cluster_id="cluster_1",tandemn_job_id="job_1",tandemn_rank_id="rank_1"'
+            )
             expected = item["expression"].replace("__KOI_RANK_FILTER__", selector)
             if query == expected:
                 return self.results.get(name, QueryResult(()))
@@ -118,8 +120,8 @@ class SGLangAdapterSmokeTests(unittest.TestCase):
         self.assertEqual(set(outputs), set(ranks))
         self.assertEqual(len(reader.calls), 11)
         for query, *_ in reader.calls:
-            self.assertIn('job_id="job_1",rank_id=~"rank_1|rank_2"', query)
-            self.assertIn('job_id="job_2",rank_id="rank_1"', query)
+            self.assertIn('tandemn_job_id="job_1",tandemn_rank_id=~"rank_1|rank_2"', query)
+            self.assertIn('tandemn_job_id="job_2",tandemn_rank_id="rank_1"', query)
             self.assertNotIn("chain_id", query)
 
 

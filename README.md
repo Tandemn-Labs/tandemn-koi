@@ -170,10 +170,11 @@ an old tick reuses its saved bounds but does not make replay restart-safe.
 
 The CLI connects to the TDCP gRPC Resource Map service over plaintext on a
 trusted internal network. The metrics endpoint must already include vLLM,
-SGLang, and DCGM series with `cluster_id`, `job_id`, and `rank_id` labels
-matching the Resource Map. Set `KOI_PROMETHEUS_BEARER_TOKEN` if the endpoint
-requires authentication. Koi writes fleet-wide rank evidence to `master_table`
-using the same `DATABASE_URL` as its planning inputs.
+SGLang, and DCGM series with `tandemn_cluster_id`, `tandemn_job_id`, and
+`tandemn_rank_id` labels matching the Resource Map. Set
+`KOI_PROMETHEUS_BEARER_TOKEN` if the endpoint requires authentication.
+Koi writes fleet-wide rank evidence to `master_table` using the same
+`DATABASE_URL` as its planning inputs.
 
 The Resource Map Python bindings come from PyPI (`tandemn-resource-map`); no
 local TDCP checkout is needed. Build the container with `docker build .`.

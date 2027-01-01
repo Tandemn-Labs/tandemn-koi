@@ -54,15 +54,15 @@ class MetricProfileSmokeTests(unittest.TestCase):
                 profile = json.loads((PROFILE_DIR / filename).read_text())
                 self.assertEqual(profile["version"], 1)
                 self.assertEqual(profile["language"], "promql")
-                self.assertEqual(profile["rank_labels"], ["job_id", "rank_id"])
+                self.assertEqual(profile["rank_labels"], ["tandemn_job_id", "tandemn_rank_id"])
                 self.assertEqual(set(profile["queries"]), expected_queries)
                 for name, item in profile["queries"].items():
                     with self.subTest(profile=filename, input=name):
                         self.assertTrue(item["unit"])
                         self.assertTrue(item["aggregation"])
                         self.assertIn("__KOI_RANK_FILTER__", item["expression"])
-                        self.assertIn("job_id", item["expression"])
-                        self.assertIn("rank_id", item["expression"])
+                        self.assertIn("tandemn_job_id", item["expression"])
+                        self.assertIn("tandemn_rank_id", item["expression"])
                         self.assertNotIn("chain_id", item["expression"])
 
     def test_vllm_counters_get_rates_before_rank_sums(self):
@@ -70,9 +70,9 @@ class MetricProfileSmokeTests(unittest.TestCase):
         for name in ("generated_output_tokens_per_second", "prefill_observations_per_second"):
             with self.subTest(input=name):
                 expression = profile["queries"][name]["expression"]
-                self.assertIn("sum by (job_id, rank_id) (rate(", expression)
+                self.assertIn("sum by (tandemn_job_id, tandemn_rank_id) (rate(", expression)
         self.assertIn(
-            "sum by (le, job_id, rank_id)",
+            "sum by (le, tandemn_job_id, tandemn_rank_id)",
             profile["queries"]["ttft_p99_seconds"]["expression"],
         )
         self.assertIn(
@@ -89,8 +89,8 @@ class MetricProfileSmokeTests(unittest.TestCase):
         ):
             with self.subTest(input=name):
                 expression = profile["queries"][name]["expression"]
-                self.assertIn("sum by (job_id, rank_id)", expression)
-                self.assertTrue(expression.startswith("sum by (job_id, rank_id)"))
+                self.assertIn("sum by (tandemn_job_id, tandemn_rank_id)", expression)
+                self.assertTrue(expression.startswith("sum by (tandemn_job_id, tandemn_rank_id)"))
 
     def test_dcgm_uses_reserved_memory_and_does_not_redifferentiate_rates(self):
         profile = json.loads((PROFILE_DIR / "dcgm_promql.json").read_text())
@@ -120,7 +120,9 @@ class MetricProfileSmokeTests(unittest.TestCase):
         )
         for name in ("ttft_p99_seconds", "tpot_p99_seconds"):
             self.assertIn("histogram_quantile(0.99", queries[name]["expression"])
-            self.assertIn("sum by (le, job_id, rank_id)", queries[name]["expression"])
+            self.assertIn(
+                "sum by (le, tandemn_job_id, tandemn_rank_id)", queries[name]["expression"]
+            )
 
 
 if __name__ == "__main__":

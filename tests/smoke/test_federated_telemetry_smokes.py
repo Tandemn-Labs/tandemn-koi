@@ -33,28 +33,44 @@ def test_collector_routes_frozen_serving_ranks_and_keeps_only_window_samples():
     def query_range(query, *, start, end, step_seconds):
         assert (start, end, step_seconds) == (START, END, 15)
         for rank_id in ("pending", "placement_only", "draining"):
-            assert f'rank_id="{rank_id}"' not in query
+            assert f'tandemn_rank_id="{rank_id}"' not in query
         times = np.array([start.timestamp(), end.timestamp()])
-        if "vllm:generation_tokens_total" in query and 'cluster_id="west"' in query:
+        if "vllm:generation_tokens_total" in query and 'tandemn_cluster_id="west"' in query:
             return QueryResult(
                 tuple(
                     TimeSeries(
-                        {"job_id": job_id, "rank_id": "same"}, times, np.array([99.0, value])
+                        {"tandemn_job_id": job_id, "tandemn_rank_id": "same"},
+                        times,
+                        np.array([99.0, value]),
                     )
                     for job_id, value in (("job_a", 0.0), ("job_b", 17.0))
                 )
             )
         if "sglang:time_to_first_token_seconds_bucket" in query:
             return QueryResult(
-                (TimeSeries({"job_id": "job_a", "rank_id": "sgl"}, times, np.array([0.1, 0.3])),),
+                (
+                    TimeSeries(
+                        {"tandemn_job_id": "job_a", "tandemn_rank_id": "sgl"},
+                        times,
+                        np.array([0.1, 0.3]),
+                    ),
+                ),
                 warnings=("partial response",),
                 infos=("notice",),
             )
-        if "DCGM_FI_PROF_SM_ACTIVE" in query and 'cluster_id="east"' in query:
+        if "DCGM_FI_PROF_SM_ACTIVE" in query and 'tandemn_cluster_id="east"' in query:
             return QueryResult(
                 (
-                    TimeSeries({"job_id": "job_a", "rank_id": "sgl"}, times, np.array([0.2, 0.5])),
-                    TimeSeries({"job_id": "job_a", "rank_id": "empty"}, times[:1], np.array([0.2])),
+                    TimeSeries(
+                        {"tandemn_job_id": "job_a", "tandemn_rank_id": "sgl"},
+                        times,
+                        np.array([0.2, 0.5]),
+                    ),
+                    TimeSeries(
+                        {"tandemn_job_id": "job_a", "tandemn_rank_id": "empty"},
+                        times[:1],
+                        np.array([0.2]),
+                    ),
                 )
             )
         return QueryResult(())
@@ -110,7 +126,9 @@ def test_missing_device_adapter_does_not_discard_engine_metrics():
     frozen = snapshot(rm=rm)
     reader = Mock()
     state = TimeSeries(
-        {"job_id": "job", "rank_id": "r"}, np.array([END.timestamp()]), np.array([0.0])
+        {"tandemn_job_id": "job", "tandemn_rank_id": "r"},
+        np.array([END.timestamp()]),
+        np.array([0.0]),
     )
     reader.query_range.side_effect = lambda query, **_: QueryResult(
         (state,) if "vllm:generation_tokens_total" in query else ()

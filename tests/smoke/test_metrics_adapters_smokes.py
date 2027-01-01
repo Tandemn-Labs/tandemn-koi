@@ -29,7 +29,7 @@ def rank_key(job="job_1", rank="rank_1"):
 
 def series(values, job="job_1", rank="rank_1", timestamps=TIMES, **labels):
     return TimeSeries(
-        {"job_id": job, "rank_id": rank, **labels},
+        {"tandemn_job_id": job, "tandemn_rank_id": rank, **labels},
         np.asarray(timestamps, dtype=float),
         np.asarray(values, dtype=float),
     )
@@ -46,7 +46,8 @@ class FakeReader:
         # A single rank makes the rendered expression directly comparable to its profile.
         for name, item in self.queries.items():
             expected = item["expression"].replace(
-                "__KOI_RANK_FILTER__", 'cluster_id="cluster_1",job_id="job_1",rank_id="rank_1"'
+                "__KOI_RANK_FILTER__",
+                'tandemn_cluster_id="cluster_1",tandemn_job_id="job_1",tandemn_rank_id="rank_1"',
             )
             if query == expected:
                 return self.results.get(name, QueryResult(()))
@@ -178,8 +179,14 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
         self.assertEqual(set(output), set(ranks))
         self.assertEqual(len(reader.calls), 12)
         for query, *_ in reader.calls:
-            self.assertIn('cluster_id="cluster_1",job_id="job_1",rank_id=~"rank_1|rank_2"', query)
-            self.assertIn('cluster_id="cluster_1",job_id="job_2",rank_id="rank_3"', query)
+            self.assertIn(
+                'tandemn_cluster_id="cluster_1",tandemn_job_id="job_1",tandemn_rank_id=~"rank_1|rank_2"',
+                query,
+            )
+            self.assertIn(
+                'tandemn_cluster_id="cluster_1",tandemn_job_id="job_2",tandemn_rank_id="rank_3"',
+                query,
+            )
             self.assertNotIn("__KOI_RANK_FILTER__", query)
 
     def test_job_and_regex_labels_are_escaped(self):
@@ -187,8 +194,8 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
         job = 'job"\\\n'
         self.collect(VLLMAdapter(reader), [rank_key(job, "rank.1"), rank_key(job, "rank+2")])
         query = reader.calls[0][0]
-        self.assertIn("job_id=" + json.dumps(job), query)
-        self.assertIn('rank_id=~"rank\\\\.1|rank\\\\+2"', query)
+        self.assertIn("tandemn_job_id=" + json.dumps(job), query)
+        self.assertIn('tandemn_rank_id=~"rank\\\\.1|rank\\\\+2"', query)
 
     def test_results_are_separated_by_job_and_rank(self):
         class Reader:
@@ -210,7 +217,8 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
             (series([1, 2], job="other_job"),),
             (series([1, 2]), series([3, 4])),
             (series([1, 2], source_id="replica_1"),),
-            (TimeSeries({"rank_id": "rank_1"}, TIMES, np.array([1.0, 2.0])),),
+            (TimeSeries({"tandemn_rank_id": "rank_1"}, TIMES, np.array([1.0, 2.0])),),
+            (TimeSeries({"job_id": "job_1", "rank_id": "rank_1"}, TIMES, np.array([1.0, 2.0])),),
         )
         for samples in invalid:
             with self.subTest(samples=samples):
@@ -237,7 +245,7 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
         vllm = json.loads((PROFILE_DIR / "vllm_promql.json").read_text())["queries"]
         dcgm = json.loads((PROFILE_DIR / "dcgm_promql.json").read_text())["queries"]
         for name in ("ttft_p99_seconds", "tpot_p99_seconds"):
-            self.assertIn("sum by (le, job_id, rank_id)", vllm[name]["expression"])
+            self.assertIn("sum by (le, tandemn_job_id, tandemn_rank_id)", vllm[name]["expression"])
             self.assertTrue(vllm[name]["expression"].startswith("histogram_quantile"))
         for name in (
             "prefix_cache_hit_fraction",
@@ -245,10 +253,14 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
             "generated_tokens_per_request",
             "prefill_decode_time_ratio",
         ):
-            self.assertTrue(vllm[name]["expression"].startswith("sum by (job_id, rank_id)"))
-            self.assertEqual(vllm[name]["expression"].count("sum by (job_id, rank_id)"), 2)
+            self.assertTrue(
+                vllm[name]["expression"].startswith("sum by (tandemn_job_id, tandemn_rank_id)")
+            )
+            self.assertEqual(
+                vllm[name]["expression"].count("sum by (tandemn_job_id, tandemn_rank_id)"), 2
+            )
         memory = dcgm["gpu_memory_used_fraction_mean"]["expression"]
-        self.assertTrue(memory.startswith("avg by (job_id, rank_id)"))
+        self.assertTrue(memory.startswith("avg by (tandemn_job_id, tandemn_rank_id)"))
         self.assertIn("DCGM_FI_DEV_FB_RESERVED", memory)
 
 

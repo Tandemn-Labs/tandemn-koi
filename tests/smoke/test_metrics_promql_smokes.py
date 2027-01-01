@@ -25,9 +25,9 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
 
         def add(metric, replica, values, **labels):
             tags = {
-                "cluster_id": "west",
-                "job_id": "job_1",
-                "rank_id": "rank_1",
+                "tandemn_cluster_id": "west",
+                "tandemn_job_id": "job_1",
+                "tandemn_rank_id": "rank_1",
                 "instance": replica,
                 **labels,
             }
@@ -102,16 +102,34 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
 
         for rank_id, count in (("rank_empty", 0), ("rank_zero", 10)):
             for metric in ("prompt_tokens_histogram", "generation_tokens_histogram"):
-                add(f"sglang:{metric}_sum", "empty", "0+0x10", rank_id=rank_id)
-                add(f"sglang:{metric}_count", "empty", f"0+{count}x10", rank_id=rank_id)
+                add(f"sglang:{metric}_sum", "empty", "0+0x10", tandemn_rank_id=rank_id)
+                add(f"sglang:{metric}_count", "empty", f"0+{count}x10", tandemn_rank_id=rank_id)
 
         # The same job/rank labels can exist in another cluster or be missing a cluster label.
         for cluster_id in ("east", ""):
-            add("vllm:generation_tokens_total", "a", "0+1000x10", cluster_id=cluster_id)
-            add("sglang:gen_throughput", "a", "1000+0x10", cluster_id=cluster_id)
-            add("DCGM_FI_DEV_FB_FREE", "a", "1000+0x10", cluster_id=cluster_id, gpu_index="0")
-        add("sglang:gen_throughput", "a", "1000+0x10", job_id="job_2", rank_id="rank_1")
-        add("sglang:gen_throughput", "a", "1000+0x10", job_id="job_1", rank_id="rank_3")
+            add("vllm:generation_tokens_total", "a", "0+1000x10", tandemn_cluster_id=cluster_id)
+            add("sglang:gen_throughput", "a", "1000+0x10", tandemn_cluster_id=cluster_id)
+            add(
+                "DCGM_FI_DEV_FB_FREE",
+                "a",
+                "1000+0x10",
+                tandemn_cluster_id=cluster_id,
+                gpu_index="0",
+            )
+        add(
+            "sglang:gen_throughput",
+            "a",
+            "1000+0x10",
+            tandemn_job_id="job_2",
+            tandemn_rank_id="rank_1",
+        )
+        add(
+            "sglang:gen_throughput",
+            "a",
+            "1000+0x10",
+            tandemn_job_id="job_1",
+            tandemn_rank_id="rank_3",
+        )
 
         class CaptureQueries:
             def __init__(self):
@@ -166,7 +184,9 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
                 {
                     "expr": f"abs(({expression}) - {value}) < bool 0.000001",
                     "eval_time": "1m",
-                    "exp_samples": [{"labels": '{job_id="job_1",rank_id="rank_1"}', "value": 1}],
+                    "exp_samples": [
+                        {"labels": '{tandemn_job_id="job_1",tandemn_rank_id="rank_1"}', "value": 1}
+                    ],
                 }
             )
         sglang_raw = json.loads((PROFILE_DIR / "sglang_promql.json").read_text())["queries"]
@@ -176,7 +196,12 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
                 samples = (
                     []
                     if rank_id == "rank_empty"
-                    else [{"labels": f'{{job_id="job_1",rank_id="{rank_id}"}}', "value": 0}]
+                    else [
+                        {
+                            "labels": f'{{tandemn_job_id="job_1",tandemn_rank_id="{rank_id}"}}',
+                            "value": 0,
+                        }
+                    ]
                 )
                 checks.append({"expr": expression, "eval_time": "1m", "exp_samples": samples})
         for profile in (vllm, dcgm, sglang):
@@ -184,7 +209,7 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
                 # Discard results after evaluation to check every rendered query's syntax.
                 checks.append(
                     {
-                        "expr": f"({expression}) and on (job_id, rank_id) vector(0)",
+                        "expr": f"({expression}) and on (tandemn_job_id, tandemn_rank_id) vector(0)",
                         "eval_time": "1m",
                         "exp_samples": [],
                     }

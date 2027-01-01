@@ -34,13 +34,35 @@ def prometheus():
     start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
     end = start + timedelta(minutes=1)
     metrics = [
-        ('vllm:generation_tokens_total{cluster_id="west",job_id="job",rank_id="shared"}', 0),
-        ('vllm:num_requests_waiting{cluster_id="west",job_id="job",rank_id="shared"}', 3),
-        ('DCGM_FI_PROF_SM_ACTIVE{cluster_id="west",job_id="job",rank_id="shared"}', 0.5),
-        ('sglang:gen_throughput{cluster_id="east",job_id="job",rank_id="sgl"}', 12),
-        ('sglang:gen_throughput{cluster_id="west",job_id="job",rank_id="sgl"}', 900),
-        ('sglang:gen_throughput{cluster_id="east",job_id="other",rank_id="shared"}', 7),
-        ('sglang:gen_throughput{cluster_id="east",job_id="job",rank_id="pending"}', 900),
+        (
+            'vllm:generation_tokens_total{tandemn_cluster_id="west",tandemn_job_id="job",tandemn_rank_id="shared"}',
+            0,
+        ),
+        (
+            'vllm:num_requests_waiting{tandemn_cluster_id="west",tandemn_job_id="job",tandemn_rank_id="shared"}',
+            3,
+        ),
+        (
+            'DCGM_FI_PROF_SM_ACTIVE{tandemn_cluster_id="west",tandemn_job_id="job",tandemn_rank_id="shared"}',
+            0.5,
+        ),
+        (
+            'sglang:gen_throughput{tandemn_cluster_id="east",tandemn_job_id="job",tandemn_rank_id="sgl"}',
+            12,
+        ),
+        (
+            'sglang:gen_throughput{tandemn_cluster_id="west",tandemn_job_id="job",tandemn_rank_id="sgl"}',
+            900,
+        ),
+        (
+            'sglang:gen_throughput{tandemn_cluster_id="east",tandemn_job_id="other",tandemn_rank_id="shared"}',
+            7,
+        ),
+        (
+            'sglang:gen_throughput{tandemn_cluster_id="east",tandemn_job_id="job",tandemn_rank_id="pending"}',
+            900,
+        ),
+        ('sglang:gen_throughput{cluster_id="east",job_id="job",rank_id="sgl"}', 900),
     ]
     with tempfile.TemporaryDirectory(prefix="koi-cutover-", dir="/tmp/opencode") as directory:
         samples = [

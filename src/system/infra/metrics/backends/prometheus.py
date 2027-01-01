@@ -180,8 +180,8 @@ def collect_measurements(
         ranks: Requested ``(job_id, rank_id)`` pairs from the frozen Resource Map.
         queries: Measurement names mapped to PromQL templates. Include
             ``__KOI_RANK_FILTER__`` inside every raw metric selector that feeds
-            the rank aggregate. Those series must carry ``cluster_id``,
-            ``job_id``, and ``rank_id`` matching the Resource Map.
+            the rank aggregate. Those series must carry ``tandemn_cluster_id``,
+            ``tandemn_job_id``, and ``tandemn_rank_id`` matching the Resource Map.
         cluster_id: Cluster shared by all requested ranks.
         start: Timezone-aware range start passed to the reader.
         end: Timezone-aware range end passed to the reader.
@@ -203,6 +203,8 @@ def collect_measurements(
         MetricQueryError: If a query fails or returns an unexpected job/rank
             pair, invalid result labels, or duplicate measurements for a rank.
     """
+    # TODO (hetarth): code smells, ensure the labels are programattic
+    # so tandemn_job_id can be changed to something else
     measurements: dict[tuple[str, str], dict[str, TimeSeries]] = {}
     ranks_by_job: dict[str, list[str]] = defaultdict(list)
     for key in ranks:
@@ -217,14 +219,14 @@ def collect_measurements(
         return {}, (), (), set()
 
     selectors = []
-    cluster_selector = "cluster_id=" + json.dumps(cluster_id, ensure_ascii=False)
+    cluster_selector = "tandemn_cluster_id=" + json.dumps(cluster_id, ensure_ascii=False)
     for job_id, rank_ids in ranks_by_job.items():
         if len(rank_ids) == 1:
-            rank_selector = "rank_id=" + json.dumps(rank_ids[0], ensure_ascii=False)
+            rank_selector = "tandemn_rank_id=" + json.dumps(rank_ids[0], ensure_ascii=False)
         else:
             escaped = [re.sub(r"([\\.^$|?*+(){}\[\]])", r"\\\1", rank) for rank in rank_ids]
-            rank_selector = "rank_id=~" + json.dumps("|".join(escaped), ensure_ascii=False)
-        job_selector = "job_id=" + json.dumps(job_id, ensure_ascii=False)
+            rank_selector = "tandemn_rank_id=~" + json.dumps("|".join(escaped), ensure_ascii=False)
+        job_selector = "tandemn_job_id=" + json.dumps(job_id, ensure_ascii=False)
         selectors.append(f"{cluster_selector},{job_selector},{rank_selector}")
 
     warnings: list[str] = []
@@ -243,9 +245,11 @@ def collect_measurements(
         )
         infos.extend(f"{name}: {message}" for message in result.infos)
         for series in result.series:
-            if set(series.labels) != {"job_id", "rank_id"}:
-                raise MetricQueryError(f"{name}: expected only job_id and rank_id labels")
-            key = (series.labels["job_id"], series.labels["rank_id"])
+            if set(series.labels) != {"tandemn_job_id", "tandemn_rank_id"}:
+                raise MetricQueryError(
+                    f"{name}: expected only tandemn_job_id and tandemn_rank_id labels"
+                )
+            key = (series.labels["tandemn_job_id"], series.labels["tandemn_rank_id"])
             if key not in measurements:
                 raise MetricQueryError(f"{name}: unexpected job/rank {key!r}")
             if name in measurements[key]:
