@@ -19,7 +19,7 @@ class DCGMAdapter:
 
     V_FIELDS: ClassVar[dict[str, tuple[str, float]]] = {
         "gpu_memory_used_fraction_mean": ("gpu_mem_used_fraction", 1.0),
-        "gpu_memory_free_mib_mean": ("vram_headroom_gb", 1.0 / 1024),
+        "gpu_memory_free_bytes_mean": ("vram_headroom_gb", 1.0 / 1024**3),
         "sm_active_fraction_mean": ("sm_utilization", 1.0),
         "dram_active_fraction_mean": ("mem_bandwidth_utilization", 1.0),
         "pcie_bytes_per_second_mean": ("pcie_tput_observed", 1.0),
@@ -43,7 +43,7 @@ class DCGMAdapter:
         end: datetime,
         step_seconds: int = 10,
     ) -> dict[tuple[str, str], RankObservations]:
-        """Fill device V fields; retain bytes/s and the existing MiB/1024 convention."""
+        """Fill device V fields, converting free memory to GiB and keeping transfer rates."""
         measurements, warnings, infos, partial_queries = collect_measurements(
             self.reader,
             ranks,

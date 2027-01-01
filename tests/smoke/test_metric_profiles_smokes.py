@@ -25,7 +25,7 @@ EXPECTED_QUERIES = {
     },
     "dcgm_promql.json": {
         "gpu_memory_used_fraction_mean",
-        "gpu_memory_free_mib_mean",
+        "gpu_memory_free_bytes_mean",
         "sm_active_fraction_mean",
         "dram_active_fraction_mean",
         "pcie_bytes_per_second_mean",
