@@ -82,13 +82,13 @@ def setup_fleet(runner, pool, *, split=False):
     return capture
 
 
-def test_keep_all_advances_the_tick_while_only_fresh_clusters_accept_work(runner, pool, tmp_path):
+def test_ahead_cluster_is_held_while_other_cluster_accepts_work(runner, pool, tmp_path):
     capture = setup_fleet(runner, pool)
     east_path = tmp_path / "east/plan.yaml"
     original = east_path.read_bytes()
     ranks = read_plan(tmp_path, "east")["spec"]["ranks"]
     for tick in (2, 3):
-        world = capture(tick, east=tick, revision=tick - 2, west_revision=tick - 1)
+        world = capture(tick, east=tick, revision=tick, west_revision=tick - 1)
         assert set(world.uncertain_clusters) == {"east"}
         assert {t["cluster_id"] for t in world.resources_summary().values()} == {"west"}
         assert world.job_intents["job"].held
@@ -127,24 +127,25 @@ def test_keep_all_advances_the_tick_while_only_fresh_clusters_accept_work(runner
     assert fresh.job_intents["job"].job["status"] == "running"
 
 
-def test_all_clusters_behind_republish_committed_intent_including_empty_plan(
-    runner, pool, tmp_path
-):
+def test_lagging_clusters_are_schedulable_when_ranks_match(runner, pool, tmp_path):
     capture = setup_fleet(runner, pool)
     (tmp_path / "east/plan.yaml").unlink()
     world = capture(2, revision=0, west_revision=0, change=lambda r: setattr(r, "max_chains", 7))
-    assert set(world.uncertain_clusters) == {"east", "west"}
-    assert not world.resources_summary()
-    agent, _, keep = run(world)
-    agent.close()
-    assert keep.action_for("job").type == ActionType.KEEP
-    assert keep.action_for("queued").type == ActionType.DEFER
+    assert world.uncertain_clusters == {"east": "chain bounds differ for ('job', 'east')"}
+    assert {t["cluster_id"] for t in world.resources_summary().values()} == {"west"}
+    assert world.job_intents["job"].held
+    actions = [PlanAction("job", ActionType.KEEP), PlanAction("queued", ActionType.DEFER)]
+    keep = materialize(Plan(2, actions), world)
     publish(runner, world, keep)
     east = read_plan(tmp_path, "east")["spec"]
     assert east["plan-id"] == 2 and east["ranks"][0]["max-chains"] == 1
     assert read_plan(tmp_path, "west")["spec"] == {"cluster-id": "west", "plan-id": 2, "ranks": []}
-    caught_up = capture(3, east=2, revision=2, west_revision=2)
-    assert not caught_up.uncertain_clusters
+    matching = capture(3, east=2, revision=1, west_revision=0)
+    assert not matching.uncertain_clusters
+    assert not matching.job_intents["job"].held
+    agent, _, plan = run(matching)
+    agent.close()
+    assert plan.action_for("queued").type == ActionType.PLACE
 
 
 def test_restart_and_old_reports_cannot_restore_a_removed_rank(runner, pool, tmp_path):
