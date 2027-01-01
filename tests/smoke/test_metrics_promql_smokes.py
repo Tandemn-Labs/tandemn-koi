@@ -60,7 +60,16 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
             ("b", "0", 2, 2, 0),
         ):
             for metric, value in (("USED", used), ("FREE", free), ("RESERVED", reserved)):
-                add("DCGM_FI_DEV_FB_" + metric, replica, f"{value}+0x10", gpu_index=gpu)
+                add(
+                    f"DCGM_FI_DEV_FB_{metric}_BYTES",
+                    replica,
+                    f"{value * 1024**3}+0x10",
+                    gpu_index=gpu,
+                )
+        for gpu, dram, tx, rx in (("0", 0.25, 100, 300), ("1", 0.75, 200, 400)):
+            add("DCGM_FI_PROF_DRAM_UTIL_RATIO", "a", f"{dram}+0x10", gpu_index=gpu)
+            add("DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND", "a", f"{tx}+0x10", gpu_index=gpu)
+            add("DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND", "a", f"{rx}+0x10", gpu_index=gpu)
 
         for replica, running, waiting, throughput, usage in (
             ("a", 2, 1, 2, 0.25),
@@ -110,7 +119,7 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
             add("vllm:generation_tokens_total", "a", "0+1000x10", tandemn_cluster_id=cluster_id)
             add("sglang:gen_throughput", "a", "1000+0x10", tandemn_cluster_id=cluster_id)
             add(
-                "DCGM_FI_DEV_FB_FREE",
+                "DCGM_FI_DEV_FB_FREE_BYTES",
                 "a",
                 "1000+0x10",
                 tandemn_cluster_id=cluster_id,
@@ -164,7 +173,9 @@ class MetricsPromQLSmokeTests(unittest.TestCase):
             ("generated_output_tokens_per_second", vllm, 1),
             ("ttft_p99_seconds", vllm, 1),
             ("gpu_memory_used_fraction_mean", dcgm, 0.5),
-            ("gpu_memory_free_mib_mean", dcgm, 2),
+            ("gpu_memory_free_bytes_mean", dcgm, 2 * 1024**3),
+            ("dram_active_fraction_mean", dcgm, 0.5),
+            ("pcie_bytes_per_second_mean", dcgm, 500),
             ("ttft_p99_seconds", sglang, 0.01),
             ("tpot_p99_seconds", sglang, 0.01),
             ("generation_throughput", sglang, 6),

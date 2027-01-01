@@ -120,12 +120,12 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
         for _, start, end, step in reader.calls:
             self.assertEqual((start, end, step), (START, END, 15))
 
-    def test_dcgm_keeps_fraction_and_byte_units_and_converts_mib_to_gib(self):
+    def test_dcgm_keeps_fractions_and_rates_and_converts_bytes_to_gib(self):
         reader = FakeReader(
             "dcgm",
             {
                 "gpu_memory_used_fraction_mean": QueryResult((series([0, 0.75]),)),
-                "gpu_memory_free_mib_mean": QueryResult((series([0, 2048]),)),
+                "gpu_memory_free_bytes_mean": QueryResult((series([0, 2 * 1024**3]),)),
                 "sm_active_fraction_mean": QueryResult((series([0, 0.5]),)),
                 "dram_active_fraction_mean": QueryResult((series([0, 0.6]),)),
                 "pcie_bytes_per_second_mean": QueryResult((series([0, 1e9]),)),
@@ -261,7 +261,7 @@ class MetricsAdapterSmokeTests(unittest.TestCase):
             )
         memory = dcgm["gpu_memory_used_fraction_mean"]["expression"]
         self.assertTrue(memory.startswith("avg by (tandemn_job_id, tandemn_rank_id)"))
-        self.assertIn("DCGM_FI_DEV_FB_RESERVED", memory)
+        self.assertIn("DCGM_FI_DEV_FB_RESERVED_BYTES{", memory)
 
 
 if __name__ == "__main__":
